@@ -5,8 +5,10 @@
 
 namespace nr::fg::vfg {
 inline constexpr uint32_t max_multiplier = 4;
-inline constexpr uint32_t session_version = 4;
+inline constexpr uint32_t session_version = 5;
 inline constexpr uint32_t xefg_stability_mask_bits = 0x7;
+inline constexpr uint32_t xefg_mask_mfg_unlock = 1u << 0;
+inline constexpr uint32_t xefg_mask_extra_pacing = 1u << 1; // bit 2 stays reserved
 enum class DedupMode : uint32_t { OffExact = 0, Auto = 1, Adaptive60To30 = 5, Fixed60To30 = 6 };
 inline constexpr bool is_valid_dedup_mode(uint32_t mode) noexcept
 {
@@ -57,6 +59,12 @@ inline constexpr bool is_valid_switch(uint32_t on) noexcept
 {
     return on <= 1;
 }
+// The opt-in bits are XeFG-only state. Every other backend gets zero so a
+// stale saved switch can never leak into a session that cannot honour it.
+inline constexpr uint32_t xefg_stability_mask_for(Backend backend, uint32_t mask) noexcept
+{
+    return backend == Backend::XeFg ? mask : 0u;
+}
 inline constexpr const char* backend_name(Backend backend) noexcept
 {
     switch (backend) {
@@ -103,6 +111,11 @@ struct Session {
     alignas(4) volatile LONG dedupMode{0}; // DedupMode: 0 = off/exact, 1 = auto, 5 = 60->30 adaptive, 6 = 60->30 fixed
     alignas(4) volatile LONG liveAnchor{0}; // 0 = off, 1 = live clock phase-lock
     uint64_t transportIntervalNs{0}; // OBS video tick in ns; 0 = presenter default pacing
+    // XeFG telemetry: every count is 0 until sampled (0 = no sample yet). The
+    // presenter publishes requested/configured/observed/refusal and consumes the
+    // controller's live request; no other backend may set these.
+    alignas(4) volatile LONG xefgRequested{}, xefgConfigured{}, xefgObserved{};
+    alignas(4) volatile LONG xefgRequestMultiplier{}, xefgRefusalCode{};
 };
 inline bool validate_session_header(const Session& s) noexcept
 {
@@ -115,6 +128,10 @@ inline bool validate_session_header(const Session& s) noexcept
         !is_valid_switch(static_cast<uint32_t>(s.experimentalXeMfgOptIn)) ||
         !is_valid_switch(static_cast<uint32_t>(s.sharedNvofEnabled)) ||
         (static_cast<uint32_t>(s.xefgStabilityMask) & ~xefg_stability_mask_bits) ||
+        static_cast<uint32_t>(s.xefgRequested) > 6 ||
+        static_cast<uint32_t>(s.xefgConfigured) > 6 ||
+        static_cast<uint32_t>(s.xefgObserved) > 6 ||
+        static_cast<uint32_t>(s.xefgRequestMultiplier) > 6 ||
         !wmemchr(s.pushflowRuntimeDir, L'\0', ARRAYSIZE(s.pushflowRuntimeDir)) ||
         !wmemchr(s.anrDllPath, L'\0', ARRAYSIZE(s.anrDllPath)) ||
         !wmemchr(s.xessRuntimeDir, L'\0', ARRAYSIZE(s.xessRuntimeDir)) ||

@@ -33,6 +33,8 @@ constexpr char qualityKey[] = "vfg_quality_mode";
 constexpr char legacyQualityKey[] = "vfg_quality";
 constexpr char dedupModeKey[] = "vfg_dedup_mode";
 constexpr char liveAnchorKey[] = "vfg_live_anchor";
+constexpr char xefgMfgUnlockKey[] = "vfg_xefg_mfg_unlock";
+constexpr char xefgPacingKey[] = "vfg_xefg_pacing";
 constexpr char qualityWarningKey[] = "vfg_quality_warning";
 
 struct CaptureScope {
@@ -80,6 +82,8 @@ struct Tap {
     std::wstring anrDllPath;
     bool xemfgOptIn{};
     std::wstring xemfgDllPath;
+    // XeFG-only opt-in bits; zero for every other backend. Default-off.
+    uint32_t xefgStabilityMask{};
     bool sharedNvof{true};
     // Locale key of the last refused launch; cleared by the next settings apply
     // or successful launch so a stale refusal never masquerades as current.
@@ -869,6 +873,7 @@ bool start(Tap& tap, bool off)
         opts.xessRuntimeDir = (tap.backend == Backend::XeFg || tap.backend == Backend::XeMfg) ? xessDir : std::wstring{};
         opts.experimentalXeMfgOptIn = tap.xemfgOptIn ? 1u : 0u;
         opts.xemfgDllPath = tap.xemfgDllPath;
+        opts.xefgStabilityMask = tap.xefgStabilityMask;
         opts.sharedNvofEnabled = tap.sharedNvof ? 1u : 0u;
         opts.pacingRepair = tap.pacingRepair;
         opts.adaptiveFg = tap.adaptiveFg;
@@ -1032,6 +1037,9 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
     const bool xemfgOptIn = obs_data_get_bool(settings, "vfg_xemfg_opt_in");
     const auto xemfgDllPath = path_from_settings(settings, "vfg_xemfg_dll_path");
+    const auto xefgMask = xefg_stability_mask_for(backend,
+        (obs_data_get_bool(settings, xefgMfgUnlockKey) ? xefg_mask_mfg_unlock : 0u) |
+        (obs_data_get_bool(settings, xefgPacingKey) ? xefg_mask_extra_pacing : 0u));
     const bool sharedNvof = obs_data_get_bool(settings, "vfg_shared_nvof");
     bool xessReady = false;
     (void)xess_runtime_directory(xessReady);
@@ -1063,6 +1071,7 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     tap.anrDllPath = anr_path_from_settings(settings);
     tap.xemfgOptIn = xemfgOptIn;
     tap.xemfgDllPath = xemfgDllPath;
+    tap.xefgStabilityMask = xefgMask;
     tap.sharedNvof = sharedNvof;
     tap.gpuShotChange = obs_data_get_bool(settings, "vfg_gpu_shot_change");
     tap.hudLock = uiPolicy.hud_lock_enabled && obs_data_get_bool(settings, "vfg_hud_lock");
@@ -1655,6 +1664,9 @@ extern "C" void nr_register_vfg_tap()
         obs_data_set_default_string(settings, "vfg_anr_dll_path", "");
         obs_data_set_default_bool(settings, "vfg_xemfg_opt_in", ui::defaults.xemfg_opt_in);
         obs_data_set_default_string(settings, "vfg_xemfg_dll_path", "");
+        // XeFG opt-ins ship off; no preset, migration or default may enable them.
+        obs_data_set_default_bool(settings, xefgMfgUnlockKey, false);
+        obs_data_set_default_bool(settings, xefgPacingKey, false);
         obs_data_set_default_bool(settings, "vfg_shared_nvof", ui::defaults.shared_nvof);
         obs_data_set_default_bool(settings, "vfg_hud_lock", false);
         obs_data_set_default_bool(settings, "vfg_gpu_shot_change", false);

@@ -29,6 +29,9 @@ struct LiveSettings {
     uint32_t dedupMode{};
     uint32_t liveAnchor{};
     uint32_t experimentalXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
+    // XeFG telemetry copied from the session; 0 = no sample yet.
+    uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
+    LONG xefgRefusalCode{};
     wchar_t xessRuntimeDir[520]{}, xemfgDllPath[520]{};
 };
 enum class RelaunchState { Idle, InFlight, Ready, Failed };
@@ -79,6 +82,9 @@ public:
     void set_adaptive_target_fps(uint32_t fps) noexcept;
     void set_dedup_mode(uint32_t mode) noexcept;
     void set_live_anchor(uint32_t on) noexcept;
+    // Publishes a live multiplier request for the running XeFG session; the
+    // presenter reads it from shared memory instead of requiring a relaunch.
+    void set_multiplier(uint32_t mult) noexcept;
     LiveSettings live_settings() const noexcept;
     static std::wstring find_runtime_dir();
     static std::wstring find_pushflow_dir(PushFlowTier tier);

@@ -33,9 +33,10 @@ void check_header()
         opts.xessRuntimeDir.empty() && opts.xemfgDllPath.empty(),
         "v0.2.12 launch defaults");
     Session s{};
-    expect(s.sessionVersion == 4 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
+    expect(s.sessionVersion == 5 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
         !s.transportIntervalNs && !s.experimentalXeMfgOptIn && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
-        validate_session_header(s), "default v4 session");
+        !s.xefgRequested && !s.xefgConfigured && !s.xefgObserved && !s.xefgRequestMultiplier && !s.xefgRefusalCode &&
+        validate_session_header(s), "default v5 session");
     for (const LONG mode : {0L, 1L, 5L, 6L}) {
         s.dedupMode = mode;
         expect(validate_session_header(s), "accept DedupMode v3 header");
@@ -52,11 +53,11 @@ void check_header()
     s.liveAnchor = 0;
     s.sessionVersion = 99;
     expect(!validate_session_header(s), "reject bad ABI version");
-    for (const uint32_t legacy : {2u, 3u}) {
+    for (const uint32_t legacy : {2u, 3u, 4u}) {
         s.sessionVersion = legacy;
-        expect(!validate_session_header(s), "reject pre-v4 ABI version");
+        expect(!validate_session_header(s), "reject pre-v5 ABI version");
     }
-    s.sessionVersion = 4;
+    s.sessionVersion = 5;
     ++s.sessionBytes;
     expect(!validate_session_header(s), "reject oversized ABI byte count");
     --s.sessionBytes;
@@ -103,6 +104,26 @@ void check_header()
     s.xefgStabilityMask = static_cast<LONG>(xefg_stability_mask_bits) + 1;
     expect(!validate_session_header(s), "reject an undefined XeFG stability bit");
     s.xefgStabilityMask = 0;
+    expect(xefg_mask_mfg_unlock == 1u && xefg_mask_extra_pacing == 2u && xefg_stability_mask_bits == 0x7u,
+        "XeFG opt-in bits 0 and 1 sit on the defined stability mask; bit 2 stays reserved");
+    expect(xefg_stability_mask_for(Backend::XeFg, 3) == 3 && xefg_stability_mask_for(Backend::NativeVfg, 3) == 0 &&
+        xefg_stability_mask_for(Backend::XeMfg, 3) == 0, "only XeFG keeps the opt-in mask");
+    s.xefgObserved = 7;
+    expect(!validate_session_header(s), "reject xefgObserved 7");
+    s.xefgObserved = 6;
+    expect(validate_session_header(s), "accept xefgObserved 6");
+    s.xefgObserved = 0;
+    s.xefgRequestMultiplier = 7;
+    expect(!validate_session_header(s), "reject xefgRequestMultiplier 7");
+    s.xefgRequestMultiplier = 6;
+    expect(validate_session_header(s), "accept xefgRequestMultiplier 6");
+    s.xefgRequestMultiplier = 0;
+    s.xefgRequested = 7;
+    expect(!validate_session_header(s), "reject xefgRequested 7");
+    s.xefgRequested = 0;
+    s.xefgConfigured = 7;
+    expect(!validate_session_header(s), "reject xefgConfigured 7");
+    s.xefgConfigured = 0;
     s.sharedNvofEnabled = 2;
     expect(!validate_session_header(s), "reject sharedNvofEnabled 2");
     s.sharedNvofEnabled = 1;
@@ -122,9 +143,9 @@ void check_header()
     stamp_exit_reason(s, ExitReason::Fault);
     stamp_exit_reason(s, ExitReason::UserClosed);
     expect(read_exit_reason(s) == ExitReason::Fault, "the first exit reason wins");
-    std::printf("PASS vfg_session_controller: session_v4 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
-        "sessionVersion={2,3,99}, backend=5, dedupMode=99, liveAnchor=2, XeFG/XeMFG admission and 1x recovery, "
-        "stability bits, and mismatched sessionBytes rejected\n");
+    std::printf("PASS vfg_session_controller: session_v5 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
+        "sessionVersion={2,3,4,99}, backend=5, dedupMode=99, liveAnchor=2, XeFG/XeMFG admission and 1x recovery, "
+        "stability bits (0x8 rejected), xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
 }
 
 void reject_parent_options()
@@ -237,20 +258,63 @@ void fallback_live_settings_survive(const fs::path& exe, const fs::path& scratch
     ctrl.set_dedup_mode(99); // invalid live input must not perturb the session
     const auto applied = ctrl.live_settings();
     expect(applied.dedupMode == 5 && applied.liveAnchor == 1 && applied.experimentalXeMfgOptIn == 1 &&
-        applied.xefgStabilityMask == 3 && applied.sharedNvofEnabled == 1 &&
+        applied.xefgStabilityMask == 0 && applied.sharedNvofEnabled == 1 &&
         std::wstring(applied.xessRuntimeDir) == L"unused-xess" && std::wstring(applied.xemfgDllPath) == L"unused.dll",
-        "live setters publish the XeFG/XeMFG launch contract to the running session");
+        "live setters publish the XeFG/XeMFG launch contract to the running session (non-XeFG mask forced to 0)");
     expect(ctrl.begin_async_fallback_relaunch(true), "simulated fallback relaunch begins");
     expect(ctrl.await_async_fallback_relaunch(8000), "simulated fallback relaunch settles");
     expect(ctrl.poll_async_fallback_relaunch() == RelaunchState::Ready, "simulated fallback relaunch reaches Ready");
     const auto recovered = ctrl.live_settings();
     expect(recovered.dedupMode == 5 && recovered.liveAnchor == 1 && recovered.experimentalXeMfgOptIn == 1 &&
-        recovered.xefgStabilityMask == 3 && recovered.sharedNvofEnabled == 1 &&
+        recovered.xefgStabilityMask == 0 && recovered.sharedNvofEnabled == 1 &&
         std::wstring(recovered.xessRuntimeDir) == L"unused-xess" && std::wstring(recovered.xemfgDllPath) == L"unused.dll",
         "dedupMode, liveAnchor, and the XeFG/XeMFG launch contract survive the fallback relaunch");
-    std::printf("PASS vfg_session_controller: live_settings_survive_fallback dedup=5 anchor=1 xemfg_optin=1 stability=3 shared_nvof=1 (invalid dedup=99 ignored)\n");
+    std::printf("PASS vfg_session_controller: live_settings_survive_fallback dedup=5 anchor=1 xemfg_optin=1 "
+        "stability=0(forced) shared_nvof=1 (invalid dedup=99 ignored)\n");
     ctrl.stop(true);
     expect(ctrl.await_exit_cleanup(2000), "fallback live settings cleanup");
+    fs::remove_all(localApp);
+}
+
+void xefg_stability_mask_transport(const fs::path& exe, const fs::path& scratch)
+{
+    const auto localApp = fs::absolute(scratch / L"xefg-mask-localapp");
+    fs::create_directories(localApp / L"obs-nr-native-filter");
+    SetEnvironmentVariableW(L"LOCALAPPDATA", localApp.c_str());
+    SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", exe.c_str());
+    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", (scratch / L"xefg-mask.log").c_str());
+    {
+        LaunchOptions opts{};
+        opts.backend = Backend::XeFg;
+        opts.multiplier = 2;
+        opts.xessRuntimeDir = L"unused-xess";
+        opts.xefgStabilityMask = xefg_mask_mfg_unlock | xefg_mask_extra_pacing;
+        Controller ctrl(opts);
+        const auto applied = ctrl.live_settings();
+        expect(applied.xefgStabilityMask == 3, "XeFG option bits 0 and 1 reach the session header and view");
+        expect(applied.xefgRequestMultiplier == 2, "launch request publishes xefgRequestMultiplier=2");
+        expect(applied.xefgObserved == 0 && applied.xefgRequested == 0 && applied.xefgConfigured == 0 &&
+            applied.xefgRefusalCode == 0, "XeFG telemetry starts unsampled");
+        ctrl.set_multiplier(6);
+        expect(ctrl.live_settings().xefgRequestMultiplier == 6, "set_multiplier publishes the live request");
+        ctrl.set_multiplier(7);
+        expect(ctrl.live_settings().xefgRequestMultiplier == 6, "an out-of-range live request is ignored");
+        ctrl.stop(true);
+        expect(ctrl.await_exit_cleanup(2000), "XeFG mask session cleanup");
+    }
+    {
+        LaunchOptions opts{};
+        opts.backend = Backend::NativeVfg;
+        opts.multiplier = 1;
+        opts.xefgStabilityMask = xefg_stability_mask_bits;
+        Controller ctrl(opts);
+        const auto applied = ctrl.live_settings();
+        expect(applied.xefgStabilityMask == 0, "a backend other than XeFG forces the opt-in bits to 0");
+        expect(applied.xefgRequestMultiplier == 0, "a backend other than XeFG publishes no XeFG request");
+        ctrl.stop(true);
+        expect(ctrl.await_exit_cleanup(2000), "non-XeFG mask session cleanup");
+    }
+    std::printf("PASS vfg_session_controller: xefg_mask transport xeFg_mask=3 request=2->6; native_mask=0 request=0\n");
     fs::remove_all(localApp);
 }
 
@@ -735,8 +799,10 @@ int wmain(int argc, wchar_t** argv)
         malformed_child(exe, log);
         cancel_io_ex_and_marker_fallback_contract(exe, scratch);
         fallback_live_settings_survive(exe, scratch);
-        std::puts("PASS vfg_session_controller: v4 defaults, malformed header and paths, parent and child admission, "
-            "numeric runtime order, overlapped cancel & marker fallback, live dedup/anchor/XeFG/XeMFG across fallback");
+        xefg_stability_mask_transport(exe, scratch);
+        std::puts("PASS vfg_session_controller: v5 defaults, malformed header and paths, parent and child admission, "
+            "numeric runtime order, overlapped cancel & marker fallback, live dedup/anchor/XeFG/XeMFG across fallback, "
+            "XeFG opt-in mask transport");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL vfg_session_controller: %s\n", e.what());

@@ -715,7 +715,7 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     header.transportIntervalNs = options.transportIntervalNs;
     header.launchEpoch = fallback ? 2 : 1;
     header.experimentalXeMfgOptIn = options.experimentalXeMfgOptIn;
-    header.xefgStabilityMask = options.xefgStabilityMask;
+    header.xefgStabilityMask = xefg_stability_mask_for(options.backend, options.xefgStabilityMask);
     header.sharedNvofEnabled = options.sharedNvofEnabled;
     require(options.pushflowRuntimeDir.size() < ARRAYSIZE(header.pushflowRuntimeDir) &&
         options.anrDllPath.size() < ARRAYSIZE(header.anrDllPath) &&
@@ -902,6 +902,8 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     view->pacingRepair = options.pacingRepair != 0;
     view->adaptiveFg = options.adaptiveFg != 0;
     view->adaptiveTargetFps = options.adaptiveTargetFps <= LONG_MAX ? static_cast<LONG>(options.adaptiveTargetFps) : 0;
+    InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg
+        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u, 6u)) : 0);
     require(CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, runtime.c_str(),
         &startup.StartupInfo, &child), "VFG start presenter");
@@ -1186,6 +1188,14 @@ void Controller::set_live_anchor(uint32_t on) noexcept
     options_.liveAnchor = on;
     if (session_ && session_->view) InterlockedExchange(&session_->view->liveAnchor, static_cast<LONG>(on));
 }
+void Controller::set_multiplier(uint32_t mult) noexcept
+{
+    if (mult == 0 || mult > 6) return;
+    options_.multiplier = mult;
+    if (session_ && session_->view)
+        InterlockedExchange(&session_->view->xefgRequestMultiplier,
+            options_.backend == Backend::XeFg ? static_cast<LONG>(mult) : 0);
+}
 LiveSettings Controller::live_settings() const noexcept
 {
     LiveSettings result{};
@@ -1196,14 +1206,22 @@ LiveSettings Controller::live_settings() const noexcept
         result.experimentalXeMfgOptIn = static_cast<uint32_t>(InterlockedCompareExchange(&view->experimentalXeMfgOptIn, 0, 0));
         result.xefgStabilityMask = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgStabilityMask, 0, 0));
         result.sharedNvofEnabled = static_cast<uint32_t>(InterlockedCompareExchange(&view->sharedNvofEnabled, 0, 0));
+        result.xefgRequested = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequested, 0, 0));
+        result.xefgConfigured = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgConfigured, 0, 0));
+        result.xefgObserved = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgObserved, 0, 0));
+        result.xefgRequestMultiplier =
+            static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequestMultiplier, 0, 0));
+        result.xefgRefusalCode = InterlockedCompareExchange(&view->xefgRefusalCode, 0, 0);
         std::copy_n(std::begin(view->xessRuntimeDir), ARRAYSIZE(result.xessRuntimeDir), result.xessRuntimeDir);
         std::copy_n(std::begin(view->xemfgDllPath), ARRAYSIZE(result.xemfgDllPath), result.xemfgDllPath);
     } else {
         result.dedupMode = options_.dedupMode;
         result.liveAnchor = options_.liveAnchor;
         result.experimentalXeMfgOptIn = options_.experimentalXeMfgOptIn;
-        result.xefgStabilityMask = options_.xefgStabilityMask;
+        result.xefgStabilityMask = xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask);
         result.sharedNvofEnabled = options_.sharedNvofEnabled;
+        result.xefgRequestMultiplier = options_.backend == Backend::XeFg
+            ? std::clamp<uint32_t>(options_.multiplier, 1u, 6u) : 0u;
         std::copy(options_.xessRuntimeDir.begin(), options_.xessRuntimeDir.end(), result.xessRuntimeDir);
         std::copy(options_.xemfgDllPath.begin(), options_.xemfgDllPath.end(), result.xemfgDllPath);
     }
@@ -1250,7 +1268,10 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     InterlockedExchange(&view->dedupMode, static_cast<LONG>(options_.dedupMode));
     InterlockedExchange(&view->liveAnchor, static_cast<LONG>(options_.liveAnchor));
     InterlockedExchange(&view->experimentalXeMfgOptIn, static_cast<LONG>(options_.experimentalXeMfgOptIn));
-    InterlockedExchange(&view->xefgStabilityMask, static_cast<LONG>(options_.xefgStabilityMask));
+    InterlockedExchange(&view->xefgStabilityMask,
+        static_cast<LONG>(xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask)));
+    InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg
+        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u, 6u)) : 0);
     InterlockedExchange(&view->sharedNvofEnabled, static_cast<LONG>(options_.sharedNvofEnabled));
     wcscpy_s(view->mapping, offer.mapping.c_str());
     if (!options_.monitorId.empty() && options_.monitorId.size() < ARRAYSIZE(view->monitorId)) {
