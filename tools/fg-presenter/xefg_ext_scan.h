@@ -5,8 +5,9 @@
 // Locates the five XeFG patch sites inside the executable sections of a
 // read-only view of libxess_fg.dll: either the raw file bytes or an already
 // mapped image base. Nothing here writes to the image, loads it as a module or
-// matches outside a validated section extent. One traversal checks every
-// pattern, so all five sites cost a single pass per executable section. A
+// matches outside a validated section extent. Every executable section is
+// walked once and all five patterns are tested at each position, so the sites
+// cost a single pass over the image. A
 // pattern with more than one copy anywhere is ambiguous: the later patcher must
 // never pick a site from a duplicate.
 #include <cstddef>
@@ -115,9 +116,9 @@ enum class ScanStatus : uint32_t {
 };
 const char* scan_status_name(ScanStatus status) noexcept;
 
-// One traversal over every executable section; each pattern advances with
-// memchr on its first fixed byte. Returns false with every hit zeroed when the
-// image itself was rejected.
+// One traversal over every executable section: at each position every pattern
+// is tested, filtered first by its fixed byte at that offset. Returns false
+// with every hit zeroed when the image itself was rejected.
 bool scan_signatures(const PeImage& image, const Pattern* patterns, size_t pattern_count,
     PatternHits* hits) noexcept;
 

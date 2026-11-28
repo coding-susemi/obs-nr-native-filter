@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "xefg_ext_scan.h"
+
 namespace {
 
 constexpr uint16_t kMachineAmd64 = 0x8664;
@@ -24,7 +26,6 @@ constexpr uint16_t kMagicPe32Plus = 0x020B;
 constexpr uint32_t kSectionExecutable = 0x20000000;
 constexpr uint32_t kDirectoryResource = 2;
 constexpr size_t kDumpBytes = 16;
-constexpr size_t kPatternCapacity = 32;
 constexpr unsigned long long kScanCountCap = 999;
 constexpr uint32_t kFamilyStampPrimary = 0x69CB0F4Du;
 constexpr uint32_t kFamilySizePrimary = 0x015ED000u;
@@ -34,65 +35,45 @@ constexpr uint32_t kResourceDirectorySize = 16;
 constexpr uint32_t kResourceEntrySize = 8;
 constexpr uint32_t kResourceTypeVersion = 16;
 
+using nr::fg::vfg::pattern_from_spec;
+using nr::fg::vfg::Pattern;
+using nr::fg::vfg::xe_fg_signature_count;
+using nr::fg::vfg::xe_fg_signatures;
+
 // The reference RVA of each site is the patch offset, which trails the
-// signature start by the documented shift. The expected bytes are the
-// unpatched instruction sequence at the site; "??" is a wildcard immediate or
-// displacement.
+// signature start by the shared table's imm_offset. The expected window is the
+// unpatched instruction sequence at the site, expressed as a slice of the
+// shared signature (offset/length, "??" stays a wildcard), so no signature byte
+// string is repeated outside xe_fg_signatures. Entries are in U1..U5 order.
 struct SiteSpec {
-    const char* id;
     uint32_t rva;
-    const char* signature;
-    const char* expected;
+    uint32_t expected_offset;
+    uint32_t expected_length;
 };
 
 constexpr SiteSpec kSites[] = {
-    {"U1", 0x20DA4Fu, "84 C0 0F 85 ?? ?? ?? ?? 83 FB 01", "0F 85 ?? ?? ?? ??"},
-    {"U2", 0x1A5DE4u, "80 79 4D 00 74 ?? 80 79 64 00 74 03 B0 01 C3", "74 ??"},
-    {"U3", 0x1A517Du, "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 BB ?? 00 00 00",
-        "BB ?? 00 00 00"},
-    {"U4", 0x1A45C2u, "84 C0 75 ?? C7 87 6C 01 00 00 ?? 00 00 00",
-        "C7 87 6C 01 00 00 ?? 00 00 00"},
-    {"U5", 0x20973Bu, "B8 ?? 00 00 00 89 47 20 33 C0", "B8 ?? 00 00 00 89 47 20 33 C0"},
+    {0x20DA4Fu, 2, 6},
+    {0x1A5DE4u, 4, 2},
+    {0x1A517Du, 13, 5},
+    {0x1A45C2u, 4, 10},
+    {0x20973Bu, 0, 10},
 };
+static_assert(sizeof(kSites) / sizeof(kSites[0]) == xe_fg_signature_count,
+    "one reference site per shared signature");
 
-struct Pattern {
-    uint8_t bytes[kPatternCapacity]{};
-    bool fixed[kPatternCapacity]{};
-    size_t length = 0;
-};
-
-int hex_digit(char value)
+Pattern expected_window(const Pattern& signature, const SiteSpec& site)
 {
-    if (value >= '0' && value <= '9') return value - '0';
-    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-    return -1;
-}
-
-bool parse_pattern(const char* text, Pattern& out)
-{
-    size_t count = 0;
-    const char* cursor = text;
-    while (*cursor) {
-        while (*cursor == ' ') ++cursor;
-        if (!*cursor) break;
-        if (count >= kPatternCapacity) return false;
-        if (cursor[0] == '?' && cursor[1] == '?') {
-            out.fixed[count] = false;
-            out.bytes[count] = 0;
-            cursor += 2;
-        } else {
-            const int high = hex_digit(cursor[0]);
-            const int low = hex_digit(cursor[1]);
-            if (high < 0 || low < 0) return false;
-            out.fixed[count] = true;
-            out.bytes[count] = static_cast<uint8_t>((high << 4) | low);
-            cursor += 2;
-        }
-        ++count;
+    Pattern window;
+    if (site.expected_offset > signature.length
+        || signature.length - site.expected_offset < site.expected_length)
+        return window;
+    window.length = site.expected_length;
+    for (size_t index = 0; index < window.length; ++index) {
+        const size_t source = site.expected_offset + index;
+        window.bytes[index] = signature.bytes[source];
+        window.fixed[index] = signature.fixed[source];
     }
-    out.length = count;
-    return count > 0;
+    return window;
 }
 
 struct Section {
@@ -479,8 +460,8 @@ unsigned long long scan_pattern(const Image& image, const Pattern& pattern)
     return count;
 }
 
-void print_site(const Image& image, const SiteSpec& site, const Pattern& signature,
-    const Pattern& expected)
+void print_site(const Image& image, const char* id, const SiteSpec& site,
+    const Pattern& signature, const Pattern& expected)
 {
     const bool readable = image.ptr(site.rva, kDumpBytes) != nullptr;
     const uint8_t* view = readable ? image.ptr(site.rva, kDumpBytes) : nullptr;
@@ -499,7 +480,7 @@ void print_site(const Image& image, const SiteSpec& site, const Pattern& signatu
     }
     const unsigned long long hits = scan_pattern(image, signature);
 
-    std::printf("site=%s rva=0x%x match=%s bounds=%s bytes=", site.id, static_cast<unsigned>(site.rva),
+    std::printf("site=%s rva=0x%x match=%s bounds=%s bytes=", id, static_cast<unsigned>(site.rva),
         matched ? "yes" : "no", readable ? "in_image" : "outside_image");
     if (view) {
         for (size_t index = 0; index < kDumpBytes; ++index) {
@@ -583,12 +564,12 @@ int run(const std::wstring& argument)
         std::printf("reported_capability=unknown reason=offline_image\n");
     }
 
-    for (const SiteSpec& site : kSites) {
+    for (size_t index = 0; index < xe_fg_signature_count; ++index) {
         Pattern signature;
-        Pattern expected;
-        if (!parse_pattern(site.signature, signature) || !parse_pattern(site.expected, expected))
-            return 3;
-        print_site(image, site, signature, expected);
+        if (!pattern_from_spec(xe_fg_signatures[index], signature)) return 3;
+        const Pattern expected = expected_window(signature, kSites[index]);
+        if (expected.length != kSites[index].expected_length) return 3;
+        print_site(image, xe_fg_signatures[index].id, kSites[index], signature, expected);
     }
     return 0;
 }

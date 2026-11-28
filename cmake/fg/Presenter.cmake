@@ -30,6 +30,7 @@ set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/xemfg_backend.cpp
   tools/fg-presenter/xemfg_evaluate.cpp
   tools/fg-presenter/xefg_ext_scan.cpp
+  tools/fg-presenter/xefg_ext_write.cpp
   src/fg/anr_dll_validator.cpp
   src/fg/xemfg_dll_validator.cpp)
 # One definition for the shipping presenter and the test-fixture presenter. The
@@ -169,10 +170,12 @@ set_tests_properties(xefg_presenter PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE LABEL
 # DOS/NT headers and reports the family stamp/size, the bytes at the five
 # reference RVAs and the signature scan result. It never loads the image, never
 # resolves an export and never writes to the image or to disk.
-add_executable(xefg_ext_identity_probe tools/tests/xefg_ext_identity_probe.cpp)
+add_executable(xefg_ext_identity_probe tools/tests/xefg_ext_identity_probe.cpp
+  tools/fg-presenter/xefg_ext_scan.cpp)
 target_compile_features(xefg_ext_identity_probe PRIVATE cxx_std_20)
 target_compile_definitions(xefg_ext_identity_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(xefg_ext_identity_probe PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_ext_identity_probe PRIVATE tools/fg-presenter)
 add_dependencies(xefg_ext_identity_probe xefg_mock_fg)
 add_test(NAME xefg_ext_identity_probe COMMAND xefg_ext_identity_probe "$<TARGET_FILE_DIR:xefg_mock_fg>")
 set_tests_properties(xefg_ext_identity_probe PROPERTIES TIMEOUT 30)
@@ -189,6 +192,19 @@ target_compile_options(xefg_ext_scan_tests PRIVATE /W4 /WX /permissive-)
 target_include_directories(xefg_ext_scan_tests PRIVATE tools/fg-presenter)
 add_test(NAME xefg_ext_scan_tests COMMAND xefg_ext_scan_tests)
 set_tests_properties(xefg_ext_scan_tests PROPERTIES TIMEOUT 30)
+
+# Verified byte writer + all-or-nothing install transaction: protection swap,
+# copy, FlushInstructionCache, read-back, expected-byte precondition and
+# newest-first rollback. Every fixture is a caller-owned VirtualAlloc page, so
+# no provider image is ever mapped or patched by this test.
+add_executable(xefg_ext_write_tests tools/tests/xefg_ext_write_tests.cpp
+  tools/fg-presenter/xefg_ext_write.cpp)
+target_compile_features(xefg_ext_write_tests PRIVATE cxx_std_20)
+target_compile_definitions(xefg_ext_write_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_ext_write_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_ext_write_tests PRIVATE tools/fg-presenter)
+add_test(NAME xefg_ext_write_tests COMMAND xefg_ext_write_tests)
+set_tests_properties(xefg_ext_write_tests PROPERTIES TIMEOUT 30)
 
 add_library(xemfg_mock_dll MODULE tools/tests/xemfg_mock_dll.cpp)
 set_target_properties(xemfg_mock_dll PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker")

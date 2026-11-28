@@ -229,31 +229,23 @@ bool scan_signatures(const PeImage& image, const Pattern* patterns, size_t patte
     for (size_t index = 0; index < pattern_count; ++index) hits[index] = PatternHits{};
     if (!image.valid()) return false;
 
+    // One walk per executable section: at every candidate position all
+    // patterns are tested, each behind its first fixed byte. Nothing restarts
+    // the section per pattern.
     for (const PeExecRegion& region : image.executable_sections()) {
-        for (size_t index = 0; index < pattern_count; ++index) {
-            PatternHits& hit = hits[index];
-            const Pattern& pattern = patterns[index];
-            if (hit.count >= pe_pattern_hit_cap) continue;
-            if (pattern.length == 0 || pattern.first_fixed >= pattern.length) continue;
-            if (region.size < pattern.length) continue;
-
-            const size_t first = pattern.first_fixed;
-            const uint8_t* cursor = region.data + first;
-            size_t remaining = region.size - first;
-            while (hit.count < pe_pattern_hit_cap && remaining != 0) {
-                const void* found = std::memchr(cursor, pattern.bytes[first], remaining);
-                if (!found) break;
-                const uint8_t* candidate = static_cast<const uint8_t*>(found);
-                const size_t start = static_cast<size_t>(candidate - region.data) - first;
-                if (start + pattern.length <= region.size
-                    && masked_match(region.data + start, pattern)) {
-                    hit.rva[hit.count] = region.rva + static_cast<uint32_t>(start);
-                    ++hit.count;
-                }
-                const size_t step = static_cast<size_t>(candidate - cursor) + 1;
-                if (step >= remaining) break;
-                cursor += step;
-                remaining -= step;
+        for (size_t position = 0; position < region.size; ++position) {
+            const uint8_t* candidate = region.data + position;
+            const size_t remaining = region.size - position;
+            for (size_t index = 0; index < pattern_count; ++index) {
+                PatternHits& hit = hits[index];
+                const Pattern& pattern = patterns[index];
+                if (hit.count >= pe_pattern_hit_cap) continue;
+                if (pattern.length == 0 || pattern.first_fixed >= pattern.length) continue;
+                if (remaining < pattern.length) continue;
+                if (candidate[pattern.first_fixed] != pattern.bytes[pattern.first_fixed]) continue;
+                if (!masked_match(candidate, pattern)) continue;
+                hit.rva[hit.count] = region.rva + static_cast<uint32_t>(position);
+                ++hit.count;
             }
         }
     }
