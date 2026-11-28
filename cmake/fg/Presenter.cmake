@@ -163,6 +163,18 @@ add_test(NAME xefg_presenter COMMAND xefg_presenter_tests
   "$<TARGET_FILE:obs-nr-fg-presenter-xefg-mock>")
 set_tests_properties(xefg_presenter PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE LABELS gpu)
 
+# Read-only provider identity probe: maps libxess_fg.dll as data, validates the
+# DOS/NT headers and reports the family stamp/size, the bytes at the five
+# reference RVAs and the signature scan result. It never loads the image, never
+# resolves an export and never writes to the image or to disk.
+add_executable(xefg_ext_identity_probe tools/tests/xefg_ext_identity_probe.cpp)
+target_compile_features(xefg_ext_identity_probe PRIVATE cxx_std_20)
+target_compile_definitions(xefg_ext_identity_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_ext_identity_probe PRIVATE /W4 /WX /permissive-)
+add_dependencies(xefg_ext_identity_probe xefg_mock_fg)
+add_test(NAME xefg_ext_identity_probe COMMAND xefg_ext_identity_probe "$<TARGET_FILE_DIR:xefg_mock_fg>")
+set_tests_properties(xefg_ext_identity_probe PROPERTIES TIMEOUT 30)
+
 add_library(xemfg_mock_dll MODULE tools/tests/xemfg_mock_dll.cpp)
 set_target_properties(xemfg_mock_dll PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker")
 target_compile_features(xemfg_mock_dll PRIVATE cxx_std_20)
