@@ -29,6 +29,7 @@ set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/xemfg_companion.cpp
   tools/fg-presenter/xemfg_backend.cpp
   tools/fg-presenter/xemfg_evaluate.cpp
+  tools/fg-presenter/xefg_ext_scan.cpp
   src/fg/anr_dll_validator.cpp
   src/fg/xemfg_dll_validator.cpp)
 # One definition for the shipping presenter and the test-fixture presenter. The
@@ -140,7 +141,8 @@ target_link_libraries(xefg_mock_fg PRIVATE d3d12 dxgi)
 add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
   tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_presenter.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp)
+  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp
+  tools/fg-presenter/xefg_ext_scan.cpp)
 target_compile_features(xefg_presenter_tests PRIVATE cxx_std_20)
 target_compile_definitions(xefg_presenter_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
   NR_FG_TEST_MOCK_XESS=1)
@@ -175,6 +177,19 @@ add_dependencies(xefg_ext_identity_probe xefg_mock_fg)
 add_test(NAME xefg_ext_identity_probe COMMAND xefg_ext_identity_probe "$<TARGET_FILE_DIR:xefg_mock_fg>")
 set_tests_properties(xefg_ext_identity_probe PROPERTIES TIMEOUT 30)
 
+# PE-bounded XeFG signature scanner: raw-memory and mapped-module views, the five
+# U1..U5 patterns in one traversal over executable sections only, and the hint
+# RVA fallback. Every fixture is a synthetic image, so the provider is never
+# mapped or patched by this test.
+add_executable(xefg_ext_scan_tests tools/tests/xefg_ext_scan_tests.cpp
+  tools/fg-presenter/xefg_ext_scan.cpp)
+target_compile_features(xefg_ext_scan_tests PRIVATE cxx_std_20)
+target_compile_definitions(xefg_ext_scan_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_ext_scan_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_ext_scan_tests PRIVATE tools/fg-presenter)
+add_test(NAME xefg_ext_scan_tests COMMAND xefg_ext_scan_tests)
+set_tests_properties(xefg_ext_scan_tests PROPERTIES TIMEOUT 30)
+
 add_library(xemfg_mock_dll MODULE tools/tests/xemfg_mock_dll.cpp)
 set_target_properties(xemfg_mock_dll PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker")
 target_compile_features(xemfg_mock_dll PRIVATE cxx_std_20)
@@ -200,7 +215,7 @@ set_tests_properties(xemfg_validator PROPERTIES TIMEOUT 30)
 add_executable(xemfg_backend_tests tools/tests/xemfg_backend_tests.cpp
   tools/fg-presenter/xemfg_backend.cpp tools/fg-presenter/xemfg_evaluate.cpp
   tools/fg-presenter/xemfg_runtime.cpp tools/fg-presenter/xemfg_companion.cpp
-  tools/fg-presenter/xefg_runtime.cpp
+  tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_ext_scan.cpp
   tools/fg-presenter/anr_guides.cpp tools/fg-presenter/shared_guides.cpp
   tools/fg-presenter/anr_commands.cpp tools/fg-presenter/anr_runtime.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
