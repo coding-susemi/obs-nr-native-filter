@@ -73,6 +73,13 @@ struct Policy {
     bool hud_lock_enabled = true;
     bool xemfg_opt_in_visible = false;
     bool xemfg_path_visible = false;
+    // Property-sheet gates. Each flag follows the code that actually consumes
+    // the value so a control whose consumer never runs on the selected backend
+    // is hidden instead of silently doing nothing.
+    bool quality_visible = true;        // native_vfg.cpp is the only session.quality reader
+    bool low_latency_visible = true;    // Reflex gets a device only for NativeVfg
+    bool shared_nvof_visible = false;   // no presenter reads session.sharedNvofEnabled
+    bool xess_runtime_visible = false;  // the XeSS runtime row only applies to XeFG/XeMFG
     Refusal refusal = Refusal::none;
     uint32_t reported_low_latency = 0;
     const char* multiplier_reason_key = nullptr;
@@ -102,6 +109,13 @@ inline Policy policy(const Selection& selection) noexcept
         result.split_reason_key = "VFG.Status.SplitCompareXeFg";
         result.hud_lock_enabled = false;
         result.hud_lock_reason_key = "VFG.Status.HudLockXeFg";
+        // XeFgPresenter submits no subframes and owns presentation, so the XeSS
+        // runtime itself selects quality. GPU cut detection still has to stay
+        // visible: its compare result feeds the XeFG history reset, and the
+        // proxy backbuffer goes through record_present_copy, which draws the
+        // FPS overlay.
+        result.quality_visible = false;
+        result.xess_runtime_visible = true;
         break;
     case backend_xemfg:
         if (!selection.xemfg_opt_in) {
@@ -111,10 +125,19 @@ inline Policy policy(const Selection& selection) noexcept
             result.refusal = Refusal::xemfg_path;
             result.refusal_key = "VFG.Status.XeMfg.Select";
         }
+        // XeMfgBackend takes quality from its own provider and uses no Reflex.
+        result.quality_visible = false;
+        result.low_latency_visible = false;
+        result.xess_runtime_visible = true;
         break;
-    case backend_native_vfg:
     case backend_pushflow:
     case backend_anr:
+        // Both providers ignore session.quality, and ReflexContext is built
+        // with a null device for every backend except NativeVfg.
+        result.quality_visible = false;
+        result.low_latency_visible = false;
+        break;
+    case backend_native_vfg:
         break;
     default:
         break;
@@ -131,7 +154,8 @@ inline Policy policy(const Selection& selection) noexcept
             result.low_latency_reason_key = "VFG.Status.LowLatencyForced";
             if (selection.xess_runtime) result.reported_low_latency = 1;
         }
-    } else if (result.can_launch && result.effective_multiplier > 1 && selection.low_latency) {
+    } else if (result.can_launch && result.effective_multiplier > 1 && selection.low_latency &&
+        result.low_latency_visible) {
         result.reported_low_latency = 1;
     }
     return result;

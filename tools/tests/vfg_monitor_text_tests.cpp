@@ -101,8 +101,8 @@ int main(int argc, char** argv)
         return fail("XeMFG DLL path refusal");
     const auto xemfgReady = policy(Selection{backend_xemfg, 4, true, true, true, true});
     if (!xemfgReady.can_launch || xemfgReady.effective_multiplier != 4 || !xemfgReady.split_compare_enabled ||
-        !xemfgReady.hud_lock_enabled || xemfgReady.reported_low_latency != 1)
-        return fail("XeMFG 4x keeps split compare, HUD lock, and low latency");
+        !xemfgReady.hud_lock_enabled || xemfgReady.reported_low_latency != 0)
+        return fail("XeMFG 4x keeps split compare and HUD lock but reports no Reflex");
 
     if (shared_nvof_state({false, true, true, true, 1, 1}) != SharedNvofState::unavailable ||
         shared_nvof_state({true, false, true, true, 1, 1}) != SharedNvofState::local_fallback ||

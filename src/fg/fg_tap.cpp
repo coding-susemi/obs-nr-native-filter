@@ -1185,10 +1185,18 @@ void qa_update(void* opaque, obs_data_t* settings)
 }
 #endif
 
+// One owner for the quality gate: ui::policy() decides whether the selected
+// backend even reads session.quality, and the warning only adds the Fast mode.
+bool quality_warning_visible(const ui::Policy& policy, obs_data_t* settings)
+{
+    return policy.quality_visible && settings && obs_data_get_int(settings, qualityKey) == 0;
+}
+
 bool refresh_quality_warning(obs_properties_t* properties, obs_property_t*, obs_data_t* settings)
 {
+    const auto policy = ui::policy(selection_from(settings, false));
     obs_property_set_visible(obs_properties_get(properties, qualityWarningKey),
-        obs_data_get_int(settings, qualityKey) == 0);
+        quality_warning_visible(policy, settings));
     return true;
 }
 
@@ -1196,7 +1204,6 @@ struct UiLive {
     bool preview_open{};
     bool nr_present{};
     bool nr_enabled{};
-    bool shared_nvof{true};
     uint64_t frames{};
     uint64_t hits{};
     std::string refusal;
@@ -1211,7 +1218,6 @@ UiLive ui_live(obs_properties_t* properties)
     live.preview_open = tap->controller && tap->controller->alive() && !tap->stopping;
     live.nr_present = tap->nrPresent;
     live.nr_enabled = tap->nrEnabled;
-    live.shared_nvof = tap->sharedNvof;
     live.frames = tap->flowFrames;
     live.hits = tap->flowHits;
     live.refusal = tap->lastRefusal;
@@ -1266,6 +1272,18 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     const auto policy = ui::policy(selection);
     const auto live = ui_live(properties);
 
+    // Hide controls whose consumer never runs on the selected backend: the
+    // presenter reads Quality only for NativeVfg and builds Reflex only for
+    // NativeVfg. The Shared NVOF toggle is not read by any presenter, so it
+    // stays hidden for every backend while the status row keeps reporting the
+    // NR feed. GPU cut detection and the FPS overlay stay visible everywhere:
+    // the shared compare feeds every backend's cut reset and record_present_copy
+    // also draws the HUD, XeFG's proxy backbuffer included.
+    set_visible(properties, qualityKey, policy.quality_visible);
+    set_visible(properties, qualityWarningKey, quality_warning_visible(policy, settings));
+    set_visible(properties, "vfg_shared_nvof", policy.shared_nvof_visible);
+    set_visible(properties, "vfg_xess_runtime_info", policy.xess_runtime_visible);
+
     if (auto* mult = obs_properties_get(properties, "vfg_multiplier")) {
         obs_property_list_clear(mult);
         for (uint32_t value = ui::multiplier_min; value <= policy.multiplier_limit; ++value) {
@@ -1298,12 +1316,13 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
 
     if (auto* lowLatency = obs_properties_get(properties, "vfg_low_latency")) {
         const bool forced = policy.low_latency_reason_key != nullptr;
+        obs_property_set_visible(lowLatency, policy.low_latency_visible);
         obs_property_set_enabled(lowLatency, !forced);
         obs_property_set_long_description(lowLatency, obs_module_text(
             forced ? "VFG.Hint.LowLatencyXeFg" : "VFG.Hint.LowLatency"));
     }
     if (auto* notice = obs_properties_get(properties, "vfg_low_latency_notice")) {
-        obs_property_set_visible(notice, policy.low_latency_reason_key != nullptr);
+        obs_property_set_visible(notice, policy.low_latency_visible && policy.low_latency_reason_key != nullptr);
         obs_property_set_description(notice, obs_module_text(
             policy.low_latency_reason_key ? policy.low_latency_reason_key : "VFG.Status.LowLatencyForced"));
     }
@@ -1404,7 +1423,10 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     set_info(properties, "vfg_xess_runtime_info", runtimeInfo);
 
     const ui::SharedNvofInput sharedInput{
-        live.preview_open, live.shared_nvof, live.nr_present, live.nr_enabled, live.frames, live.hits};
+        // The Shared NVOF toggle is dormant (no presenter reads the session
+        // flag), so the status row reports the live feed instead of a saved
+        // value that changes nothing.
+        live.preview_open, true, live.nr_present, live.nr_enabled, live.frames, live.hits};
     const auto shared = ui::shared_nvof_status_text(sharedInput,
         [](const char* key) { return std::string(obs_module_text(key)); });
     set_info(properties, "vfg_shared_nvof_status", shared);

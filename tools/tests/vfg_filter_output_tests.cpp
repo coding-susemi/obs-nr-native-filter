@@ -322,8 +322,12 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         expect(property != nullptr, key);
         return property;
     };
-    auto* group = get("vfg_grp_core");
-    expect(obs_property_next(&group) && group == get("vfg_grp_ab"), "A/B group follows core");
+    {
+        auto* coreGroup = get("vfg_grp_core");
+        expect(std::string_view(obs_property_description(coreGroup)) == text("VFG.Group.Core"),
+            "core group header is locale-driven");
+        expect(obs_property_next(&coreGroup) && coreGroup == get("vfg_grp_ab"), "A/B group follows core");
+    }
     auto* backend = get("vfg_backend");
     auto* tier = get("vfg_pushflow_tier");
     auto* optIn = get("vfg_experimental_anr");
@@ -381,6 +385,28 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     obs_data_set_int(values.get(), "vfg_quality_mode", 1);
     expect(obs_property_modified(qualityChoice, values.get()) && !obs_property_visible(qualityWarning),
         "Balanced quality hides the warning");
+    obs_data_set_int(values.get(), "vfg_quality_mode", 0);
+    expect(obs_property_modified(qualityChoice, values.get()) && obs_property_visible(qualityWarning),
+        "Fast quality shows the warning on Native");
+    // Native consumes the gated controls: the quality mode and Reflex. GPU cut
+    // detection and the FPS overlay stay visible for every backend, and the
+    // Shared NVOF toggle has no presenter reader.
+    expect(obs_property_visible(qualityChoice) && obs_property_visible(get("vfg_low_latency")) &&
+        obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")),
+        "Native keeps quality, low latency, cut detection, and FPS overlay");
+    expect(!obs_property_visible(get("vfg_shared_nvof")), "Shared NVOF toggle stays hidden without a reader");
+    expect(!obs_property_visible(get("vfg_xess_runtime_info")), "Native hides the XeSS runtime row");
+    {
+        auto savedValues = settings();
+        obs_data_set_int(savedValues.get(), "vfg_backend", 3);
+        auto savedFilter = source(filterId, savedValues.get());
+        const auto savedProps = properties(savedFilter.get());
+        expect(!obs_property_visible(obs_properties_get(savedProps.get(), "vfg_quality_mode")) &&
+            obs_property_visible(obs_properties_get(savedProps.get(), "vfg_gpu_shot_change")) &&
+            obs_property_visible(obs_properties_get(savedProps.get(), "vfg_fps_overlay")) &&
+            obs_property_visible(obs_properties_get(savedProps.get(), "vfg_xess_runtime_info")),
+            "libobs applies the saved XeFG backend when it opens the sheet");
+    }
     std::printf("PASS VFG Veyra controls: dedup default=1 live_anchor default=true warning_gated_by_quality (label=%s)\n",
         text("VFG.QualityWarning").c_str());
     std::fflush(stdout);
@@ -419,6 +445,13 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
             std::string_view::npos, "XeFG discloses forced low latency");
     status_has(get("vfg_xess_runtime_info"), "XeSS 3.0.2 runtime");
     status_has(get("vfg_shared_nvof_status"), "Unavailable");
+    expect(!obs_property_visible(get("vfg_quality_mode")) && !obs_property_visible(get("vfg_quality_warning")) &&
+        !obs_property_visible(get("vfg_shared_nvof")),
+        "switching to XeFG with Fast selected hides the Native-only warning and the unread Shared NVOF toggle");
+    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")),
+        "XeFG keeps GPU cut detection and the FPS overlay the proxy backbuffer draws");
+    expect(obs_property_visible(get("vfg_low_latency")) && obs_property_visible(get("vfg_low_latency_notice")) &&
+        obs_property_visible(get("vfg_xess_runtime_info")), "XeFG keeps forced low latency and the XeSS runtime row");
     expect(!obs_property_visible(get("vfg_xemfg_opt_in")), "XeFG hides XeMFG opt-in");
     std::printf("PASS VFG XeFG controls: multiplier=2x split_compare=off hud_lock=off low_latency=forced\n");
     std::fflush(stdout);
@@ -462,6 +495,11 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     expect(obs_property_modified(get("vfg_xemfg_dll_path"), values.get()), "refresh XeMFG DLL path");
     status_has(status, "look valid");
     expect(obs_property_visible(get("vfg_hud_lock")), "XeMFG keeps HUD lock");
+    expect(!obs_property_visible(get("vfg_quality_mode")) && !obs_property_visible(get("vfg_low_latency")) &&
+        !obs_property_visible(get("vfg_low_latency_notice")) && !obs_property_visible(get("vfg_shared_nvof")),
+        "XeMFG hides quality mode, Reflex, and Shared NVOF");
+    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")) &&
+        obs_property_visible(get("vfg_xess_runtime_info")), "XeMFG keeps cut detection, FPS overlay, and the XeSS row");
     {
         const std::string oversizedPath(600, 'x');
         obs_data_set_string(values.get(), "vfg_xemfg_dll_path", oversizedPath.c_str());
@@ -479,6 +517,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     obs_data_set_int(values.get(), "vfg_multiplier", 2);
     obs_data_set_int(values.get(), "vfg_backend", 0);
     expect(obs_property_modified(backend, values.get()), "return to Native after VFG UI checks");
+    expect(obs_property_visible(qualityWarning), "returning to Native restores the Fast quality warning");
 
     {
         auto input = source("vfg_test_color");
@@ -667,6 +706,11 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     status_has(status, "select nvngx_dlssg.dll");
     obs_data_set_int(values.get(), "vfg_backend", 1);
     expect(obs_property_modified(backend, values.get()), "return to PushFlow");
+    expect(!obs_property_visible(get("vfg_quality_mode")) && !obs_property_visible(get("vfg_low_latency")) &&
+        !obs_property_visible(get("vfg_shared_nvof")) && !obs_property_visible(get("vfg_xess_runtime_info")),
+        "PushFlow hides quality mode, Reflex, Shared NVOF, and the XeSS row");
+    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")),
+        "PushFlow keeps GPU cut detection and the FPS overlay");
     const auto runtime = scratch / L"inert-pushflow";
     expect(SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", runtime.c_str()) != FALSE, "isolate PushFlow discovery");
     obs_data_set_int(values.get(), "vfg_pushflow_tier", 1);
@@ -697,6 +741,12 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     status_has(obs_properties_get(blockedProps.get(), "vfg_status"), "Experimental ANR requires explicit opt-in");
     expect(!obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_anr_dll_path")),
         "persisted DLL path stays hidden without opt-in");
+    expect(!obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_quality_mode")) &&
+        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_low_latency")) &&
+        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_shared_nvof")) &&
+        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_xess_runtime_info")) &&
+        obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_gpu_shot_change")),
+        "ANR hides quality mode, Reflex, Shared NVOF, and the XeSS row and keeps generic controls");
     struct RefusalLog {
         log_handler_t prior{};
         void* param{};
