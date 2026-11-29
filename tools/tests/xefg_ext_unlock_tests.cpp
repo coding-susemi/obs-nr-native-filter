@@ -5,13 +5,14 @@
 // the fg78 build identity in its NT headers and the five reference patch sites
 // at their exact RVAs inside its own .text. The installer therefore resolves,
 // stages and writes a real mapped image; no production provider is touched.
-// Eight cases cover the acceptance clauses: the 5/5 install with the session
-// ceiling, the derived capability report, a corrupted U4, a duplicated U2
+// Nine cases cover the acceptance clauses: the 5/5 install with the session
+// ceiling, the derived capability report, confirm() rolling back when the
+// provider report stays unchanged, a corrupted U4, a duplicated U2
 // signature, the fg95 stamp, the N=1 refusal, the XeFg-only process owner
 // (wrong backend, ignored XeMfg path, rollback), and destruction without
 // calling rollback (restoring the mapped image and releasing the claim). The
-// corrupted, repeated, and destruction-path cases also prove the image is
-// byte-identical to its pre-install snapshot.
+// rollback, corrupted, repeated, and destruction-path cases also prove the
+// image is byte-identical to its pre-install snapshot.
 #include "xefg_ext_unlock.h"
 
 #include <windows.h>
@@ -583,6 +584,67 @@ void case_destroy_without_rollback()
         sha256_before.c_str(), sha256_applied.c_str(), sha256_after.c_str());
 }
 
+// Provider reports the stock ceiling (below configured - 1) after install:
+// confirm() must roll back every patch, release the owner claim, report
+// applied=false and reason=report_unchanged, and leave the mapped image
+// sha256-identical to its pre-install snapshot.
+void case_confirm_report_unchanged()
+{
+    struct EnvVarGuard {
+        const wchar_t* name;
+        explicit EnvVarGuard(const wchar_t* key, const wchar_t* value) : name(key)
+        {
+            expect(SetEnvironmentVariableW(name, value) != 0, "set env knob");
+        }
+        ~EnvVarGuard() { SetEnvironmentVariableW(name, nullptr); }
+        EnvVarGuard(const EnvVarGuard&) = delete;
+        EnvVarGuard& operator=(const EnvVarGuard&) = delete;
+    };
+
+    FixtureModule fixture = load_fresh();
+    expect(!xefg_ext::installed(), "no owner before report-unchanged case");
+    expect(reported_max(fixture.module) == 3, "stock fixture reports 3 before install");
+    const ImageSnapshot before = snapshot_image(fixture.module);
+    const std::string sha256_before = snapshot_sha256(before);
+
+    std::string sha256_applied;
+    {
+        EnvVarGuard report_max(L"OBS_NR_TEST_XESS_REPORT_MAX", L"3");
+        UnlockSession session;
+        const UnlockReport installed = session.install(fixture.module, 6);
+        expect(installed.applied && installed.sites == 5, "install applies before confirm");
+        expect(xefg_ext::installed(), "applied install owns the process");
+        sha256_applied = snapshot_sha256(snapshot_image(fixture.module));
+        expect(sha256_applied != sha256_before, "install modifies mapped image before confirm");
+
+        const uint32_t reported = reported_max(fixture.module);
+        expect(reported == 3, "fixture reports stock ceiling 3 while overridden");
+
+        const UnlockReport confirmed = session.confirm(reported, 6);
+        print_report("confirm-report-unchanged", confirmed);
+        expect(!confirmed.applied, "confirm rolls back when report stays below configured-1");
+        expect(confirmed.sites == 0, "rolled-back report clears site count");
+        expect(std::strcmp(confirmed.reason, "report_unchanged") == 0,
+            "reason is report_unchanged");
+        expect(!session.applied(), "session reports not applied after confirm rollback");
+        expect(!session.report().applied
+                && std::strcmp(session.report().reason, "report_unchanged") == 0,
+            "session report retains report_unchanged");
+        expect(!xefg_ext::installed(), "confirm rollback releases the process owner claim");
+    }
+
+    const ImageSnapshot after = snapshot_image(fixture.module);
+    const std::string sha256_after = snapshot_sha256(after);
+    expect(sha256_after == sha256_before, "mapped image sha256 matches pre-install snapshot");
+    expect(image_identical(fixture.module, before),
+        "confirm rollback restores mapped image byte-for-byte");
+    expect(reported_max(fixture.module) == 3, "provider reports stock ceiling after rollback");
+
+    std::printf("  sha256_before =%s\n  sha256_applied=%s\n  sha256_after  =%s\n"
+                "  reason=report_unchanged applied=false installed=false\n",
+        sha256_before.c_str(), sha256_applied.c_str(), sha256_after.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -607,6 +669,7 @@ int main(int argc, char** argv)
     const Case cases[] = {
         {"apply-ceiling", case_apply_ceiling},
         {"derived-report", case_derived_report},
+        {"confirm-report-unchanged", case_confirm_report_unchanged},
         {"corrupted-u4", case_corrupted_u4},
         {"duplicate-u2", case_duplicate_u2},
         {"unsupported-family", case_unsupported_family},
