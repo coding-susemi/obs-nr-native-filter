@@ -69,7 +69,6 @@ public:
     const PaceNative& native() const noexcept { return native_; }
     const PaceCounters& counters() const noexcept { return counters_; }
     double render_ms() const noexcept;
-    void note_fed_ms(double ms) noexcept { fed_ms_ = ms; }
 
 private:
     void note_burst(int64_t now, uint32_t multiplier);
@@ -87,7 +86,7 @@ private:
     int64_t deadline_{}, step_{};
     uint32_t last_index_{}, last_multiplier_{};
     int64_t last_gap_at_{-1}, window_start_{}, gap_min_{}, gap_max_{};
-    double gap_sum_{}, inside_sum_{}, fed_ms_{};
+    double gap_sum_{}, inside_sum_{};
     uint64_t gaps_{};
     bool presenting_{};
 };

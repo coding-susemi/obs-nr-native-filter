@@ -1123,6 +1123,7 @@ void apply_settings(Tap& tap, obs_data_t* settings)
         tap.controller->set_adaptive_target_fps(tap.adaptiveTargetFps);
         tap.controller->set_dedup_mode(tap.dedupMode);
         tap.controller->set_live_anchor(tap.liveAnchor);
+        tap.controller->set_multiplier(tap.multiplier);
         if (tap.dedupMode != previousDedup || tap.liveAnchor != previousLiveAnchor)
             blog(LOG_INFO, "[vfg] live settings applied dedup_mode=%u live_anchor=%u", tap.dedupMode, tap.liveAnchor);
     }

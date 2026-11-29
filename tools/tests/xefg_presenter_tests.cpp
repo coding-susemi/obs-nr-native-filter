@@ -11,6 +11,7 @@
 // wrong-hash runtimes. The mock DLLs append every ABI call to a file so the
 // assertions are made from observed state, not from the presenter's claims.
 #include "fg_controller.h"
+#include "xefg_ext_unlock.h"
 #include "xefg_ext_pace.h"
 #include "xefg_ext_write.h"
 #include "xefg_presenter.h"
@@ -422,6 +423,72 @@ void presenter_lifecycle(const fs::path& runtimeDir, const fs::path& scratch)
         "exactly one teardown pair");
     std::printf("PASS xefg_presenter: lifecycle init -> destroy -> xell_destroy order "
         "swapchain_less=1 owns_presentation=1\n");
+}
+
+// The presenter must take the documented guarded install entry, not the raw
+// session install. The provider derives its own report from the image, so the
+// applied session reports 5 while a non-XeFg session with the same stale
+// switches reports the stock 3: the guard is reachable from the product path
+// and no byte is patched for the wrong backend.
+void unlock_guard_reachability(const fs::path& extDir, const fs::path& scratch)
+{
+    const auto logPath = scratch / L"unlock-guard.log";
+    const auto callLog = scratch / L"unlock-guard-calls.log";
+    std::error_code ignored;
+    fs::remove(logPath, ignored);
+    fs::remove(callLog, ignored);
+    EnvScope env;
+    trust_mock(env, extDir, callLog.wstring());
+    auto device = make_d3d12_device();
+    TestWindow window;
+    FILE* file = nullptr;
+    _wfopen_s(&file, logPath.c_str(), L"wb");
+    expect(file != nullptr, "unlock guard log");
+    struct File { FILE*& f; ~File() { if (f) fclose(f); } } close{file};
+    const auto run = [&](Backend backend) {
+        Session session = make_session(device.Get(), extDir);
+        session.backend = backend;
+        session.multiplier = 6;
+        session.xefgRequestMultiplier = 6;
+        session.xefgStabilityMask = static_cast<LONG>(xefg_mask_mfg_unlock | xefg_mask_extra_pacing);
+        const wchar_t path[] = L"C:\\xemfg\\xemfg.dll";
+        std::copy(path, path + std::size(path), session.xemfgDllPath);
+        Gpu gpu(session, window.hwnd, 2, false);
+        auto runtime = std::make_unique<XeFgRuntime>();
+        expect(runtime->open(extDir.wstring(), file) == XeFgLoadStatus::Ok,
+            "unlock guard runtime admitted");
+        XeFgPresenter presenter(gpu, session, file);
+        expect(presenter.open(std::move(runtime)), "unlock guard session initializes");
+        expect(presenter.close(), "unlock guard session closes");
+        expect(!xefg_ext::installed(), "close releases the provider claim");
+    };
+    // The applied XeFg session runs first, so the non-XeFg session below is
+    // refused while a previous apply is in the same process history.
+    run(Backend::XeFg);
+    run(Backend::XeMfg);
+    if (file) {
+        std::fclose(file);
+        file = nullptr;
+    }
+    const auto log = read_text(logPath);
+    expect(count_occurrences(log, "event=xefg_ext_coexist xemfg_path_ignored=1\n") == 1,
+        "one coexist line for the XeFg session");
+    expect(count_occurrences(log, "event=xefg_unlock applied=1") == 1, "one applied unlock");
+    const auto applied = line_with(log, "event=xefg_unlock applied=1");
+    expect(applied.find("family=fg78 sites=5/5") != std::string::npos,
+        "the XeFg session applied all five sites");
+    const auto refusedAt = log.find("event=xefg_unlock applied=0");
+    expect(refusedAt != std::string::npos, "the non-XeFg session reports a refusal");
+    const auto refused = line_with(log.substr(refusedAt), "event=xefg_unlock applied=0");
+    expect(field_of(refused, "reason=") == "backend_not_xefg",
+        "the non-XeFg refusal names the backend guard");
+    expect(log.find("event=xefg_count requested=6 ceiling=5 configured=6 reported_max=5") !=
+        std::string::npos, "the applied session reports the patched ceiling");
+    expect(log.find("event=xefg_count requested=6 ceiling=1 configured=2 reported_max=3 observed=0 "
+        "source=getter reason=backend_not_xefg recovery=0") != std::string::npos,
+        "the refused session reports the stock ceiling and no live request");
+    std::printf("PASS xefg_presenter: unlock_guard applied=1 coexist=1 backend_not_xefg=1 "
+        "patched_report=5 stock_report=3\n");
 }
 
 void forced_low_latency(const fs::path& runtimeDir, const fs::path& scratch)
@@ -1212,6 +1279,8 @@ void count_live_switch_child(const fs::path& extDir, const fs::path& presenterEx
     session.publish(1, 4, 16'666'667);
     session.await_frames(2);
     session.controller->set_multiplier(6);
+    expect(session.controller->live_settings().xefgRequestMultiplier == 6,
+        "the live setter publishes the request into the session view");
     session.publish(5, 8, 16'666'667);
     session.await_frames(7);
     wait_for_log(session.logPath, "event=xefg_count requested=6 ceiling=5 configured=6", 1, 20000,
@@ -1867,6 +1936,7 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     loader_contract(runtimeDir, scratch);
     real_runtime_probe(scratch);
     presenter_lifecycle(runtimeDir, scratch);
+    unlock_guard_reachability(extDir, scratch);
     forced_low_latency(runtimeDir, scratch);
     sleep_refusal_fallback(runtimeDir, scratch);
     happy_child(runtimeDir, presenterExe, scratch);

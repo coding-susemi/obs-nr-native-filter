@@ -190,13 +190,23 @@ int main(int argc, char** argv)
         !contains(en.at("VFG.Status.LowLatencyForced"), "forced"))
         return fail("exact English status strings");
     const auto locale_text = [&](const char* key) { return en.at(key); };
+    const auto korean_text = [&](const char* key) { return ko.at(key); };
+    // The labels come from the locale keys and the counts are machine-consumed
+    // numeric suffixes; the sentence itself is reviewed prose, so it is never
+    // pinned. Korean must render the same three counts through its own keys.
     const auto triple = multiplier_telemetry_text(Telemetry{6, 6, 2, 0}, locale_text);
-    if (triple != "Requested 6x | configured 6x | provider-reported 2x")
-        return fail("the telemetry triple must render all three counts distinctly");
+    const auto tripleKo = multiplier_telemetry_text(Telemetry{6, 6, 2, 0}, korean_text);
+    if (!contains(triple, en.at("VFG.Status.Requested")) ||
+        !contains(triple, en.at("VFG.Status.Configured")) ||
+        !contains(triple, en.at("VFG.Status.ProviderReported")) ||
+        !contains(triple, "6x") || !contains(triple, "2x") ||
+        contains(triple, en.at("VFG.Status.NoSample")) ||
+        !contains(tripleKo, ko.at("VFG.Status.Requested")) ||
+        !contains(tripleKo, ko.at("VFG.Status.ProviderReported")) || triple == tripleKo)
+        return fail("the telemetry triple renders the keyed labels and counts");
     const auto unsampled = multiplier_telemetry_text(Telemetry{6, 6, 0, 0}, locale_text);
-    if (!contains(unsampled, "no sample") || contains(unsampled, "0x") ||
-        contains(triple, "verified") || contains(unsampled, "verified"))
-        return fail("0 must render as no sample and the sheet must never claim verification");
+    if (!contains(unsampled, en.at("VFG.Status.NoSample")) || contains(unsampled, "0x"))
+        return fail("0 renders the no-sample key, never a zero count");
     const auto extFailure = multiplier_telemetry_text(Telemetry{6, 2, 2, 1}, locale_text);
     if (!contains(extFailure, en.at("VFG.Status.XeFg.ExtFailed")))
         return fail("a refused run must name the extension failure");

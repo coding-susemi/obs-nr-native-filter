@@ -117,12 +117,12 @@ void PaceEngine::record_gap(int64_t now, uint32_t multiplier)
         const int n = std::snprintf(line, sizeof line,
             "multiplier=%u frame_ms=%.2f fps=%.1f target_ms=%.2f gap_avg_ms=%.2f "
             "gap_min_ms=%.2f gap_max_ms=%.2f frames=%llu scheduler_calls=%llu refused=%llu "
-            "inside_ms=%.2f deadline_calls=%llu rebased=%llu clamped=%llu render_est_ms=%.2f fed_ms=%.2f",
+            "inside_ms=%.2f deadline_calls=%llu rebased=%llu clamped=%llu render_est_ms=%.2f",
             multiplier, ms(period_), period_ ? 1000.0 / ms(period_) : 0.0, ms(interval_),
             1000.0 * gap_sum_ / clock_.ticks_per_second / gaps_, ms(gap_min_), ms(gap_max_),
             gaps_, counters_.calls, counters_.refused,
             counters_.calls ? 1000.0 * inside_sum_ / clock_.ticks_per_second / counters_.calls : 0.0,
-            counters_.deadlines, counters_.rebased, counters_.clamped, render_ms(), fed_ms_);
+            counters_.deadlines, counters_.rebased, counters_.clamped, render_ms());
         if (n > 0 && size_t(n) < sizeof line) report_(report_user_, {line, size_t(n)});
     }
     gaps_ = 0;

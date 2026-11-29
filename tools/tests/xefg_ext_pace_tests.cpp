@@ -312,22 +312,21 @@ void stats()
     Fake f;
     Burst b;
     PaceEngine e(f.clock(), {}, Fake::report, &f);
-    e.note_fed_ms(17);
     for (int frame = 0; frame <= 250; ++frame) {
         f.t = int64_t(frame) * 40;
         for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
         expect(f.reports.size() == static_cast<size_t>(frame / 125), "one line per 5000 ticks");
     }
     for (const auto& line : f.reports)
-        expect(std::count(line.begin(), line.end(), '=') == 16 &&
-            std::count(line.begin(), line.end(), ' ') == 15, "sixteen fields");
+        expect(std::count(line.begin(), line.end(), '=') == 15 &&
+            std::count(line.begin(), line.end(), ' ') == 14, "fifteen fields");
     expect(e.render_ms() == 10, "render time excludes blocking");
     // One long frame cannot move the median of fifteen established periods.
     f.t += 300;
     const auto before = f.t;
     b.present(e, 1);
     expect(f.t == before + 10, "median resists a hitch");
-    std::printf("windows=2 fields=16 median_after_hitch=40 %s\n", f.reports.back().c_str());
+    std::printf("windows=2 fields=15 median_after_hitch=40 %s\n", f.reports.back().c_str());
 }
 } // namespace
 

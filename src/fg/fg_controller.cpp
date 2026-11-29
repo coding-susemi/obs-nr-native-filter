@@ -1230,7 +1230,7 @@ void Controller::set_multiplier(uint32_t mult) noexcept
     options_.multiplier = mult;
     if (session_ && session_->view)
         InterlockedExchange(&session_->view->xefgRequestMultiplier,
-            options_.backend == Backend::XeFg ? static_cast<LONG>(mult) : 0);
+            options_.backend == Backend::XeFg && !options_.xefgStockCount ? static_cast<LONG>(mult) : 0);
 }
 LiveSettings Controller::live_settings() const noexcept
 {
