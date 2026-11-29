@@ -300,9 +300,15 @@ void frames(Feed& f)
     if (f.view.width < 320 || f.view.height < 180 || f.view.width > 7680 || f.view.height > 4320 ||
         !f.view.generation || !f.view.mapping[0])
         check(E_INVALIDARG, "unsupported session offer");
+    // The preview ceiling is per backend: the opt-in XeFG session may be asked
+    // for 6x, every local backend keeps max_multiplier. The provider decides the
+    // count it will actually run; the request is carried, not assumed.
+    const uint32_t previewLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
     const auto requested = f.cliMultiplier <= 1 ? 1u :
-        std::clamp<uint32_t>(f.view.multiplier ? f.view.multiplier : f.cliMultiplier, 2, max_multiplier);
+        std::clamp<uint32_t>(f.view.multiplier ? f.view.multiplier : f.cliMultiplier, 2, previewLimit);
     auto mult = f.previewMultiplier.effective(requested);
+    // XeFG may carry five generated frames (6x); every other backend keeps 4.
+    const uint32_t cadenceLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
     // Official XeFG is the 2x path. The runtime is admitted before any GPU
     // object exists: an unsigned, wrong-hash, or missing library must degrade to
     // a normal 1x preview instead of creating a window with no presentation.
@@ -311,7 +317,6 @@ void frames(Feed& f)
     if (f.view.backend == Backend::XeFg && mult > 1) {
         xefgRuntime = std::make_unique<XeFgRuntime>();
         if (xefgRuntime->open(xefg_directory(f.view), f.log) == XeFgLoadStatus::Ok) {
-            mult = std::min(mult, 2u);
             xeFgOwnsPresent = true;
         } else {
             mult = 1;
@@ -454,6 +459,12 @@ void frames(Feed& f)
                 fprintf(f.log, "event=xefg_init_failed_fallback_fault\n");
                 check(E_FAIL, "XeFG initialization failed");
             }
+            // The provider's measured count, not the request, drives cadence:
+            // a declined unlock still presents stock 2x and a declined count
+            // setter keeps the previous count, so pacing must follow what runs.
+            const auto configured = static_cast<uint32_t>(
+                InterlockedCompareExchange(&f.view.xefgConfigured, 0, 0));
+            if (configured >= 2 && configured <= 6) mult = configured;
             backend = std::move(owner);
             vfg = backend.get();
             break;
@@ -876,6 +887,14 @@ void frames(Feed& f)
             telemetry.shiftNs = result.shift * 100;
             phaseArrivalNs = static_cast<uint64_t>(repaired->phaseArrivalNs);
         }
+        if (interpolate && f.view.backend == Backend::XeFg) {
+            // XeFG follows the count its provider actually selected: a live
+            // setter switch moves the cadence with it, and a declined one keeps
+            // the previous total instead of pacing for a count that is not run.
+            const auto configured = static_cast<uint32_t>(
+                InterlockedCompareExchange(&f.view.xefgConfigured, 0, 0));
+            if (configured >= 2 && configured <= 6) mult = configured;
+        }
         telemetry.multiplier = interpolate ? mult : 1u;
         contentFps = rate.observe(b.timestampNs, ++uniqueOrdinal, staticHold);
         // A live-anchor session accepts the 24 Hz band's alternating 33/50 ms
@@ -912,9 +931,14 @@ void frames(Feed& f)
                 displayEpoch = epoch;
                 monitorHz = window_refresh(f.window);
             }
-            const auto requested = telemetry.adaptiveTargetFps;
-            const auto selected = adaptive_multiplier(static_cast<AdaptiveBackend>(f.view.backend), mult,
-                contentFps, requested > 1 ? static_cast<double>(requested) : monitorHz);
+            // The stock adaptive selector caps XeFG at 2x because the stock
+            // provider only offers that count. The opt-in session carries the
+            // configured total instead, so cadence and provider agree; every
+            // other backend keeps the measured log-distance selection.
+            const auto requestedTarget = telemetry.adaptiveTargetFps;
+            const auto selected = f.view.backend == Backend::XeFg ? mult :
+                adaptive_multiplier(static_cast<AdaptiveBackend>(f.view.backend), mult,
+                    contentFps, requestedTarget > 1 ? static_cast<double>(requestedTarget) : monitorHz);
             telemetry.multiplier = multiplierGate.update(selected, static_cast<int64_t>(b.timestampNs / 100));
             if (contentFps > 0 && !halfRate.first)
                 period = static_cast<uint64_t>(std::clamp(1e9 / contentFps, 7'500'000.0, 50'000'000.0) + 0.5);
@@ -925,8 +949,8 @@ void frames(Feed& f)
         const auto previousTarget = !live && (adaptive || period == lastPeriod) ? predecessor : 0;
         lastPeriod = period;
         auto plan = !anchor || !period ? CadencePlan{} : adaptive || variable ?
-            plan_cadence_adaptive(phaseArrivalNs, previousTarget, period, activeMult) :
-            plan_cadence(phaseArrivalNs, previousTarget, period, activeMult);
+            plan_cadence_adaptive(phaseArrivalNs, previousTarget, period, activeMult, cadenceLimit) :
+            plan_cadence(phaseArrivalNs, previousTarget, period, activeMult, cadenceLimit);
         LiveAnchorClock::Timing timing{};
         if (live) {
             const auto phase = plan.originalNs ? plan.originalNs - phaseArrivalNs : 0;
@@ -1108,12 +1132,26 @@ void frames(Feed& f)
 int wmain(int argc, wchar_t** argv)
 {
     using namespace nr::fg::vfg;
+    // The launch multiplier is carried numerically: "off" or "<n>x" for
+    // 1..6, so the opt-in 6x request reaches the presenter as argv, not only
+    // through the shared header. Anything else exits 2 before any session I/O.
     uint32_t cliMult = 0;
     if (argc == 6) {
-        if (wcscmp(argv[5], L"off") == 0) cliMult = 1;
-        else if (wcscmp(argv[5], L"2x") == 0) cliMult = 2;
-        else if (wcscmp(argv[5], L"3x") == 0) cliMult = 3;
-        else if (wcscmp(argv[5], L"4x") == 0) cliMult = 4;
+        if (wcscmp(argv[5], L"off") == 0) {
+            cliMult = 1;
+        } else {
+            const auto* text = argv[5];
+            uint64_t value = 0;
+            bool digits = false;
+            while (*text >= L'0' && *text <= L'9') {
+                digits = true;
+                value = value * 10 + static_cast<uint64_t>(*text - L'0');
+                if (value > 6) break;
+                ++text;
+            }
+            if (digits && value >= 1 && value <= 6 && text[0] == L'x' && text[1] == L'\0')
+                cliMult = static_cast<uint32_t>(value);
+        }
     }
     if (!cliMult) return 2;
 

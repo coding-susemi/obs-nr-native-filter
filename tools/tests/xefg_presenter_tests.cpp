@@ -204,6 +204,9 @@ Session make_session(ID3D12Device* device, const fs::path& runtimeDir)
     session.height = 720;
     session.adapter = device->GetAdapterLuid();
     session.multiplier = 2;
+    // Every real launch publishes the request; a zero request is reserved for
+    // the controller's stock-2x recovery session.
+    session.xefgRequestMultiplier = 2;
     session.generation = 1;
     session.launchEpoch = 1;
     const auto dir = runtimeDir.wstring();
@@ -485,7 +488,7 @@ struct ProducerFixture {
     {
         return ipc::FrameKey{0x51u, static_cast<uint32_t>(producer->generation()), frame, tick, 1, 2};
     }
-    void publish(uint64_t frame, uint64_t tick, bool shotCut)
+    void publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667)
     {
         const uint32_t bar = static_cast<uint32_t>((frame * 40) % (shape.width - 64));
         std::fill(pixels.begin(), pixels.end(), 0xFF102030u);
@@ -503,7 +506,7 @@ struct ProducerFixture {
         flow.shotCut = shotCut;
         flow.hasSharedMv = true;
         flow.currColor = key(frame, tick);
-        flow.prevColor = frame > 1 ? key(frame - 1, tick - 16'666'667) :
+        flow.prevColor = frame > 1 ? key(frame - 1, tick - intervalNs) :
             key(0x1000, 0x1000ull * 16'666'667ull);
         const ipc::FlowBundle bundle{motion.Get(), flow.currColor, flow};
         const auto status = producer->publish(color.Get(), tick, clock_ns(), false, tick, nullptr, 50,
@@ -600,6 +603,14 @@ void happy_child(const fs::path& runtimeDir, const fs::path& presenterExe, const
     expect(count_occurrences(log, "event=session_finished exit_reason=0") == 1, "clean session exit");
     expect(count_occurrences(calls, "xefg_destroy") == 4, "four swapchain destroys");
     expect(count_occurrences(calls, "xell_destroy") == 4, "four XeLL destroys");
+    expect(count_occurrences(log, "event=xefg_count requested=2 ceiling=1 configured=2 reported_max=3 observed=0 source=absent") == 4,
+        "every locked 2x generation keeps one interpolation");
+    expect(count_occurrences(calls, "xefg_get_init_params") == 0,
+        "the stock mock has no count getter and the presenter never calls one");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames") == 0,
+        "a stock 2x session never calls the count setter");
+    expect(count_occurrences(log, "event=xefg_observed observed=2 configured=2") >= 1,
+        "the stock session is observed at two frames");
     expect(count_occurrences(calls, "xefg_tag_constants") >= 8, "every original tagged");
     expect(count_occurrences(calls, "xefg_tag_resource") >= 24, "depth, motion, and backbuffer tagged");
     expect(calls.find(" type=1 validity=1 state=0 w=896 h=504 format=41 ") != std::string::npos,
@@ -956,11 +967,457 @@ void real_live_present(const fs::path& directory, const fs::path& scratch)
     real_live_run(directory, scratch, 0, "off");
 }
 
+// The extended fixture is built beside the stock runtime directory and copied
+// under the admitted name, exactly like the stock mock is staged by CMake.
+fs::path extended_runtime(const fs::path& runtimeDir)
+{
+    const auto source = runtimeDir.parent_path() / L"libxess_fg_ext.dll";
+    expect(fs::exists(source), "extended count fixture was built");
+    const auto dir = runtimeDir.parent_path() / L"xess-fg-ext";
+    std::error_code error;
+    fs::create_directories(dir, error);
+    expect(!error, "extended runtime directory");
+    fs::copy_file(source, dir / L"libxess_fg.dll", fs::copy_options::overwrite_existing, error);
+    expect(!error, "extended count fixture copy");
+    fs::copy_file(runtimeDir / L"libxell.dll", dir / L"libxell.dll",
+        fs::copy_options::overwrite_existing, error);
+    expect(!error, "extended libxell copy");
+    return dir;
+}
+
+std::string line_with(const std::string& text, const char* needle)
+{
+    const auto at = text.find(needle);
+    expect(at != std::string::npos, needle);
+    const auto end = text.find('\n', at);
+    return text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+// One controller-driven XeFG session against a chosen runtime directory. The
+// request and the unlock switch are launch options; every assertion reads the
+// presenter log or the mock's recorded ABI calls, never the presenter's claim.
+struct CountSession {
+    fs::path logPath, callPath, runtimeDir, presenterExe;
+    std::wstring name;
+    std::unique_ptr<EnvScope> env;
+    std::unique_ptr<ProducerFixture> fixture;
+    std::unique_ptr<Controller> controller;
+
+    CountSession(std::wstring tag, const fs::path& runtime, const fs::path& exe,
+        const fs::path& scratch, uint32_t serial)
+        : logPath(scratch / (tag + L"-presenter.log")), callPath(scratch / (tag + L"-calls.log")),
+          runtimeDir(runtime), presenterExe(exe), name(std::move(tag))
+    {
+        std::error_code ignored;
+        fs::remove(logPath, ignored);
+        fs::remove(callPath, ignored);
+        env = std::make_unique<EnvScope>();
+        trust_mock(*env, runtimeDir, callPath.wstring());
+        env->set(L"OBS_NR_VFG_PRESENTER", presenterExe.wstring());
+        env->set(L"OBS_NR_VFG_LOG", logPath.wstring());
+        env->clear(L"OBS_NR_TEST_STALL_WORKER_MS");
+        fixture = std::make_unique<ProducerFixture>(mapping_name(name.c_str(), serial), 1280, 720,
+            896, 504);
+    }
+    LaunchOptions options(uint32_t multiplier, bool unlock, bool adaptive = false,
+        uint32_t targetFps = 0) const
+    {
+        LaunchOptions value{};
+        value.backend = Backend::XeFg;
+        value.multiplier = multiplier;
+        value.xessRuntimeDir = runtimeDir.wstring();
+        value.xefgStabilityMask = unlock ? xefg_mask_mfg_unlock : 0u;
+        value.adaptiveFg = adaptive ? 1u : 0u;
+        value.adaptiveTargetFps = targetFps;
+        value.fpsOverlay = 1;
+        value.lowLatency = 1;
+        return value;
+    }
+    void start(uint32_t multiplier, bool unlock, bool adaptive = false, uint32_t targetFps = 0)
+    {
+        controller = std::make_unique<Controller>(options(multiplier, unlock, adaptive, targetFps));
+        auto offer = fixture->producer->connect(controller->peer());
+        expect(controller->offer(offer, fixture->shape, fixture->luid), "count offer");
+        expect(WaitForSingleObject(fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
+            "count handshake");
+    }
+    void await_initialized(size_t count) const
+    {
+        ::wait_initialized(logPath, *controller, "xefg", count);
+    }
+    void publish(uint64_t first, uint64_t count, uint64_t intervalNs, uint64_t cutFrame = 0)
+    {
+        const auto start = clock_ns();
+        for (uint64_t frame = first; frame < first + count; ++frame) {
+            const auto tick = start + frame * intervalNs;
+            while (clock_ns() < tick) Sleep(1);
+            fixture->publish(frame, tick, frame == cutFrame, intervalNs);
+        }
+    }
+    void await_frames(size_t count)
+    {
+        wait_for_log(logPath, "event=xefg_frame ", count, 20000, "count originals presented",
+            controller.get());
+    }
+    void stop()
+    {
+        controller->stop();
+        wait_for([&] { return !controller->alive(); }, 10000, "count presenter exit");
+        expect(fixture->producer->retire() == ipc::Status::Ok, "count producer retire");
+        controller.reset();
+    }
+    std::string log() const { return read_text(logPath); }
+    std::string calls() const { return read_text(callPath); }
+};
+
+void count_6x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-6x", extDir, presenterExe, scratch, 20);
+    session.start(6, true);
+    expect(session.controller->live_settings().xefgRequestMultiplier == 6,
+        "the 6x request reaches the session header");
+    session.await_initialized(1);
+    session.publish(1, 10, 16'666'667);
+    session.await_frames(6);
+    wait_for_log(session.logPath, "event=xefg_observed observed=6", 1, 20000,
+        "provider observed six frames", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(log.find("event=offer mode=6x") != std::string::npos, "argv carries 6x");
+    const auto count = line_with(log, "event=xefg_count requested=6");
+    expect(count.find("ceiling=5 configured=6 reported_max=5 observed=0 source=getter reason=ok recovery=0") !=
+        std::string::npos, "6x uses the measured five-frame ceiling");
+    const auto unlock = line_with(log, "event=xefg_unlock applied=1");
+    expect(unlock.find("family=fg78 sites=5/5") != std::string::npos, "unlock installed five sites");
+    expect(calls.find("xefg_init hwnd=") != std::string::npos &&
+        calls.find("max_interpolations=5 ui_mode=1") != std::string::npos,
+        "init asks for the five-frame session ceiling");
+    expect(count_occurrences(calls, "xefg_get_init_params") == 1, "getter called exactly once");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=5 ceiling=5 result=0") == 1,
+        "exactly one setter(5)");
+    std::printf("PASS xefg_presenter: count_6x argv=6x header=6 ceiling=5 configured=6 "
+        "setter=5 observed=6\n");
+}
+
+void count_4x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-4x", extDir, presenterExe, scratch, 21);
+    session.start(4, true);
+    session.await_initialized(1);
+    session.publish(1, 10, 16'666'667);
+    session.await_frames(6);
+    wait_for_log(session.logPath, "event=xefg_observed observed=4", 1, 20000,
+        "provider observed four frames", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    const auto count = line_with(log, "event=xefg_count requested=4");
+    expect(count.find("ceiling=5 configured=4 reported_max=5 observed=0 source=getter reason=ok") !=
+        std::string::npos, "4x selects the count under the five-frame ceiling");
+    expect(calls.find("max_interpolations=5 ui_mode=1") != std::string::npos,
+        "init keeps the five-frame ceiling");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=3 ceiling=5 result=0") == 1,
+        "exactly one setter(3)");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames") == 1,
+        "no extra count calls on a stable session");
+    std::printf("PASS xefg_presenter: count_4x ceiling=5 configured=4 max_interpolations=5 setter=3 "
+        "observed=4\n");
+}
+
+void count_live_switch_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-live", extDir, presenterExe, scratch, 22);
+    session.start(4, true);
+    session.await_initialized(1);
+    session.publish(1, 4, 16'666'667);
+    session.await_frames(2);
+    session.controller->set_multiplier(6);
+    session.publish(5, 8, 16'666'667);
+    session.await_frames(7);
+    wait_for_log(session.logPath, "event=xefg_count requested=6 ceiling=5 configured=6", 1, 20000,
+        "live switch reports configured=6", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(count_occurrences(log, "event=session_started backend=xefg") == 1, "no reopen on a live switch");
+    expect(count_occurrences(log, "event=offer mode=4x") == 1 &&
+        log.find("event=offer mode=6x") == std::string::npos, "one offer at the launch request");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=5 ceiling=5 result=0") == 1,
+        "exactly one setter(5) for the live switch");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=3 ceiling=5 result=0") == 1,
+        "the open-time setter(3) stays the only other call");
+    std::printf("PASS xefg_presenter: count_live 4x -> 6x setter=5 once configured=6 no_reopen=1\n");
+}
+
+void count_ceiling_refusal_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-refusal", extDir, presenterExe, scratch, 23);
+    session.env->set(L"OBS_NR_TEST_XESS_REPORT_MAX", L"3");
+    session.start(4, true);
+    session.await_initialized(1);
+    session.publish(1, 4, 16'666'667);
+    session.await_frames(2);
+    session.controller->set_multiplier(6);
+    session.publish(5, 6, 16'666'667);
+    session.await_frames(6);
+    wait_for_log(session.logPath, "event=xefg_setter_refused requested=6 count=5 ceiling=3 configured=4",
+        1, 20000, "ceiling three refuses the 6x count", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    const auto refusal = line_with(log, "event=xefg_setter_refused requested=6");
+    expect(refusal.find("result=-4 reason=invalid_argument") != std::string::npos,
+        "the provider refused the count with INVALID_ARGUMENT");
+    expect(log.find("event=xefg_count requested=6 ceiling=3 configured=6") == std::string::npos,
+        "the refused request never reports configured=6");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=5 ceiling=3 result=-4") == 1,
+        "the mock rejected the above-ceiling count");
+    const auto observed = line_with(log, "event=xefg_observed");
+    expect(observed.find("observed=4") != std::string::npos, "the session keeps running at 4x");
+    std::printf("PASS xefg_presenter: count_refusal ceiling=3 request=6 setter=5 refused=-4 kept=4x\n");
+}
+
+void count_reopen_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession locked(L"count-locked", extDir, presenterExe, scratch, 24);
+    locked.start(2, false);
+    locked.await_initialized(1);
+    locked.publish(1, 4, 16'666'667);
+    locked.await_frames(2);
+    locked.controller->set_multiplier(6);
+    locked.publish(5, 4, 16'666'667);
+    wait_for_log(locked.logPath, "event=xefg_count_reopen_required requested=6 ceiling=1 configured=2",
+        1, 20000, "a stock ceiling asks for a reopen", locked.controller.get());
+    locked.await_frames(4);
+    locked.stop();
+    const auto lockedLog = locked.log();
+    expect(count_occurrences(lockedLog, "event=xefg_count requested=2 ceiling=1 configured=2") == 1,
+        "the 2x session keeps ceiling=1 configured=2");
+    expect(count_occurrences(lockedLog, "event=xefg_count_reopen_required") == 1,
+        "exactly one reopen request is logged");
+    expect(lockedLog.find("reason=stock_ceiling") != std::string::npos, "the reopen names its reason");
+    expect(count_occurrences(locked.calls(), "xefg_set_num_interpolated_frames") == 0,
+        "a stock ceiling never calls the setter");
+    // The reopen is a new session, as the property sheet performs it.
+    CountSession reopened(L"count-reopened", extDir, presenterExe, scratch, 25);
+    reopened.start(6, true);
+    reopened.await_initialized(1);
+    reopened.publish(1, 6, 16'666'667);
+    reopened.await_frames(3);
+    wait_for_log(reopened.logPath, "event=xefg_count requested=6 ceiling=5 configured=6", 1, 20000,
+        "the reopened session reports configured=6", reopened.controller.get());
+    reopened.stop();
+    expect(reopened.log().find("event=offer mode=6x") != std::string::npos,
+        "the reopened session was launched with 6x");
+    std::printf("PASS xefg_presenter: count_reopen locked=ceiling1/configured2 reopen_once=1 "
+        "reopened=ceiling5/configured6\n");
+}
+
+void count_declined_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-declined", extDir, presenterExe, scratch, 26);
+    session.env->set(L"OBS_NR_TEST_XESS_REPORT_MAX", L"3");
+    session.start(6, true);
+    session.await_initialized(1);
+    session.publish(1, 8, 16'666'667);
+    session.await_frames(4);
+    wait_for_log(session.logPath, "event=xefg_observed observed=2 configured=2", 1, 20000,
+        "the declined session presents stock two frames", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto count = line_with(log, "event=xefg_count requested=6");
+    expect(count.find("ceiling=1 configured=2 reported_max=3") != std::string::npos,
+        "a declined unlock keeps one interpolation");
+    expect(count.find("reason=report_unchanged") != std::string::npos,
+        "the refusal names the unchanged report");
+    const auto unlock = line_with(log, "event=xefg_unlock");
+    expect(unlock.find("applied=0") != std::string::npos && unlock.find("sites=0/5") != std::string::npos,
+        "the declined unlock rolled every site back");
+    expect(count_occurrences(session.calls(), "xefg_set_num_interpolated_frames") == 0,
+        "no setter call without a measured ceiling");
+    std::printf("PASS xefg_presenter: count_declined requested=6 ceiling=1 configured=2 observed=2 "
+        "reason=report_unchanged\n");
+}
+
+void count_report_two_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-report2", extDir, presenterExe, scratch, 27);
+    session.env->set(L"OBS_NR_TEST_XESS_REPORT_COUNT", L"2");
+    session.start(6, true);
+    session.await_initialized(1);
+    session.publish(1, 8, 16'666'667);
+    session.await_frames(4);
+    wait_for_log(session.logPath, "event=xefg_observed observed=2 configured=6", 1, 20000,
+        "a two-frame provider is reported as observed=2 at configured=6", session.controller.get());
+    session.stop();
+    expect(line_with(session.log(), "event=xefg_count requested=6").find("configured=6") !=
+        std::string::npos, "the request is still reported as configured");
+    std::printf("PASS xefg_presenter: count_report2 configured=6 observed=2 (provider stayed at two)\n");
+}
+
+void count_setter_failure_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-setter-fail", extDir, presenterExe, scratch, 28);
+    session.env->set(L"OBS_NR_TEST_XESS_SETTER_FAIL", L"-1000");
+    auto options = session.options(4, true);
+    session.controller = std::make_unique<Controller>(options);
+    auto offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid),
+        "setter failure offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
+        "setter failure handshake");
+    wait_for_log(session.logPath, "event=xefg_setter_refused requested=4 count=3", 1, 20000,
+        "the provider setter failure is logged", session.controller.get());
+    wait_for([&] { return session.controller->exit_reason() == ExitReason::Fault; }, 10000,
+        "setter failure faults the presenter");
+    expect(session.controller->begin_async_fallback_relaunch(), "stock-2x recovery begins");
+    RelaunchState state = RelaunchState::Idle;
+    wait_for([&] {
+        state = session.controller->poll_async_fallback_relaunch();
+        return state == RelaunchState::Ready;
+    }, 20000, "stock-2x recovery ready");
+    expect(state == RelaunchState::Ready, "stock-2x recovery reached Ready");
+    offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid),
+        "stock-2x recovery offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
+        "stock-2x recovery handshake");
+    session.await_initialized(1);
+    session.publish(1, 6, 16'666'667);
+    wait_for_log(session.logPath, "event=xefg_recovery_observed observed=2 requested=2 configured=2",
+        1, 20000, "recovery is announced only after an observed 2x", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(log.find("event=controller_xefg_stock_2x_relaunch requested=4 refusal=-1000") !=
+        std::string::npos, "the controller relaunched the stock-2x recovery");
+    const auto recovery = line_with(log, "event=xefg_count requested=2 ceiling=1 configured=2");
+    expect(recovery.find("reason=stock_recovery recovery=1") != std::string::npos,
+        "the recovery session initializes with one interpolation");
+    expect(recovery.find("source=getter") != std::string::npos,
+        "the recovery still reads the provider's own ceiling");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames") == 1,
+        "the recovery never repeats the failed setter");
+    expect(count_occurrences(log, "event=xefg_count_reopen_required") == 0,
+        "the stock recovery needs no further reopen");
+    std::printf("PASS xefg_presenter: count_setter_failure setter=-1000 relaunch=stock_2x once "
+        "observed=2 no_second_setter=1\n");
+}
+
+void count_5x_cadence_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-5x", extDir, presenterExe, scratch, 29);
+    session.start(5, true);
+    session.await_initialized(1);
+    session.publish(1, 12, 16'666'667, 9);
+    session.await_frames(10);
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(line_with(log, "event=xefg_count requested=5").find("ceiling=5 configured=5") !=
+        std::string::npos, "5x configures four generated frames");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=4 ceiling=5 result=0") == 1,
+        "exactly one setter(4)");
+    std::vector<std::string> frames;
+    for (const auto& line : split_lines(log))
+        if (line.find("event=xefg_frame ") != std::string::npos) frames.push_back(line);
+    expect(frames.size() >= 8, "at least eight 5x originals presented");
+    size_t cutIndex = frames.size();
+    for (size_t index = 0; index < frames.size(); ++index) {
+        if (frames[index].find(" shot_cut=1 ") == std::string::npos) continue;
+        cutIndex = index;
+        expect(frames[index].find(" reset=1 ") != std::string::npos, "the cut resets history");
+    }
+    expect(cutIndex < frames.size(), "the cut frame was presented");
+    expect(cutIndex >= 3, "three paired originals precede the cut");
+    for (size_t index = cutIndex - 3; index < cutIndex; ++index)
+        expect(frames[index].find(" reset=0 ") != std::string::npos,
+            "consecutive 5x originals keep reset=0 before the cut");
+    for (size_t index = cutIndex + 1; index < frames.size(); ++index)
+        expect(frames[index].find(" reset=0 ") != std::string::npos,
+            "consecutive 5x originals keep reset=0 after the cut");
+    expect(count_occurrences(log, "event=present_vfg_subframe") == 0,
+        "XeFG presents no synthetic subframes");
+    std::printf("PASS xefg_presenter: count_5x configured=5 setter=4 cut_reset=1 paired_reset=0 "
+        "subframes=0\n");
+}
+
+void count_adaptive_6x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"count-adaptive-6x", extDir, presenterExe, scratch, 30);
+    session.start(6, true, true, 180);
+    session.await_initialized(1);
+    session.publish(1, 14, 33'333'333);
+    session.await_frames(9);
+    wait_for_log(session.logPath, "event=cadence_locked period_ns=33333333", 1, 20000,
+        "30 fps content locks the 30 Hz cadence band", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    expect(line_with(log, "event=xefg_count requested=6").find("configured=6") != std::string::npos,
+        "the provider stays at the configured six frames");
+    size_t zeroRuns = 0, best = 0;
+    for (const auto& line : split_lines(log)) {
+        if (line.find("event=xefg_frame ") == std::string::npos) continue;
+        if (line.find(" reset=0 ") == std::string::npos) { zeroRuns = 0; continue; }
+        best = std::max(best, ++zeroRuns);
+    }
+    expect(best >= 3, "adaptive 6x cadence admits consecutive pairs for the measured count");
+    std::printf("PASS xefg_presenter: count_adaptive_6x input=30fps target=180 configured=6 "
+        "cadence=33333333 paired_run=%zu\n", best);
+}
+
+void launch_argument_contract(const fs::path& presenterExe, const fs::path& scratch)
+{
+    // A real mapping makes the parse observable: with an accepted argument the
+    // presenter reaches session validation and writes unsupported_session_version;
+    // a rejected argument exits 2 before it opens the log.
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0,
+        static_cast<DWORD>(sizeof(Session)), nullptr);
+    expect(mapping != nullptr, "argument mapping");
+    void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Session));
+    expect(view != nullptr, "argument mapping view");
+    std::memset(view, 0, sizeof(Session));
+    UnmapViewOfFile(view);
+    const auto run = [&](const std::wstring& mode, const fs::path& logPath) {
+        std::error_code ignored;
+        fs::remove(logPath, ignored);
+        const auto args = L"1 " + std::to_wstring(reinterpret_cast<uintptr_t>(mapping)) + L" \"" +
+            scratch.wstring() + L"\" \"" + logPath.wstring() + L"\" " + mode;
+        std::wstring command = L"\"" + presenterExe.wstring() + L"\" " + args;
+        std::vector<wchar_t> buffer(command.begin(), command.end());
+        buffer.push_back(L'\0');
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        expect(CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startup, &process), "spawn presenter argument probe");
+        WaitForSingleObject(process.hProcess, 10000);
+        DWORD code = 1;
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return code;
+    };
+    const auto accepted = run(L"6x", scratch / L"arg-6x.log");
+    const auto acceptedLog = read_text(scratch / L"arg-6x.log");
+    expect(accepted == 2 && acceptedLog.find("unsupported_session_version") != std::string::npos,
+        "6x parses and reaches session validation");
+    const auto refused = run(L"7x", scratch / L"arg-7x.log");
+    expect(refused == 2 && !fs::exists(scratch / L"arg-7x.log"), "7x exits 2 before any session");
+    CloseHandle(mapping);
+    std::printf("PASS xefg_presenter: launch_args 6x=parsed(reaches_validation) 7x=exit2_no_session\n");
+}
+
 void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     expect(fs::exists(runtimeDir / L"libxess_fg.dll") && fs::exists(runtimeDir / L"libxell.dll"),
         "mock runtime fixtures exist");
     expect(fs::exists(presenterExe), "mock presenter exists");
+    const auto extDir = extended_runtime(runtimeDir);
     constants_contract();
     depth_contract(runtimeDir, scratch);
     loader_contract(runtimeDir, scratch);
@@ -972,6 +1429,17 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     watchdog_child(runtimeDir, presenterExe, scratch);
     refusal_child(runtimeDir, presenterExe, scratch, false);
     refusal_child(runtimeDir, presenterExe, scratch, true);
+    launch_argument_contract(presenterExe, scratch);
+    count_6x_child(extDir, presenterExe, scratch);
+    count_4x_child(extDir, presenterExe, scratch);
+    count_live_switch_child(extDir, presenterExe, scratch);
+    count_ceiling_refusal_child(extDir, presenterExe, scratch);
+    count_reopen_child(extDir, presenterExe, scratch);
+    count_declined_child(extDir, presenterExe, scratch);
+    count_report_two_child(extDir, presenterExe, scratch);
+    count_setter_failure_child(extDir, presenterExe, scratch);
+    count_5x_cadence_child(extDir, presenterExe, scratch);
+    count_adaptive_6x_child(extDir, presenterExe, scratch);
 }
 } // namespace
 

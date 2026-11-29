@@ -6,7 +6,9 @@
 // child process. The real swapchain is created through the factory the
 // presenter passes in, exactly like the official library creates its proxy.
 #include <windows.h>
+#include <algorithm>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -93,6 +95,34 @@ constexpr uint32_t kExtThunkSize = 16;
 constexpr uint32_t kExtStamp = 0x69CB0F4Du;
 constexpr uint32_t kExtSizeOfImage = 0x015ED000u;
 constexpr uint32_t kExtU3ImmRva = 0x1A517Du + 1;
+
+// The provider-side count state the extended fixture exposes. The stock,
+// ext and xell builds share one translation unit, so every count symbol lives
+// behind the ext macro: the stock library deliberately exports neither count
+// function and keeps reporting two frames.
+uint32_t g_init_ceiling = 1;
+uint32_t g_active_frames = 1;
+
+uint32_t env_count(const wchar_t* name)
+{
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(name, value, ARRAYSIZE(value));
+    if (!length || length >= ARRAYSIZE(value)) return 0;
+    wchar_t* end{};
+    const auto parsed = wcstoul(value, &end, 10);
+    return end && !*end && parsed ? static_cast<uint32_t>(parsed) : 0;
+}
+
+LONG env_setter_failure()
+{
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(L"OBS_NR_TEST_XESS_SETTER_FAIL", value,
+        ARRAYSIZE(value));
+    if (!length || length >= ARRAYSIZE(value)) return 0;
+    wchar_t* end{};
+    const auto parsed = wcstol(value, &end, 10);
+    return end && !*end ? parsed : 0;
+}
 
 // Zero-filled code payload wide enough to contain every reference RVA. It is
 // referenced from ext_prepare so the linker keeps it, and it lives in its own
@@ -236,9 +266,11 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetProperties(xefg_swapc
     if (!properties) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     *properties = {};
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
-    const uint32_t interpolations = ext_installed_interpolations();
-    properties->maxSupportedInterpolations = interpolations;
-    log_line("xefg_get_properties max_interpolations=%u derived=1", interpolations);
+    const uint32_t installed = ext_installed_interpolations();
+    const auto reported = env_count(L"OBS_NR_TEST_XESS_REPORT_MAX");
+    properties->maxSupportedInterpolations = reported ? reported : installed;
+    log_line("xefg_get_properties max_interpolations=%u derived=1",
+        properties->maxSupportedInterpolations);
 #else
     properties->maxSupportedInterpolations = 3;
     log_line("xefg_get_properties max_interpolations=3");
@@ -263,6 +295,42 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetEnabled(xefg_swapchai
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
 
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetNumInterpolatedFrames(
+    xefg_swapchain_handle_t, uint32_t numInterpolatedFrames)
+{
+    // Counts above the ceiling recorded at initialization are refused exactly
+    // like the documented ABI. OBS_NR_TEST_XESS_SETTER_FAIL forces any result on
+    // every call so the presenter's stock-2x recovery path is observable.
+    const LONG forced = env_setter_failure();
+    if (forced) {
+        log_line("xefg_set_num_interpolated_frames count=%u ceiling=%u result=%ld forced=1",
+            numInterpolatedFrames, g_init_ceiling, forced);
+        return static_cast<xefg_swapchain_result_t>(forced);
+    }
+    if (numInterpolatedFrames == 0 || numInterpolatedFrames > g_init_ceiling) {
+        log_line("xefg_set_num_interpolated_frames count=%u ceiling=%u result=-4",
+            numInterpolatedFrames, g_init_ceiling);
+        return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    g_active_frames = numInterpolatedFrames;
+    log_line("xefg_set_num_interpolated_frames count=%u ceiling=%u result=0 active=%u",
+        numInterpolatedFrames, g_init_ceiling, g_active_frames);
+    return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+}
+
+XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainD3D12GetInitializationParameters(
+    xefg_swapchain_handle_t, xefg_swapchain_d3d12_init_params_t* parameters)
+{
+    if (!parameters) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    *parameters = {};
+    parameters->maxInterpolatedFrames = g_init_ceiling;
+    log_line("xefg_get_init_params max_interpolated_frames=%u active=%u", g_init_ceiling,
+        g_active_frames);
+    return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+}
+#endif
+
 XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetLatencyReduction(xefg_swapchain_handle_t, void* context)
 {
     log_line("xefg_latency_reduction context=%p", context);
@@ -286,10 +354,9 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetPresentId(xefg_swapch
 {
     log_line("xefg_present_id present_id=%u", presentId);
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
-    // A synthetic burst derived from the installed immediate: the presenter can
-    // assert per-present output counts above 2x without a real GPU workload.
-    log_line("xefg_mock_ext burst frames=%u present_id=%u", 1u + ext_installed_interpolations(),
-        presentId);
+    // A synthetic burst derived from the active count: the presenter can assert
+    // per-present output counts above 2x without a real GPU workload.
+    log_line("xefg_mock_ext burst frames=%u present_id=%u", 1u + g_active_frames, presentId);
 #endif
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
@@ -300,7 +367,11 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetLastPresentStatus(xef
     if (!status) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     *status = {};
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
-    status->framesPresented = 1u + ext_installed_interpolations();
+    // One fixture reports the count the presenter actually selected; the
+    // OBS_NR_TEST_XESS_REPORT_COUNT override models a provider that keeps
+    // reporting two frames even though it accepted a higher count.
+    const auto forced = env_count(L"OBS_NR_TEST_XESS_REPORT_COUNT");
+    status->framesPresented = forced ? forced : 1u + g_active_frames;
 #else
     status->framesPresented = 2;
 #endif
@@ -328,6 +399,12 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChainDe
     log_line("xefg_init hwnd=%p size=%ux%u format=%u buffers=%u max_interpolations=%u ui_mode=%u",
         static_cast<void*>(window), description->Width, description->Height, description->Format,
         description->BufferCount, parameters->maxInterpolatedFrames, static_cast<unsigned>(parameters->uiMode));
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+    g_init_ceiling = parameters->maxInterpolatedFrames ? parameters->maxInterpolatedFrames : 1;
+    g_active_frames = g_init_ceiling;
+    log_line("xefg_init_ceiling max_interpolated_frames=%u active=%u", g_init_ceiling,
+        g_active_frames);
+#endif
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap;
     const HRESULT hr = factory->CreateSwapChainForHwnd(queue, window, description, fullscreen, nullptr, &swap);
     if (FAILED(hr)) {

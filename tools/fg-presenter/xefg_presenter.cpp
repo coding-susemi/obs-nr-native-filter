@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "xefg_presenter.h"
+#include "xefg_ext_unlock.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -260,6 +261,10 @@ struct XeFgPresenter::Impl {
     xell_context_handle_t xell{};
     ComPtr<IDXGISwapChain3> proxy;
     XeFgGuides guides;
+    // One unlock transaction per provider session. It stays installed for the
+    // lifetime of the swapchain and is rolled back in close() before the module
+    // is released.
+    UnlockSession unlock;
     uint32_t presentId{};
     uint64_t pairId{};
     uint64_t presents{};
@@ -267,8 +272,14 @@ struct XeFgPresenter::Impl {
     xefg_swapchain_present_status_t lastPresent{};
     xefg_swapchain_result_t lastStatus{};
     uint32_t lastFrames{}, lastEnabled{};
+    uint32_t requested{}, ceiling{}, configured{}, reportedMax{};
+    LONG lastObserved{};
+    // Last live request already acted on. A refused count is not retried on
+    // every present; only a newly published request is processed.
+    LONG lastRequest{};
     bool statusLogged{}, sleepFailureLogged{}, faulted{}, closed{}, initialized{}, latencyReduction{};
     bool forcedNotice{};
+    bool stockRecovery{}, recoveryReported{};
 };
 
 XeFgPresenter::XeFgPresenter(Gpu& gpu, Session& session, FILE* log)
@@ -313,13 +324,48 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     }
     xellResult = a.xell_set_sleep_mode(s.xell, &sleep);
     if (xellResult != XELL_RESULT_SUCCESS) return fail("xell_set_sleep_mode", xellResult);
+    // The request is the live shared-memory value. Zero is the controller's
+    // stock-2x recovery marker: no count request and no setter, so a provider
+    // whose setter already failed is never asked again.
+    const LONG liveRequest = InterlockedCompareExchange(&s.session.xefgRequestMultiplier, 0, 0);
+    s.lastRequest = liveRequest;
+    s.stockRecovery = liveRequest == 0;
+    s.requested = s.stockRecovery ? 2u
+                                  : std::clamp<uint32_t>(static_cast<uint32_t>(liveRequest), 2u, 6u);
+    s.configured = 2;
+    s.ceiling = 1;
+    const bool countExports = a.set_num_interpolated_frames != nullptr &&
+        a.d3d12_get_initialization_parameters != nullptr;
+    // The unlock is written into the mapped provider image before the context
+    // exists, then confirmed against the provider's own report. A refused or
+    // unchanged report rolls every site back before initialization.
+    const bool unlockWanted = !s.stockRecovery && s.requested > 2 && countExports &&
+        (static_cast<uint32_t>(InterlockedCompareExchange(&s.session.xefgStabilityMask, 0, 0)) &
+            xefg_mask_mfg_unlock) != 0;
+    UnlockReport unlockReport{};
+    if (unlockWanted) {
+        HMODULE fgModule = nullptr;
+        if (const auto getVersion = a.get_version; getVersion &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(getVersion), &fgModule))
+            unlockReport = s.unlock.install(fgModule, s.requested);
+    }
     auto result = a.d3d12_create_context(s.gpu.d3d_device(), &s.swapchain);
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_create_context", result);
     xefg_swapchain_properties_t properties{};
     result = a.get_properties(s.swapchain, &properties);
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("get_properties", result);
-    const uint32_t interpolations = std::min<uint32_t>(1, properties.maxSupportedInterpolations);
-    if (!interpolations) return fail("max_supported_interpolations", properties.maxSupportedInterpolations);
+    s.reportedMax = properties.maxSupportedInterpolations;
+    if (!properties.maxSupportedInterpolations) return fail("max_supported_interpolations", 0);
+    if (unlockReport.applied)
+        unlockReport = s.unlock.confirm(properties.maxSupportedInterpolations, s.requested);
+    // Init asks for the session ceiling, never the caller's count: the ceiling
+    // is what allows a later in-place switch, and a 2x request keeps one
+    // interpolation so the stock provider sees its documented configuration.
+    if (countExports && unlockReport.applied)
+        s.ceiling = std::min<uint32_t>(properties.maxSupportedInterpolations, xe_fg_session_ceiling);
+    const uint32_t interpolations = s.ceiling;
     result = a.set_latency_reduction(s.swapchain, s.xell);
     if (s.log) fprintf(s.log, "event=xefg_latency_reduction result=%d\n", static_cast<int>(result));
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("set_latency_reduction", result);
@@ -350,6 +396,64 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
             fprintf(s.log, "event=xefg_set_enabled_refused reason=latency_reduction\n");
         return fail("set_enabled", result);
     }
+    // Read back the ceiling the provider actually applied, then select the
+    // measured count. Both count exports are optional: without them the session
+    // keeps one interpolation and never calls the setter.
+    const char* countSource = "absent";
+    InterlockedExchange(&s.session.xefgRefusalCode, 0);
+    if (countExports) {
+        xefg_swapchain_d3d12_init_params_t applied{};
+        if (a.d3d12_get_initialization_parameters(s.swapchain, &applied) ==
+                XEFG_SWAPCHAIN_RESULT_SUCCESS && applied.maxInterpolatedFrames) {
+            s.ceiling = std::clamp<uint32_t>(applied.maxInterpolatedFrames, 1u, xe_fg_session_ceiling);
+            countSource = "getter";
+        } else {
+            countSource = "params";
+        }
+        s.configured = std::clamp<uint32_t>(s.requested, 2u, s.ceiling + 1);
+        if (s.configured > 2) {
+            const auto count = s.configured - 1;
+            const auto selected = a.set_num_interpolated_frames(s.swapchain, count);
+            if (selected != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                InterlockedExchange(&s.session.xefgRefusalCode, static_cast<LONG>(selected));
+                const bool invalid = selected == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+                if (s.log) fprintf(s.log,
+                    "event=xefg_setter_refused requested=%u count=%u ceiling=%u configured=2 "
+                    "result=%d reason=%s%s\n",
+                    s.requested, count, s.ceiling, static_cast<int>(selected),
+                    invalid ? "invalid_argument" : "provider_error",
+                    invalid ? "" : " relaunch=stock_2x");
+                if (invalid) {
+                    s.configured = 2;
+                } else {
+                    // The provider disabled generation itself; only a new
+                    // stock-2x session can present, so fail into that recovery.
+                    s.faulted = true;
+                    (void)close();
+                    return false;
+                }
+            }
+        }
+    }
+    InterlockedExchange(&s.session.xefgRequested, static_cast<LONG>(s.requested));
+    InterlockedExchange(&s.session.xefgConfigured, static_cast<LONG>(s.configured));
+    const char* countReason = "ok";
+    if (s.stockRecovery) countReason = "stock_recovery";
+    else if (!countExports) countReason = "count_exports_absent";
+    else if (s.requested > 2 && !unlockWanted) countReason = "unlock_off";
+    else if (unlockWanted && !unlockReport.applied) countReason = unlockReport.reason;
+    else if (s.configured < s.requested) countReason = "ceiling_exceeded";
+    if (s.log) {
+        fprintf(s.log,
+            "event=xefg_count requested=%u ceiling=%u configured=%u reported_max=%u observed=%ld "
+            "source=%s reason=%s recovery=%d\n",
+            s.requested, s.ceiling, s.configured, s.reportedMax, s.lastObserved, countSource,
+            countReason, s.stockRecovery ? 1 : 0);
+        if (unlockWanted)
+            fprintf(s.log, "event=xefg_unlock applied=%d family=%s sites=%u/%u reason=%s\n",
+                unlockReport.applied ? 1 : 0, unlockReport.family, unlockReport.sites,
+                xe_fg_session_ceiling, unlockReport.reason);
+    }
     s.initialized = true;
     if (s.log) {
         const auto version = s.runtime->swapchain_version();
@@ -375,6 +479,9 @@ bool XeFgPresenter::close() noexcept
         destroyed = s.runtime->api().destroy(s.swapchain);
         s.swapchain = nullptr;
     }
+    // The provider image outlives this generation: restore every staged byte
+    // before the module is released, whichever way the session ended.
+    s.unlock.rollback();
     if (s.xell && s.runtime) {
         xellDestroyed = s.runtime->api().xell_destroy(s.xell);
         s.xell = nullptr;
@@ -400,9 +507,9 @@ std::optional<FgPairTicket> XeFgPresenter::submit_pair(const FgPairDesc& pair, u
     auto& s = *impl_;
     if (!s.initialized) return {};
     // No backend subframes: the next original Present is what makes XeFG emit
-    // the interpolated frame, so the pair only carries the tick identity.
-    return FgPairTicket{++s.pairId, prevIndex, currIndex,
-        std::min(pair.effectiveMultiplier, 2u), 0, 0};
+    // every generated frame the configured count asks for, so the pair only
+    // carries the tick identity and the measured total.
+    return FgPairTicket{++s.pairId, prevIndex, currIndex, pair.effectiveMultiplier, 0, 0};
 }
 
 bool XeFgPresenter::subframe_ready(const FgPairTicket&, uint32_t sub)
@@ -456,6 +563,24 @@ void XeFgPresenter::log_present_status(uint32_t presentId)
     if (s.runtime->api().get_last_present_status(s.swapchain, &status) != XEFG_SWAPCHAIN_RESULT_SUCCESS)
         return;
     s.lastPresent = status;
+    // Observed is what the provider reports it presented, never what the
+    // request asked for. The sheet may only call a recovery complete once this
+    // reaches the two stock frames.
+    if (status.framesPresented) {
+        const auto observed = std::clamp<uint32_t>(status.framesPresented, 1u, 6u);
+        if (static_cast<LONG>(observed) != s.lastObserved) {
+            s.lastObserved = static_cast<LONG>(observed);
+            InterlockedExchange(&s.session.xefgObserved, static_cast<LONG>(observed));
+            if (s.log) fprintf(s.log,
+                "event=xefg_observed observed=%u configured=%u requested=%u ceiling=%u present_id=%u\n",
+                observed, s.configured, s.requested, s.ceiling, presentId);
+            if (s.stockRecovery && observed == 2 && !s.recoveryReported) {
+                s.recoveryReported = true;
+                if (s.log) fprintf(s.log,
+                    "event=xefg_recovery_observed observed=2 requested=2 configured=2 recovery=stock_2x\n");
+            }
+        }
+    }
     if (s.statusLogged && status.frameGenResult == s.lastStatus && status.framesPresented == s.lastFrames &&
         status.isFrameGenEnabled == s.lastEnabled)
         return;
@@ -480,6 +605,57 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
 {
     auto& s = *impl_;
     if (!s.initialized || !s.proxy || !s.swapchain) return std::nullopt;
+    // A live request may arrive after open. The initialized ceiling is the hard
+    // limit: only a session that can reach more than three outputs changes count
+    // in place; a stock 2x ceiling asks its caller to reopen instead of silently
+    // ignoring the request.
+    if (const LONG liveRequest = InterlockedCompareExchange(&s.session.xefgRequestMultiplier, 0, 0);
+        liveRequest > 0 && liveRequest != s.lastRequest) {
+        s.lastRequest = liveRequest;
+        const auto wanted = std::clamp<uint32_t>(static_cast<uint32_t>(liveRequest), 2u, 6u);
+        s.requested = wanted;
+        InterlockedExchange(&s.session.xefgRequested, static_cast<LONG>(wanted));
+        const auto& api = s.runtime->api();
+        if (!api.set_num_interpolated_frames || !api.d3d12_get_initialization_parameters) {
+            if (s.log) fprintf(s.log,
+                "event=xefg_count_reopen_required requested=%u ceiling=%u configured=%u "
+                "reason=count_exports_absent\n",
+                wanted, s.ceiling, s.configured);
+        } else if (s.ceiling > 2) {
+            const auto count = wanted - 1;
+            const auto selected = api.set_num_interpolated_frames(s.swapchain, count);
+            if (selected == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                s.configured = wanted;
+                InterlockedExchange(&s.session.xefgConfigured, static_cast<LONG>(s.configured));
+                InterlockedExchange(&s.session.xefgRefusalCode, 0);
+                if (s.log) fprintf(s.log,
+                    "event=xefg_count requested=%u ceiling=%u configured=%u reported_max=%u observed=%ld "
+                    "source=setter reason=ok recovery=0\n",
+                    s.requested, s.ceiling, s.configured, s.reportedMax, s.lastObserved);
+            } else if (selected == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT) {
+                // The provider refused the count (above its recorded ceiling):
+                // keep the previous count and report the refusal, not a fault.
+                InterlockedExchange(&s.session.xefgRefusalCode, static_cast<LONG>(selected));
+                if (s.log) fprintf(s.log,
+                    "event=xefg_setter_refused requested=%u count=%u ceiling=%u configured=%u "
+                    "result=%d reason=invalid_argument\n",
+                    wanted, count, s.ceiling, s.configured, static_cast<int>(selected));
+            } else {
+                InterlockedExchange(&s.session.xefgRefusalCode, static_cast<LONG>(selected));
+                if (s.log) fprintf(s.log,
+                    "event=xefg_setter_refused requested=%u count=%u ceiling=%u configured=%u "
+                    "result=%d reason=provider_error relaunch=stock_2x\n",
+                    wanted, count, s.ceiling, s.configured, static_cast<int>(selected));
+                s.faulted = true;
+                throw ipc::Error(ipc::Status::ProtocolError, E_FAIL, "XeFG count setter failed");
+            }
+        } else if (s.log) {
+            fprintf(s.log,
+                "event=xefg_count_reopen_required requested=%u ceiling=%u configured=%u "
+                "reason=stock_ceiling\n",
+                wanted, s.ceiling, s.configured);
+        }
+    }
     const auto& flow = original.flow;
     const bool shared = flow.owner == ipc::FlowOwner::NrOwned &&
         flow.provenance == ipc::FlowProvenance::Valid && flow.motion && flow.guideWidth && flow.guideHeight;

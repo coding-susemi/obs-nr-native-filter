@@ -97,12 +97,15 @@ struct CadencePlan {
     return !sawRepeat && b > a && b - a >= 14'000'000 && b - a <= 19'000'000;
 }
 
+// maxMultiplier is the backend's preview ceiling: 4 for every local backend,
+// and 6 for the opt-in XeFG session, whose provider can emit five generated
+// frames per original after the measured count is applied.
 [[nodiscard]] inline CadencePlan plan_cadence(uint64_t arrivalNs, uint64_t previousOriginalTargetNs,
-    uint64_t periodNs, uint32_t multiplier) noexcept
+    uint64_t periodNs, uint32_t multiplier, uint32_t maxMultiplier = 4) noexcept
 {
     if (std::none_of(detail::cadence_bands.begin(), detail::cadence_bands.end(),
             [periodNs](detail::CadenceBand band) { return periodNs == band.periodNs; }) ||
-        multiplier < 2 || multiplier > 4 || arrivalNs > UINT64_MAX - 2 * periodNs)
+        multiplier < 2 || multiplier > maxMultiplier || arrivalNs > UINT64_MAX - 2 * periodNs)
         return {};
     // Preserve phase across the 40 Hz source's non-uniform transport ticks.
     // On startup, its one-tick quantization needs up to 1/3 period extra lead.
@@ -120,10 +123,12 @@ struct CadencePlan {
 }
 
 [[nodiscard]] inline CadencePlan plan_cadence_adaptive(uint64_t arrivalNs,
-    uint64_t previousOriginalTargetNs, uint64_t contentPeriodNs, uint32_t effectiveMult) noexcept
+    uint64_t previousOriginalTargetNs, uint64_t contentPeriodNs, uint32_t effectiveMult,
+    uint32_t maxMultiplier = 4) noexcept
 {
     if (contentPeriodNs < 7'500'000 || contentPeriodNs > 50'000'000 ||
-        effectiveMult < 2 || effectiveMult > 4 || arrivalNs > UINT64_MAX - 2 * contentPeriodNs)
+        effectiveMult < 2 || effectiveMult > maxMultiplier ||
+        arrivalNs > UINT64_MAX - 2 * contentPeriodNs)
         return {};
     if (previousOriginalTargetNs && previousOriginalTargetNs <= UINT64_MAX - contentPeriodNs) {
         const auto proposed = previousOriginalTargetNs + contentPeriodNs;

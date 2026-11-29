@@ -119,6 +119,16 @@ constexpr bool backend_supports_auto_fallback(Backend backend) noexcept
     }
     return false;
 }
+// Preview multiplier ceiling per backend. max_multiplier stays the local limit;
+// only the opt-in XeFG session may ask its provider for five generated frames
+// (6x), and only when the measured count (not this clamp) allows it.
+constexpr uint32_t backend_multiplier_limit(Backend backend) noexcept
+{
+    return backend == Backend::XeFg ? 6u : max_multiplier;
+}
+// xefg_swapchain_result_t::XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT. src/fg
+// does not include the vendored SDK; the value is fixed by the published ABI.
+constexpr LONG xefg_invalid_argument = -4;
 // A degraded 1x session must not carry the failed backend's runtime selection
 // into the recovery child: multiplier 1 is accepted with those fields cleared.
 void clear_backend_fields(LaunchOptions& options) noexcept
@@ -726,7 +736,7 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     std::copy(options.xemfgDllPath.begin(), options.xemfgDllPath.end(), header.xemfgDllPath);
     // Stamp the requested multiplier before admission so a 1x recovery header is
     // validated under its real mode rather than the zero-initialised default.
-    header.multiplier = std::clamp<uint32_t>(options.multiplier, 1, max_multiplier);
+    header.multiplier = std::clamp<uint32_t>(options.multiplier, 1, backend_multiplier_limit(options.backend));
     require(validate_session_header(header), "VFG invalid session header");
     std::unique_ptr<anr::PinnedAddon> anrPin;
     if (backend_is_anr(options.backend) && !fallback) {
@@ -880,7 +890,7 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     HANDLE allowed[]{parent.value, mapping.value};
     require(UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allowed, sizeof(allowed), nullptr, nullptr), "VFG inheritance list");
     const auto num = [](HANDLE h) { return std::to_wstring(reinterpret_cast<uintptr_t>(h)); };
-    const auto mult = std::clamp<uint32_t>(options_.multiplier, 1, max_multiplier);
+    const auto mult = std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend));
     const auto modeStr = mult == 1 ? L"off" : (std::to_wstring(mult) + L"x");
     auto args = L"\"" + exe + L"\" " + num(parent.value) + L" " + num(mapping.value)
         + L" \"" + runtime + L"\" \"" + log + L"\" " + modeStr;
@@ -903,7 +913,9 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     view->adaptiveFg = options.adaptiveFg != 0;
     view->adaptiveTargetFps = options.adaptiveTargetFps <= LONG_MAX ? static_cast<LONG>(options.adaptiveTargetFps) : 0;
     InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg
-        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u, 6u)) : 0);
+        && !options_.xefgStockCount
+        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u,
+            backend_multiplier_limit(options_.backend))) : 0);
     require(CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, runtime.c_str(),
         &startup.StartupInfo, &child), "VFG start presenter");
@@ -992,9 +1004,10 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     require(relaunchSettled.value != nullptr, "VFG relaunch settled event");
     // Start relaunchWorker_ last, after session_ is committed, so constructor errors never deadlock unwind.
     if (!fallback && backend_supports_auto_fallback(options.backend)) {
+        // The recovery mode is decided when the child exits: an XeFG session
+        // whose count setter failed non-argument reopens as stock 2x with the
+        // same runtime, while every other failure keeps the 1x path.
         auto recovery = options_;
-        recovery.multiplier = 1;
-        clear_backend_fields(recovery);
         relaunchWorker_ = std::jthread([this, recovery = std::move(recovery)] { run_fallback(recovery); });
     }
     relaunchSettledEvent_ = relaunchSettled.release();
@@ -1107,7 +1120,25 @@ void Controller::run_fallback(LaunchOptions recovery)
             }
         }
         if (stopRequested_.load()) return;
-        write_event("event=controller_auto_fallback_1x_relaunch\n");
+        const LONG refusal = session_ && session_->view
+            ? InterlockedCompareExchange(&session_->view->xefgRefusalCode, 0, 0) : 0;
+        // A non-argument count-setter failure is the one case that retries with
+        // the provider still admitted: the stock-2x child keeps xessRuntimeDir,
+        // initializes with one interpolation and never calls the setter. An
+        // INVALID_ARGUMENT refusal is an out-of-range request, not a fault, and
+        // an admission failure has no refusal code at all.
+        const bool stockCount = recovery.backend == Backend::XeFg && recovery.multiplier > 2 &&
+            refusal != 0 && refusal != xefg_invalid_argument;
+        if (stockCount) {
+            recovery.multiplier = 2;
+            recovery.xefgStockCount = true;
+            write_event(("event=controller_xefg_stock_2x_relaunch requested=" +
+                std::to_string(options_.multiplier) + " refusal=" + std::to_string(refusal) + "\n").c_str());
+        } else {
+            recovery.multiplier = 1;
+            clear_backend_fields(recovery);
+            write_event("event=controller_auto_fallback_1x_relaunch\n");
+        }
         replacement_.reset(new Controller(recovery, true));
         if (stopRequested_.load()) replacement_.reset();
         relaunchState_.store(replacement_ ? RelaunchState::Ready : RelaunchState::Failed);
@@ -1123,8 +1154,13 @@ RelaunchState Controller::poll_async_fallback_relaunch() noexcept
     const auto result = relaunchState_.load();
     if (result == RelaunchState::Ready && !stopRequested_.load()) {
         std::swap(session_, replacement_->session_);
-        options_.multiplier = 1;
-        clear_backend_fields(options_);
+        if (replacement_->options_.xefgStockCount) {
+            options_.multiplier = 2;
+            options_.xefgStockCount = true;
+        } else {
+            options_.multiplier = 1;
+            clear_backend_fields(options_);
+        }
         ++launchEpoch_;
         sync_live_settings();
         relaunchState_.store(RelaunchState::Idle);
@@ -1220,8 +1256,8 @@ LiveSettings Controller::live_settings() const noexcept
         result.experimentalXeMfgOptIn = options_.experimentalXeMfgOptIn;
         result.xefgStabilityMask = xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask);
         result.sharedNvofEnabled = options_.sharedNvofEnabled;
-        result.xefgRequestMultiplier = options_.backend == Backend::XeFg
-            ? std::clamp<uint32_t>(options_.multiplier, 1u, 6u) : 0u;
+        result.xefgRequestMultiplier = options_.backend == Backend::XeFg && !options_.xefgStockCount
+            ? std::clamp<uint32_t>(options_.multiplier, 1u, backend_multiplier_limit(options_.backend)) : 0u;
         std::copy(options_.xessRuntimeDir.begin(), options_.xessRuntimeDir.end(), result.xessRuntimeDir);
         std::copy(options_.xemfgDllPath.begin(), options_.xemfgDllPath.end(), result.xemfgDllPath);
     }
@@ -1258,7 +1294,7 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     view->width = shape.width;
     view->height = shape.height;
     view->splitCompare = shape.splitCompare ? 1u : 0u;
-    view->multiplier = std::clamp<uint32_t>(options_.multiplier, 1, max_multiplier);
+    view->multiplier = std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend));
     view->quality = static_cast<uint32_t>(options_.quality);
     view->adapter = adapter;
     InterlockedExchange(&view->fpsOverlay, static_cast<LONG>(std::min<uint32_t>(options_.fpsOverlay, 2)));
@@ -1271,7 +1307,9 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     InterlockedExchange(&view->xefgStabilityMask,
         static_cast<LONG>(xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask)));
     InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg
-        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u, 6u)) : 0);
+        && !options_.xefgStockCount
+        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u,
+            backend_multiplier_limit(options_.backend))) : 0);
     InterlockedExchange(&view->sharedNvofEnabled, static_cast<LONG>(options_.sharedNvofEnabled));
     wcscpy_s(view->mapping, offer.mapping.c_str());
     if (!options_.monitorId.empty() && options_.monitorId.size() < ARRAYSIZE(view->monitorId)) {

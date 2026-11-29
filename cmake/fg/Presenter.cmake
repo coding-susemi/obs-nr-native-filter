@@ -159,7 +159,8 @@ add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
   tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_presenter.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp
-  tools/fg-presenter/xefg_ext_scan.cpp)
+  tools/fg-presenter/xefg_ext_scan.cpp tools/fg-presenter/xefg_ext_write.cpp
+  tools/fg-presenter/xefg_ext_unlock.cpp)
 target_compile_features(xefg_presenter_tests PRIVATE cxx_std_20)
 target_compile_definitions(xefg_presenter_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
   NR_FG_TEST_MOCK_XESS=1)
