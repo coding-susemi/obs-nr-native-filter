@@ -945,6 +945,12 @@ XeFgPresentStatus XeFgPresenter::last_present_status() const noexcept
         s.lastPresent.isFrameGenEnabled, true};
 }
 
+uint32_t XeFgPresenter::last_presented_count() const noexcept
+{
+    const auto& s = *impl_;
+    return s.statusLogged && s.lastPresent.framesPresented >= 1 ? s.lastPresent.framesPresented : 1u;
+}
+
 std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& original)
 {
     auto& s = *impl_;

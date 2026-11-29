@@ -93,6 +93,7 @@ public:
     bool close() noexcept override;
     bool owns_presentation() const noexcept override { return true; }
     std::optional<UINT> present_original(const FgOriginalDesc&) override;
+    uint32_t last_presented_count() const noexcept override;
     [[nodiscard]] XeFgPresentStatus last_present_status() const noexcept;
 private:
     bool tag_resource(ID3D12GraphicsCommandList*, uint32_t presentId, const XeFgTagRequest&);

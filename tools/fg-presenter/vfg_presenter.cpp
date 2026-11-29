@@ -526,6 +526,7 @@ void frames(Feed& f)
         }
     }
     bool shown = false;
+    bool validSharedChain = false;
     ContentHistory history;
     UniqueCadence cadence;
     uint64_t lastOriginalTarget{};
@@ -635,6 +636,7 @@ void frames(Feed& f)
         transport.reset(); previousObsTick = 0;
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
         sawRepeat = staticHold = false;
+        validSharedChain = false;
     };
     const auto ingest = [&] {
         std::array<unsigned, 2 * batch_capacity> pins{};
@@ -774,6 +776,8 @@ void frames(Feed& f)
             const auto id = vfg->present_original(original);
             if (!id) return retry();
             pid = *id;
+            const uint32_t emitted = vfg->last_presented_count();
+            if (emitted > 1) hudPresentedFrames += emitted - 1;
         } else {
             pid = gpu.present(gpu.input[index].Get(), false, split ? static_cast<int>(index) : -1,
                 split ? f.split.current() : 50, split && f.split.swapped());
@@ -818,17 +822,9 @@ void frames(Feed& f)
         const auto status = consumer.copy_status(incoming->copy);
         if (status == ipc::Status::Pending) return false;
         if (status != ipc::Status::Ok) check(E_FAIL, "IPC copy completion");
-        // Single-owner routing for this pair. NR owns the chain whenever it says
-        // so, therefore an unmatched/held pair must show the original frame with
-        // reset history rather than duplicating its device analysis locally.
-        FlowRouting routing = flow_routing(imported[index]);
-        if (routing == FlowRouting::Shared && !incoming->sharedPair) routing = FlowRouting::NrUnavailable;
-        if (routing == FlowRouting::NrUnavailable) {
-            ++flowUnavailable;
-            imported[index].motion = nullptr;
-            if (imported[index].provenance == ipc::FlowProvenance::Valid)
-                imported[index].provenance = ipc::FlowProvenance::Reset;
-        }
+        const bool nrDedupReused = imported[index].owner == ipc::FlowOwner::NrOwned &&
+            imported[index].provenance == ipc::FlowProvenance::DedupReused;
+        const bool rawValidFlow = flow_routing(imported[index]) == FlowRouting::Shared;
         bool same = false;
         if ((interpolate || telemetry.hudLock) && anchor) {
             if (!incoming->compareStart) {
@@ -841,7 +837,8 @@ void frames(Feed& f)
             const auto compared = gpu.compare_result();
             if (!compared) return false;
             comparedNs = clock_ns(); compareWorkNs = comparedNs - incoming->compareStart;
-            telemetry.shotSlot = shotParity = compared->parity; telemetry.shotCut = compared->cut; same = compared->same;
+            telemetry.shotSlot = shotParity = compared->parity; telemetry.shotCut = compared->cut;
+            same = compared->same || (mode != DedupMode::OffExact && nrDedupReused);
         } else if (incoming->compareStart) gpu.discard_compare();
         const auto tick = b.obsTick ? b.obsTick : b.timestampNs;
         const auto interval = f.view.transportIntervalNs ? f.view.transportIntervalNs :
@@ -856,6 +853,7 @@ void frames(Feed& f)
             if (lastChangedNs && b.timestampNs >= lastChangedNs && b.timestampNs - lastChangedNs >= 500 * ms) staticHold = true;
             contentFps = rate.observe(b.timestampNs, uniqueOrdinal, staticHold);
             sawRepeat = true;
+            if (!continuous || telemetry.shotCut) validSharedChain = false;
             record_input(same ? "repeat_input" : "decimate_input");
             if (!interpolate || split) {
                 auto& p = queue.emplace_back(PendingPair{*anchor, {b, index}, telemetry, {}, b.arrivalNs + 50 * ms});
@@ -863,6 +861,20 @@ void frames(Feed& f)
             }
             if (dedupSamples % 30 == 0) log_dedup();
             return true;
+        }
+        // Single-owner routing for this pair. NR owns the chain whenever it says
+        // so, therefore an unmatched/held pair must show the original frame with
+        // reset history rather than duplicating its device analysis locally.
+        FlowRouting routing = flow_routing(imported[index]);
+        const bool bridgedDedupPair = rawValidFlow && continuous && validSharedChain && anchor.has_value();
+        if (routing == FlowRouting::Shared && !incoming->sharedPair && !bridgedDedupPair)
+            routing = FlowRouting::NrUnavailable;
+        validSharedChain = (routing == FlowRouting::Shared) || (rawValidFlow && (!anchor || continuous));
+        if (routing == FlowRouting::NrUnavailable) {
+            ++flowUnavailable;
+            imported[index].motion = nullptr;
+            if (imported[index].provenance == ipc::FlowProvenance::Valid)
+                imported[index].provenance = ipc::FlowProvenance::Reset;
         }
         staticHold = false;
         lastChangedNs = b.timestampNs;

@@ -134,5 +134,7 @@ public:
     virtual bool owns_presentation() const noexcept { return false; }
     // Empty asks the caller to retry at its next scheduling point.
     virtual std::optional<UINT> present_original(const FgOriginalDesc&) { return std::nullopt; }
+    // Actual output count emitted by the latest present_original() call.
+    virtual uint32_t last_presented_count() const noexcept { return 1; }
 };
 } // namespace nr::fg::vfg

@@ -1079,8 +1079,10 @@ void real_live_run(const fs::path& directory, const fs::path& scratch, LONG lowL
         std::printf("INFO xefg_presenter: real_live low_latency=%ld frame=%u frames=%u result=%d enabled=%u\n",
             lowLatency, frame, status.framesPresented, status.result, status.enabled);
         if (frame >= 2 && status.valid && status.framesPresented == 2 && status.result == 0 &&
-            status.enabled == 1)
+            status.enabled == 1) {
+            expect(presenter.last_presented_count() == 2, "last_presented_count matches framesPresented");
             ++twoX;
+        }
         Sleep(16);
     }
     expect(presenter.close(), "real live teardown");
@@ -1967,6 +1969,43 @@ void dedup_reused_presents_original_child(const fs::path& extDir, const fs::path
         static_cast<unsigned long long>(presents));
 }
 
+void dedup_reused_bridged_4x_child(const fs::path& extDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession session(L"dedup-bridged-4x", extDir, presenterExe, scratch, 49);
+    auto opts = session.options(4, true);
+    opts.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+    session.controller = std::make_unique<Controller>(opts);
+    auto offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid),
+        "bridged dedup offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
+        "bridged dedup handshake");
+    session.await_initialized(1);
+    const auto start = clock_ns();
+    constexpr uint64_t intervalNs = 16'666'667;
+    // Odd frames (1,3,5,7,9,11) are Valid unique frames; even frames (2,4,6,8,10,12)
+    // simulate NR DedupReused (even with downstream SR jitter changing pixels).
+    for (uint64_t frame = 1; frame <= 12; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        const auto prov = (frame % 2 == 1) ? ipc::FlowProvenance::Valid : ipc::FlowProvenance::DedupReused;
+        session.fixture->publish(frame, tick, false, intervalNs, prov);
+    }
+    session.await_frames(6);
+    wait_for_log(session.logPath, "event=xefg_observed observed=4", 1, 20000,
+        "30fps DedupMode::Auto bridges across NR DedupReused to emit 4x XeFG",
+        session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    expect(count_occurrences(log, "event=xefg_frame ") == 6,
+        "all 6 DedupReused frames were deduplicated without presenting resets");
+    expect(count_occurrences(log, "shared_mv=1 ") >= 5 && count_occurrences(log, "reset=0 ") >= 5,
+        "unique frames after frame 1 all use bridged shared MV without reset");
+    expect(last_observed(log) == 4, "bridged 30fps+DedupReused stream sustains 4x XeFG");
+    std::printf("PASS xefg_presenter: dedup_reused_bridged_4x unique_presented=6 observed=4\n");
+}
+
 void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     expect(fs::exists(runtimeDir / L"libxess_fg.dll") && fs::exists(runtimeDir / L"libxell.dll"),
@@ -2004,6 +2043,7 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_pace_boundary_child(extDir, presenterExe, scratch);
     count_output_guard_child(extDir, presenterExe, scratch);
     dedup_reused_presents_original_child(extDir, presenterExe, scratch);
+    dedup_reused_bridged_4x_child(extDir, presenterExe, scratch);
     pace_fixture_probe(extDir);
 }
 } // namespace
