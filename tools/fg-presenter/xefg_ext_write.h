@@ -36,10 +36,12 @@ struct PageProtection {
 // every region restored to its own original protection. `modified` (when
 // non-null) becomes true as soon as the copy step is reached, so a later
 // read-back or protection-restore failure leaves the caller obliged to roll the
-// site back. Returns true only when the copy verified and every protection was
-// restored.
+// site back. `error` (when non-null) receives a static diagnostic string on
+// refusal or failure, and nullptr on success. Returns true only when the copy
+// verified and every protection was restored.
 bool write_verified(void* dst, const void* replacement, size_t size,
-    const void* expected = nullptr, bool* modified = nullptr);
+    const void* expected = nullptr, bool* modified = nullptr,
+    const char** error = nullptr);
 
 // All-or-nothing set of verified writes.
 class Transaction {
@@ -56,18 +58,24 @@ public:
     // first failure it restores every site that may have been modified,
     // newest-first, and returns false. Restoring continues past a site that
     // refuses to be restored, and the combined failure is remembered.
+    // `error` (when non-null) receives a static diagnostic string on failure
+    // and nullptr on success.
     // Returns true only after every write verified. A second call after a
     // success is an idempotent true; after a failure or rollback it is false.
-    bool commit();
+    bool commit(const char** error = nullptr);
 
     // Restores the staged originals newest-first. Every written site is
     // attempted even when one restore fails. Returns true only when every site
     // was restored; false reports the combined failure. Idempotent: a second
     // call writes nothing and reports the same combined outcome.
-    bool rollback();
+    bool rollback(const char** error = nullptr);
 
     // True only after a fully successful commit that has not been rolled back.
     bool applied() const noexcept;
+
+    // Static diagnostic string from the last failed commit or rollback, or
+    // nullptr when no failure has occurred.
+    const char* last_error() const noexcept;
 
 private:
     struct Site {
@@ -85,11 +93,17 @@ private:
     State state_ = State::staged;
     bool stage_failed_ = false;
     bool restore_failed_ = false;
+    const char* error_ = nullptr;
 };
 
 inline bool Transaction::applied() const noexcept
 {
     return state_ == State::applied;
+}
+
+inline const char* Transaction::last_error() const noexcept
+{
+    return error_;
 }
 
 } // namespace nr::fg::vfg

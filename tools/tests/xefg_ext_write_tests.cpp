@@ -159,6 +159,10 @@ bool g_fail_armed = false;
 void* g_fail_address = nullptr;
 DWORD g_fail_protect = 0;
 bool g_failure_fired = false;
+bool g_fail2_armed = false;
+void* g_fail2_address = nullptr;
+DWORD g_fail2_protect = 0;
+bool g_failure2_fired = false;
 Bytes g_failure_snapshot;
 bool g_recording = false;
 std::vector<void*> g_sequence;
@@ -172,6 +176,12 @@ BOOL WINAPI interposed_virtual_protect(LPVOID address, SIZE_T size, DWORD protec
         g_recording = true;
         g_failure_snapshot.assign(static_cast<const uint8_t*>(address),
             static_cast<const uint8_t*>(address) + size);
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    if (g_fail2_armed && address == g_fail2_address && protect == g_fail2_protect) {
+        g_fail2_armed = false;
+        g_failure2_fired = true;
         SetLastError(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
@@ -252,9 +262,21 @@ void arm_restore_failure(void* address, DWORD protect)
     g_fail_protect = protect;
     g_fail_armed = true;
     g_failure_fired = false;
+    g_fail2_address = nullptr;
+    g_fail2_protect = 0;
+    g_fail2_armed = false;
+    g_failure2_fired = false;
     g_failure_snapshot.clear();
     g_sequence.clear();
     g_recording = false;
+}
+
+void arm_second_failure(void* address, DWORD protect)
+{
+    g_fail2_address = address;
+    g_fail2_protect = protect;
+    g_fail2_armed = true;
+    g_failure2_fired = false;
 }
 
 void begin_recording()
@@ -572,6 +594,94 @@ void case_rollback_order()
     std::printf("  order=c,b,a indices=%d,%d,%d applied=false\n", index_c, index_b, index_a);
 }
 
+// Force a pre-copy make-writable failure on the second page of a spanning site
+// together with a failed protection restore on the first page. The writer must
+// report a distinct combined error string and Transaction::applied() must be
+// false.
+void case_precopy_restore_failure()
+{
+    const Bytes original = pattern(0x14, 16);
+    const Bytes replacement = pattern(0x74, 16);
+    Span span(original, PAGE_READONLY);
+
+    ProtectionHook hook;
+    expect(hook.installed(), "the test executable's VirtualProtect IAT is interposed");
+
+    // Single failure: second page refuses PAGE_EXECUTE_READWRITE, first page
+    // restores cleanly.
+    arm_restore_failure(span.second_page(), PAGE_EXECUTE_READWRITE);
+    bool modified = true;
+    const char* single_error = nullptr;
+    expect(!write_verified(span.dst(), replacement.data(), replacement.size(), original.data(),
+               &modified, &single_error),
+        "single pre-copy make-writable failure returns false");
+    expect(!modified, "single failure leaves modified=false");
+    expect(g_failure_fired, "single make-writable failure fired");
+    expect(single_error != nullptr && single_error[0] != '\0',
+        "single failure reports non-empty error");
+    expect(std::strcmp(single_error, "make_writable_failed") == 0,
+        "single failure reports make_writable_failed");
+    expect(std::memcmp(span.dst(), original.data(), original.size()) == 0,
+        "single failure leaves original bytes");
+    expect(protection_of(span.base) == PAGE_EXECUTE_READ,
+        "single failure restored first page protection");
+    expect(protection_of(span.second_page()) == PAGE_READONLY,
+        "single failure preserved second page protection");
+
+    // Double failure via write_verified: second page refuses
+    // PAGE_EXECUTE_READWRITE and restoring the first page to PAGE_EXECUTE_READ
+    // also refuses.
+    arm_restore_failure(span.second_page(), PAGE_EXECUTE_READWRITE);
+    arm_second_failure(span.dst(), PAGE_EXECUTE_READ);
+    modified = true;
+    const char* double_error = nullptr;
+    expect(!write_verified(span.dst(), replacement.data(), replacement.size(), original.data(),
+               &modified, &double_error),
+        "double failure in write_verified returns false");
+    expect(!modified, "double failure leaves modified=false");
+    expect(g_failure_fired && g_failure2_fired, "both make-writable and restore failures fired");
+    expect(double_error != nullptr && double_error[0] != '\0',
+        "double failure surfaces non-empty error");
+    expect(std::strcmp(double_error, "make_writable_failed_and_restore_failed") == 0,
+        "double failure surfaces combined error string");
+    expect(std::strcmp(double_error, single_error) != 0,
+        "combined error is distinct from single failure");
+    expect(std::memcmp(span.dst(), original.data(), original.size()) == 0,
+        "double failure wrote no bytes");
+
+    // Reset page 1 protection cleanly before the Transaction check.
+    DWORD ignored = 0;
+    expect(VirtualProtect(span.dst(), 8, PAGE_EXECUTE_READ, &ignored) != 0,
+        "fixture restores page 1 protection");
+
+    // Double failure via Transaction::commit: must surface the non-empty
+    // combined error string and keep applied() == false.
+    Transaction transaction;
+    bool ok = false;
+    expect(transaction.stage(span.dst(), original, replacement, &ok) && ok,
+        "spanning site stages");
+    arm_restore_failure(span.second_page(), PAGE_EXECUTE_READWRITE);
+    arm_second_failure(span.dst(), PAGE_EXECUTE_READ);
+    const char* tx_error = nullptr;
+    expect(!transaction.commit(&tx_error), "transaction commit fails on double failure");
+    expect(g_failure_fired && g_failure2_fired,
+        "both failures fired during transaction commit");
+    expect(!transaction.applied(), "applied() is false after double failure");
+    expect(tx_error != nullptr && tx_error[0] != '\0',
+        "transaction commit surfaces non-empty error");
+    expect(transaction.last_error() != nullptr
+            && std::strcmp(tx_error, transaction.last_error()) == 0,
+        "last_error() matches commit error");
+    expect(std::strcmp(tx_error, "make_writable_failed_and_restore_failed") == 0,
+        "transaction surfaces combined pre-copy restore failure");
+    expect(std::memcmp(span.dst(), original.data(), original.size()) == 0,
+        "transaction double failure wrote no bytes");
+    expect(VirtualProtect(span.dst(), 8, PAGE_EXECUTE_READ, &ignored) != 0,
+        "fixture restores page 1 protection after transaction check");
+    std::printf("  single_error=%s double_error=%s tx_error=%s applied=false\n",
+        single_error, double_error, tx_error);
+}
+
 } // namespace
 
 int main()
@@ -589,6 +699,7 @@ int main()
         {"per-page-protection", case_per_page_protection},
         {"restore-failure-rollback", case_restore_failure_rollback},
         {"rollback-order", case_rollback_order},
+        {"precopy-restore-failure", case_precopy_restore_failure},
     };
     const unsigned case_count = static_cast<unsigned>(sizeof(cases) / sizeof(cases[0]));
     unsigned passed = 0;

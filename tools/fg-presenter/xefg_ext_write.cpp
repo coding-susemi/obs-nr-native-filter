@@ -63,17 +63,27 @@ bool restore_pages(const std::vector<PageProtection>& pages, size_t count) noexc
 } // namespace
 
 bool write_verified(void* dst, const void* replacement, size_t size, const void* expected,
-    bool* modified)
+    bool* modified, const char** error)
 {
+    if (error != nullptr) *error = nullptr;
     if (modified != nullptr) *modified = false;
-    if (replacement == nullptr) return false;
+    if (replacement == nullptr) {
+        if (error != nullptr) *error = "invalid_argument";
+        return false;
+    }
 
     std::vector<PageProtection> pages;
-    if (!collect_pages(dst, size, pages)) return false;
+    if (!collect_pages(dst, size, pages)) {
+        if (error != nullptr) *error = "invalid_range";
+        return false;
+    }
 
     Bytes original(size);
     std::memcpy(original.data(), dst, size);
-    if (expected != nullptr && std::memcmp(original.data(), expected, size) != 0) return false;
+    if (expected != nullptr && std::memcmp(original.data(), expected, size) != 0) {
+        if (error != nullptr) *error = "expected_mismatch";
+        return false;
+    }
 
     // Make each region writable in turn. A region that refuses leaves the ones
     // before it writable, so put those back before reporting the refusal.
@@ -85,7 +95,11 @@ bool write_verified(void* dst, const void* replacement, size_t size, const void*
             break;
     }
     if (writable != pages.size()) {
-        restore_pages(pages, writable);
+        const bool restored = restore_pages(pages, writable);
+        if (error != nullptr) {
+            *error = restored ? "make_writable_failed"
+                              : "make_writable_failed_and_restore_failed";
+        }
         return false;
     }
 
@@ -102,7 +116,18 @@ bool write_verified(void* dst, const void* replacement, size_t size, const void*
     // The copy already happened: a restore failure must surface as a failed
     // write even though the bytes may look correct.
     const bool restored = restore_pages(pages, pages.size());
-    return verified && restored;
+    if (!verified || !restored) {
+        if (error != nullptr) {
+            if (!verified && !restored)
+                *error = "verify_failed_and_restore_failed";
+            else if (!verified)
+                *error = "verify_failed";
+            else
+                *error = "restore_failed";
+        }
+        return false;
+    }
+    return true;
 }
 
 bool Transaction::stage(void* dst, const Bytes& expected, const Bytes& replacement, bool* ok)
@@ -129,18 +154,29 @@ bool Transaction::stage(void* dst, const Bytes& expected, const Bytes& replaceme
     return staged;
 }
 
-bool Transaction::commit()
+bool Transaction::commit(const char** error)
 {
+    if (error != nullptr) *error = nullptr;
     if (state_ == State::applied) return true;
     if (state_ != State::staged || stage_failed_ || sites_.empty()) {
         if (state_ == State::staged) state_ = State::failed;
+        if (error_ == nullptr) {
+            if (stage_failed_)
+                error_ = "stage_failed";
+            else if (sites_.empty())
+                error_ = "no_sites_staged";
+            else
+                error_ = "transaction_not_staged";
+        }
+        if (error != nullptr) *error = error_;
         return false;
     }
 
     for (Site& site : sites_) {
         bool modified = false;
+        const char* write_error = nullptr;
         const bool written = write_verified(site.dst, site.replacement.data(), site.size,
-            site.expected.data(), &modified);
+            site.expected.data(), &modified, &write_error);
         // A site whose copy was reached must be rolled back even when the
         // read-back or the protection restore failed.
         site.written = modified;
@@ -148,20 +184,34 @@ bool Transaction::commit()
             const bool restored = restore_written();
             if (!restored) restore_failed_ = true;
             state_ = State::failed;
+            if (!restored && write_error != nullptr
+                && std::strcmp(write_error, "make_writable_failed_and_restore_failed") == 0) {
+                error_ = "make_writable_failed_and_restore_failed_and_rollback_failed";
+            } else if (!restored) {
+                error_ = "rollback_failed";
+            } else {
+                error_ = write_error != nullptr ? write_error : "write_failed";
+            }
+            if (error != nullptr) *error = error_;
             return false;
         }
     }
+    error_ = nullptr;
     state_ = State::applied;
     return true;
 }
 
-bool Transaction::rollback()
+bool Transaction::rollback(const char** error)
 {
+    if (error != nullptr) *error = nullptr;
     switch (state_) {
     case State::applied:
     case State::failed: {
         const bool restored = restore_written();
-        if (!restored) restore_failed_ = true;
+        if (!restored) {
+            restore_failed_ = true;
+            error_ = "rollback_failed";
+        }
         state_ = State::rolled_back;
         break;
     }
@@ -171,6 +221,8 @@ bool Transaction::rollback()
     case State::rolled_back:
         break;
     }
+    if (restore_failed_ && error != nullptr)
+        *error = error_ != nullptr ? error_ : "rollback_failed";
     return !restore_failed_;
 }
 
