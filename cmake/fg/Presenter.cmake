@@ -575,3 +575,24 @@ if(NOT OBS_NR_VFG_QA_ACTION)
   set_tests_properties(vfg_anr_missing_pack_1x PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE LABELS gpu
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:OBS::libobs>")
 endif()
+
+# C8 evidence scorer: reads the saved PresentMon CSV (--qpc_time
+# --track_frame_type), the saved labelled burst trace and the presenter count
+# line, then decides each 2x..6x row against the fixed C8 thresholds. It never
+# launches PresentMon and never relaxes a gate. The same translation unit builds
+# the library used by the unit test and, with XEFG_C8_SCORE_CLI, the standalone
+# scorer whose missing input exits non-zero.
+add_executable(xefg_c8_score tools/fg-presenter/xefg_c8_score.cpp)
+target_compile_features(xefg_c8_score PRIVATE cxx_std_20)
+target_compile_definitions(xefg_c8_score PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN XEFG_C8_SCORE_CLI=1)
+target_compile_options(xefg_c8_score PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_c8_score PRIVATE tools/fg-presenter)
+
+add_executable(xefg_c8_score_tests tools/tests/xefg_c8_score_tests.cpp
+  tools/fg-presenter/xefg_c8_score.cpp)
+target_compile_features(xefg_c8_score_tests PRIVATE cxx_std_20)
+target_compile_definitions(xefg_c8_score_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_c8_score_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_c8_score_tests PRIVATE tools/fg-presenter)
+add_test(NAME xefg_c8_score_tests COMMAND xefg_c8_score_tests)
+set_tests_properties(xefg_c8_score_tests PROPERTIES TIMEOUT 120)
