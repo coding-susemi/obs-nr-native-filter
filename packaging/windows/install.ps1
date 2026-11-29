@@ -27,7 +27,7 @@ param(
     [string]$StateDir = ''
 )
 $ErrorActionPreference = 'Stop'
-$Version = '0.3.0'
+$Version = '0.3.1'
 $RuntimeRel = 'bin\64bit\nvngx_dlssnr.dll'
 function Get-AllowedRuntimeShas {
     return @{
@@ -606,10 +606,16 @@ function Show-ObsVersion([string]$Dir) {
 # An OBS whose path cannot be read (for example one running as admin) counts as this OBS.
 function Test-ObsRunning([string]$Dir) {
     $exe = Join-Path $Dir 'bin\64bit\obs64.exe'
+    $presenter = Join-Path $Dir 'bin\64bit\obs-nr-fg-presenter.exe'
     foreach ($p in @(Get-Process -Name obs64, obs32, obs-nr-fg-presenter -ErrorAction SilentlyContinue)) {
         $path = $null
         try { $path = $p.Path } catch {}
-        if (-not $path -or (Test-SamePath $path $exe) -or $p.ProcessName -eq 'obs-nr-fg-presenter') { return $true }
+        if (-not $path) {
+            # Process.Path comes back empty under non-interactive hosts; WMI still
+            # resolves the image path for the same user.
+            try { $path = (Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.Id) -ErrorAction Stop).ExecutablePath } catch {}
+        }
+        if (-not $path -or (Test-SamePath $path $exe) -or (Test-SamePath $path $presenter)) { return $true }
     }
     return $false
 }

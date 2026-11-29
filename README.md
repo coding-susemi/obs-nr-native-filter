@@ -21,6 +21,12 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 > [!NOTE]
 > Community project, not affiliated with NVIDIA or the OBS Project. The full Windows release ZIP bundles the hash-pinned `nvngx_dlssnr.dll` model (310.9.16.0 Model B) so a clean machine can install Native NR offline; `install.bat` verifies it before copying. The optional DLSS 4.5 SR and NVIDIA VFG runtimes are **not** bundled and are downloaded & verified by `install.bat` from NVIDIA's official servers.
 
+## What's new in 0.3.1
+
+- **XeFG 2x–6x unlock and pacing (experimental, off by default):** With the XeFG backend, the two opt-in switches now reach 3x–6x: the in-memory `libxess_fg.dll` 1.3.1.78 copy is patched so XeFG accepts the higher multiplier, and each generated frame is paced evenly. The DLL on disk stays untouched, stock 2x returns whenever either switch is off or the unlock cannot be applied, and nothing changes unless you enable both.
+- **XeFG preview with Native NR:** The XeFG preview no longer stays blank when `nr_dedup_reuse` is enabled. When NR emits `DedupReused`/held/reset frames, the presenter now shows the original frame with reset history instead of dropping every frame. 30 fps and deduped 4x captures bridge the `DedupReused` shared motion vectors across skipped frames, so XeFG keeps 4x instead of falling back to 1x.
+- **XeFG FPS HUD:** The FPS HUD now reports XeFG generated frames, so the overlay shows the real output rate (for example `60 > 240` or `30 > 120`) instead of the input rate.
+
 ## What's new in 0.3.0
 
 - **Offline one-click Native NR:** the full Windows ZIP now bundles `bin\64bit\nvngx_dlssnr.dll` (310.9.16.0 Model B, SHA-256 `cdfa6c1e...bf3ed`). `install.bat` verifies the SHA-256 and installs it without a prompt, manual file pick, or local Veyra lookup, so Native NR works on a clean offline machine. Lightweight packages without the DLL keep the local-Veyra/manual path.
@@ -86,7 +92,7 @@ Tested on an RTX 4090 with driver 617.14 on Windows 11. Other RTX cards should w
 
 ### The NR model file
 
-The full 0.3.0 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
+The full 0.3.1 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
 
 **Lightweight packages without the bundle**
 
@@ -98,7 +104,7 @@ If the ZIP does not contain `files\bin\64bit\nvngx_dlssnr.dll`, the installer re
 
 ## Install
 
-1. Download `obs-nr-native-filter-0.3.0-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.0 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.0).
+1. Download `obs-nr-native-filter-0.3.1-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.1 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.1).
 2. Close OBS completely (including tray icon).
 3. Extract the entire zip and double-click **`install.bat`**.
 4. Pick your language (`1` Korean, `2` English) and confirm the detected OBS folder.
@@ -172,7 +178,7 @@ OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안
 
 **설치 방법 (원클릭)**
 
-1. [v0.3.0 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.0)에서 `obs-nr-native-filter-0.3.0-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
+1. [v0.3.1 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.1)에서 `obs-nr-native-filter-0.3.1-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
 2. OBS를 완전히 끕니다.
 3. **`install.bat`** 을 더블클릭하고 Enter(한국어) → OBS 폴더 확인을 누릅니다.
 4. `nvngx_dlssnr.dll`(310.9.16.0 Model B)은 ZIP에 동봉되어 있어 SHA-256 검증 후 자동 설치됩니다. 동봉되지 않은 경량 패키지에서만 창에 끌어다 놓고 Enter를 누릅니다. (RenoDX 디스코드: https://discord.gg/F6AUTeWJHM)
