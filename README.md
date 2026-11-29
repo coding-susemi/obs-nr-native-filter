@@ -117,6 +117,17 @@ Illustrated one-click setup: [docs/INSTALL-ONECLICK.md](docs/INSTALL-ONECLICK.md
 | **Anti-flicker** | Temporal stability (0–1), Static hold strength, Tolerance, Motion mode | 0.45, 0.45 (on), 0.020, Refined | Lower history weights limit trails while holding stable details. |
 | **FPS HUD / Status** | Pre/Post FPS overlay (Off / Top-Left / Top-Right), Status & Reason | Off | Shows live `IN -> NR FPS` on output. |
 
+### XeFG MFG unlock (experimental, off by default)
+
+With the **XeFG** backend selected, **Video Upscale & Frame Generation** shows two extra switches. Both start unchecked, and nothing turns them on for you.
+
+- **Enable XeFG MFG unlock (3x..6x)** patches the loaded copy of `libxess_fg.dll` 1.3.1.78 in memory so XeFG can be asked for more than 2x. The DLL on disk stays untouched. Enabling this is unsupported by Intel, and Intel's licence forbids modifying the Software or its operation, so read [the licence note](provenance/source-notices/Intel-XeFG-Unlock.md) before you turn it on.
+- **Per-generated-frame pacing (XeFG)** spaces each generated frame evenly. The 3x..6x choices only appear when both switches are on.
+
+You get stock 2x whenever the unlock can't be used: either switch is off, the runtime is missing or a different version, a patch site doesn't match, or the provider declines the change. The sheet names the reason, and preview never stops because of the unlock.
+
+The multiplier row reports three numbers: what you **requested**, what the provider **configured**, and what was **observed** in output. Treat the observed count as the result. A requested 6x stays unproven until a run actually reports 6x, and this project publishes no frame rate figures for 3x..6x that weren't measured. It also makes no anti-cheat claim. The unlock ships in source with both switches off, and pushing, tagging or publishing a build that contains it needs separate approval.
+
 ## Uninstall
 
 Close OBS and run **`uninstall.bat`** from the extracted release folder. It removes plugin files, restores any backed-up files, and removes `nvngx_dlssnr.dll`, `dlss/nvngx_dlss.dll`, and `nvidia-vfg/*.dll` only if the installer copied them.

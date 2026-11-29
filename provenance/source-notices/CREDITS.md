@@ -41,3 +41,9 @@ Support upstream: [cdozdil](https://github.com/sponsors/cdozdil?frequency=one-ti
 - [DosukaSOL/PushFPS](https://github.com/DosukaSOL/PushFPS/tree/4e5c0491d0f5f7c01f1c4718e2b156857573abcd), forked from Likely7/Veyra-NRVideo: selected frame generation and comparison code. See the [modification and scoped Section 7 notice](PushFPS-NOTICE.md).
 - [hzwer/ECCV2022-RIFE](https://github.com/hzwer/ECCV2022-RIFE) (Megvii Inc.): RIFE interpolation research and implementation; see the [MIT notice](RIFE-MIT.txt). [AmusementClub/vs-mlrt](https://github.com/AmusementClub/vs-mlrt) supplies the optional external RIFE ONNX exports.
 - [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) 1.20.1 supplies the vendored API headers; see the [MIT notice](ONNXRuntime-MIT.txt). Its optional runtime and [Microsoft DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) run PushFlow. The ZIP includes neither runtime, RIFE models, NVIDIA runtimes, nor ANR addon files.
+
+## XeFG MFG unlock lineage
+
+- The in-memory XeFG unlock follows the approach in [OptiScaler](https://github.com/optiscaler/OptiScaler)'s OptiPatcher and its Linux/Proton fork [not1cyyy/GNU-Upscaler](https://github.com/not1cyyy/GNU-Upscaler): a `memchr`-anchored masked pattern scanner and the XeFG unlock signature format, bounded to executable sections of an AMD64 image. The scanner, patcher and pacing code in `tools/fg-presenter/xefg_ext_*` follow that approach and are distributed under GPL-3.0-only.
+- The XeMFG provider ABI declaration comes from [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT); see the [MIT notice](MFG-Unlocker-MIT.txt). The unlock and a user-supplied `MFGUnlocker.dll` never run together in one presenter process.
+- Credit for the technique doesn't mean those projects or Intel endorse this use. The unlock is off by default and unsupported by Intel; see the [licence note](Intel-XeFG-Unlock.md).
