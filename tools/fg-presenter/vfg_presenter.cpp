@@ -825,10 +825,9 @@ void frames(Feed& f)
         if (routing == FlowRouting::Shared && !incoming->sharedPair) routing = FlowRouting::NrUnavailable;
         if (routing == FlowRouting::NrUnavailable) {
             ++flowUnavailable;
-            record_input();
-            record(f, "drop_vfg_flow_unavailable", b, nullptr, 0, telemetry);
-            reset("shared_flow_unavailable");
-            return true;
+            imported[index].motion = nullptr;
+            if (imported[index].provenance == ipc::FlowProvenance::Valid)
+                imported[index].provenance = ipc::FlowProvenance::Reset;
         }
         bool same = false;
         if ((interpolate || telemetry.hudLock) && anchor) {
@@ -979,7 +978,10 @@ void frames(Feed& f)
         reflex.marker(ReflexMarker::SimulationStart, fid);
         reflex.marker(ReflexMarker::SimulationEnd, fid);
         reflex.marker(ReflexMarker::RenderSubmitStart, fid);
-        if (interpolate && anchor && plan.originalNs) {
+        if (routing == FlowRouting::NrUnavailable) {
+            if (vfg && anchor && plan.originalNs)
+                record(f, "drop_vfg_flow_unavailable", b, &anchor->frame, 0, telemetry);
+        } else if (interpolate && anchor && plan.originalNs) {
             const auto& a = anchor->frame;
             const auto stageStart = clock_ns();
             const bool pairLate = stageStart >= plan.synthetic_cutoff(activeMult - 1);

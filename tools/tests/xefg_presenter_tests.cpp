@@ -630,7 +630,8 @@ struct ProducerFixture {
     {
         return ipc::FrameKey{0x51u, static_cast<uint32_t>(producer->generation()), frame, tick, 1, 2};
     }
-    void publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667)
+    void publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667,
+        ipc::FlowProvenance provenance = ipc::FlowProvenance::Valid)
     {
         const uint32_t bar = static_cast<uint32_t>((frame * 40) % (shape.width - 64));
         std::fill(pixels.begin(), pixels.end(), 0xFF102030u);
@@ -638,19 +639,21 @@ struct ProducerFixture {
             for (uint32_t x = bar; x < bar + 64; ++x)
                 pixels[size_t{y} * shape.width + x] = 0xFFE8E8E8u;
         context->UpdateSubresource(color.Get(), 0, nullptr, pixels.data(), shape.width * 4, 0);
+        const bool validFlow = provenance == ipc::FlowProvenance::Valid;
         ipc::FlowSample flow{};
         flow.owner = ipc::FlowOwner::NrOwned;
-        flow.provenance = ipc::FlowProvenance::Valid;
+        flow.provenance = provenance;
         flow.mvScaleX = static_cast<float>(shape.width) / static_cast<float>(shape.guides.width);
         flow.mvScaleY = static_cast<float>(shape.height) / static_cast<float>(shape.guides.height);
         flow.pairPrevTick = frame ? frame - 1 : 0;
         flow.pairCurrTick = frame;
         flow.shotCut = shotCut;
-        flow.hasSharedMv = true;
+        flow.reset = !validFlow;
+        flow.hasSharedMv = validFlow;
         flow.currColor = key(frame, tick);
         flow.prevColor = frame > 1 ? key(frame - 1, tick - intervalNs) :
             key(0x1000, 0x1000ull * 16'666'667ull);
-        const ipc::FlowBundle bundle{motion.Get(), flow.currColor, flow};
+        const ipc::FlowBundle bundle{validFlow ? motion.Get() : nullptr, flow.currColor, flow};
         const auto status = producer->publish(color.Get(), tick, clock_ns(), false, tick, nullptr, 50,
             false, bundle);
         if (status != ipc::Status::Ok && status != ipc::Status::Dropped) {
@@ -1925,6 +1928,45 @@ void launch_argument_contract(const fs::path& presenterExe, const fs::path& scra
     std::printf("PASS xefg_presenter: launch_args 6x=parsed(reaches_validation) 7x=exit2_no_session\n");
 }
 
+void dedup_reused_presents_original_child(const fs::path& extDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession session(L"dedup-reused", extDir, presenterExe, scratch, 48);
+    session.start(4, true);
+    session.await_initialized(1);
+    const auto start = clock_ns();
+    constexpr uint64_t intervalNs = 16'666'667;
+    // Odd frames simulate NR dedup reuse (NrOwned + DedupReused); even frames are
+    // Valid. Before the fix, 100% of frames were dropped before Present (presents=0).
+    for (uint64_t frame = 1; frame <= 8; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        const auto prov = (frame % 2 == 1) ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Valid;
+        session.fixture->publish(frame, tick, false, intervalNs, prov);
+    }
+    session.await_frames(6);
+    // Followed by consecutive Valid frames: shared MV interpolation resumes cleanly.
+    for (uint64_t frame = 9; frame <= 12; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        session.fixture->publish(frame, tick, false, intervalNs, ipc::FlowProvenance::Valid);
+    }
+    session.await_frames(10);
+    session.stop();
+    const auto log = session.log();
+    expect(count_occurrences(log, "event=xefg_frame ") >= 10,
+        "originals present even when NR dedup reuse interleaves every pair");
+    expect(log.find("shared_mv=0 ") != std::string::npos && log.find("reset=1 ") != std::string::npos,
+        "unavailable pairs present original frames with reset history");
+    expect(log.find("shared_mv=1 ") != std::string::npos && log.find("reset=0 ") != std::string::npos,
+        "consecutive Valid frames resume shared MV without reset");
+    const auto teardown = line_with(log, "event=xefg_teardown");
+    const auto presents = std::stoull(field_of(teardown, "presents="));
+    expect(presents >= 10, "non-zero presents reported on teardown");
+    std::printf("PASS xefg_presenter: dedup_reused_presents_original presents=%llu\n",
+        static_cast<unsigned long long>(presents));
+}
+
 void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     expect(fs::exists(runtimeDir / L"libxess_fg.dll") && fs::exists(runtimeDir / L"libxell.dll"),
@@ -1961,6 +2003,7 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_pace_unavailable_child(extDir, presenterExe, scratch);
     count_pace_boundary_child(extDir, presenterExe, scratch);
     count_output_guard_child(extDir, presenterExe, scratch);
+    dedup_reused_presents_original_child(extDir, presenterExe, scratch);
     pace_fixture_probe(extDir);
 }
 } // namespace
