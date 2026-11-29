@@ -369,26 +369,97 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     result = a.set_latency_reduction(s.swapchain, s.xell);
     if (s.log) fprintf(s.log, "event=xefg_latency_reduction result=%d\n", static_cast<int>(result));
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("set_latency_reduction", result);
+    // Size the proxy for the session ceiling, not the count selected right
+    // now: a 4x session that later selects 6x must already own enough buffers
+    // for the five-frame burst. A stock ceiling keeps the historical
+    // three-buffer descriptor byte for byte, with no flag and no latency call.
+    const uint32_t plannedConfigured =
+        s.stockRecovery ? 2u : std::min<uint32_t>(s.requested, s.ceiling + 1);
+    const uint32_t bufferCount = s.ceiling <= 1 ? 3u : std::min<uint32_t>(8u, s.ceiling + 1u + 3u);
+    const UINT waitableFlag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    const bool waitableRequested = plannedConfigured > 2;
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = s.session.width;
     desc.Height = s.session.height;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 3;
+    desc.BufferCount = bufferCount;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.Flags = waitableRequested ? waitableFlag : 0u;
     xefg_swapchain_d3d12_init_params_t params{};
     params.pApplicationSwapChain = nullptr;
     params.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_NONE;
     params.maxInterpolatedFrames = interpolations;
     params.creationNodeMask = params.visibleNodeMask = 1;
     params.uiMode = XEFG_SWAPCHAIN_UI_MODE_NONE;
-    result = a.d3d12_init_from_desc(s.swapchain, s.gpu.window(), &desc, nullptr,
-        s.gpu.drawQueue.Get(), s.gpu.dxgi_factory(), &params);
+    auto initFromDesc = [&] {
+        return a.d3d12_init_from_desc(s.swapchain, s.gpu.window(), &desc, nullptr,
+            s.gpu.drawQueue.Get(), s.gpu.dxgi_factory(), &params);
+    };
+    result = initFromDesc();
+    uint32_t appliedBufferCount = bufferCount;
+    bool waitableApplied = waitableRequested;
+    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS && waitableRequested) {
+        // A provider that refuses the waitable flag still gets the burst depth;
+        // only the queue-latency cap is dropped.
+        if (s.log) fprintf(s.log,
+            "event=xefg_desc_retry reason=flag_rejected buffers=%u result=%d\n",
+            bufferCount, static_cast<int>(result));
+        desc.Flags = 0u;
+        waitableApplied = false;
+        result = initFromDesc();
+    }
+    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS && appliedBufferCount > 3) {
+        // Both extended descriptors were refused. The stock three-buffer
+        // descriptor is the configuration the provider always accepts, so the
+        // session continues as the stock-2x recovery instead of faulting; the
+        // original request and the reason stay in the log.
+        if (s.log) fprintf(s.log,
+            "event=xefg_desc_fallback requested=%u ceiling=%u buffers=3 flag=none result=%d "
+            "reason=descriptor_rejected route=stock_2x\n",
+            s.requested, s.ceiling, static_cast<int>(result));
+        if (unlockWanted && unlockReport.applied) {
+            s.unlock.rollback();
+            unlockReport.applied = false;
+            unlockReport.sites = 0;
+            unlockReport.reason = "descriptor_rejected";
+        }
+        desc.BufferCount = appliedBufferCount = 3u;
+        desc.Flags = 0u;
+        waitableApplied = false;
+        params.maxInterpolatedFrames = 1;
+        s.stockRecovery = true;
+        s.requested = 2;
+        s.ceiling = 1;
+        result = initFromDesc();
+    }
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_init_from_swapchain_desc", result);
     result = a.d3d12_get_swapchain_ptr(s.swapchain, IID_PPV_ARGS(&s.proxy));
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_get_swapchain_ptr", result);
+    // The waitable flag is what makes SetMaximumFrameLatency legal: without it
+    // DXGI answers INVALID_CALL, so a stock or retried descriptor only records
+    // that the cap was skipped. A failed cap is never fatal.
+    uint32_t appliedLatency = 0;
+    if (waitableApplied) {
+        ComPtr<IDXGISwapChain2> chain2;
+        HRESULT latencyResult = s.proxy.As(&chain2);
+        if (SUCCEEDED(latencyResult))
+            latencyResult = chain2->SetMaximumFrameLatency(appliedBufferCount - 1u);
+        if (SUCCEEDED(latencyResult)) {
+            appliedLatency = appliedBufferCount - 1u;
+            if (s.log) fprintf(s.log,
+                "event=xefg_latency latency=%u flag=waitable buffers=%u\n", appliedLatency,
+                appliedBufferCount);
+        } else if (s.log) {
+            fprintf(s.log, "event=xefg_latency latency=failed flag=waitable hr=0x%08lX\n",
+                static_cast<unsigned long>(latencyResult));
+        }
+    } else if (s.log) {
+        fprintf(s.log, "event=xefg_latency latency=skipped flag=none reason=%s\n",
+            waitableRequested ? "flag_rejected" : "stock_2x");
+    }
     s.latencyReduction = true;
     result = a.set_enabled(s.swapchain, 1);
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -459,11 +530,13 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         const auto version = s.runtime->swapchain_version();
         fprintf(s.log,
             "event=xefg_initialized version=%u.%u.%u max_interpolations=%u max_supported=%u ui_mode=%u "
-            "render=%ux%u draws=%p latency_reduction=%d low_latency=1 forced=%d\n",
+            "render=%ux%u draws=%p latency_reduction=%d low_latency=1 forced=%d "
+            "buffer_count=%u latency=%u flag=%s\n",
             version.major, version.minor, version.patch, interpolations,
             properties.maxSupportedInterpolations, static_cast<unsigned>(XEFG_SWAPCHAIN_UI_MODE_NONE),
             s.session.width, s.session.height, static_cast<void*>(s.proxy.Get()),
-            s.latencyReduction ? 1 : 0, s.forcedNotice ? 1 : 0);
+            s.latencyReduction ? 1 : 0, s.forcedNotice ? 1 : 0, appliedBufferCount, appliedLatency,
+            waitableApplied ? "waitable" : "none");
     }
     return true;
 }

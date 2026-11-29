@@ -73,6 +73,16 @@ std::vector<std::string> split_lines(std::string_view text)
     return lines;
 }
 
+// First log line containing `needle`, trimmed at the newline. Used by the
+// in-process cases, so it must be defined before every caller.
+std::string line_with(const std::string& text, const char* needle)
+{
+    const auto at = text.find(needle);
+    expect(at != std::string::npos, needle);
+    const auto end = text.find('\n', at);
+    return text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
 struct EnvScope {
     struct Saved {
         std::wstring name;
@@ -329,7 +339,8 @@ void presenter_lifecycle(const fs::path& runtimeDir, const fs::path& scratch)
     Gpu gpu(session, window.hwnd, 2, false);
     auto runtime = std::make_unique<XeFgRuntime>();
     FILE* file = nullptr;
-    _wfopen_s(&file, (scratch / L"lifecycle.log").c_str(), L"wb");
+    const auto presenterLog = scratch / L"lifecycle.log";
+    _wfopen_s(&file, presenterLog.c_str(), L"wb");
     struct File { FILE*& f; ~File() { if (f) fclose(f); } } close{file};
     expect(runtime->open(runtimeDir.wstring(), file) == XeFgLoadStatus::Ok, "lifecycle runtime admitted");
     XeFgPresenter presenter(gpu, session, file);
@@ -337,7 +348,25 @@ void presenter_lifecycle(const fs::path& runtimeDir, const fs::path& scratch)
     expect(presenter.owns_presentation(), "XeFG owns presentation");
     expect(presenter.max_in_flight_pairs() == 1, "one original pair in flight");
     expect(presenter.close(), "XeFG teardown succeeds");
+    if (file) {
+        std::fclose(file);
+        file = nullptr;
+    }
     const auto calls = read_text(callLog);
+    const auto presenterOutput = read_text(presenterLog);
+    // The stock 2x descriptor is the sentinel: every field the provider sees
+    // must equal the pre-burst configuration, and no latency cap is applied.
+    const auto init = line_with(calls, "xefg_init hwnd=");
+    expect(init.find("size=1280x720 format=28 buffers=3 flags=0x0 swap_effect=4 scaling=0 samples=1 usage=32") !=
+        std::string::npos, "the 2x init descriptor is byte-for-byte the stock one");
+    const auto recorded = line_with(calls, "xefg_desc buffers=");
+    expect(recorded.find("buffers=3 flags=0x0 swap_effect=4 scaling=0 samples=1 usage=32 format=28") !=
+        std::string::npos, "DXGI recorded the unchanged stock descriptor");
+    const auto initialized = line_with(presenterOutput, "event=xefg_initialized");
+    expect(initialized.find("buffer_count=3 latency=0 flag=none") != std::string::npos,
+        "the 2x initialized line reports the stock depth and no latency cap");
+    expect(presenterOutput.find("latency=skipped flag=none reason=stock_2x") != std::string::npos,
+        "the 2x path skips SetMaximumFrameLatency");
     const auto destroy = calls.find("xefg_destroy");
     const auto xellDestroy = calls.find("xell_destroy");
     expect(calls.find("xefg_init ") != std::string::npos, "proxy swapchain initialized");
@@ -985,14 +1014,6 @@ fs::path extended_runtime(const fs::path& runtimeDir)
     return dir;
 }
 
-std::string line_with(const std::string& text, const char* needle)
-{
-    const auto at = text.find(needle);
-    expect(at != std::string::npos, needle);
-    const auto end = text.find('\n', at);
-    return text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-}
-
 // One controller-driven XeFG session against a chosen runtime directory. The
 // request and the unlock switch are launch options; every assertion reads the
 // presenter log or the mock's recorded ABI calls, never the presenter's claim.
@@ -1096,8 +1117,17 @@ void count_6x_child(const fs::path& extDir, const fs::path& presenterExe, const 
     expect(count_occurrences(calls, "xefg_get_init_params") == 1, "getter called exactly once");
     expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=5 ceiling=5 result=0") == 1,
         "exactly one setter(5)");
+    const auto initialized = line_with(log, "event=xefg_initialized");
+    expect(initialized.find("buffer_count=8 latency=7 flag=waitable") != std::string::npos,
+        "the 6x burst is sized to eight buffers with a seven-frame latency cap");
+    const auto init = line_with(calls, "xefg_init hwnd=");
+    expect(init.find("buffers=8 flags=0x40") != std::string::npos,
+        "the provider receives the waitable burst descriptor");
+    const auto recorded = line_with(calls, "xefg_desc buffers=");
+    expect(recorded.find("buffers=8 flags=0x40") != std::string::npos,
+        "DXGI recorded the applied waitable burst descriptor");
     std::printf("PASS xefg_presenter: count_6x argv=6x header=6 ceiling=5 configured=6 "
-        "setter=5 observed=6\n");
+        "setter=5 observed=6 buffer_count=8 latency=7 flag=waitable\n");
 }
 
 void count_4x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
@@ -1147,7 +1177,12 @@ void count_live_switch_child(const fs::path& extDir, const fs::path& presenterEx
         "exactly one setter(5) for the live switch");
     expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=3 ceiling=5 result=0") == 1,
         "the open-time setter(3) stays the only other call");
-    std::printf("PASS xefg_presenter: count_live 4x -> 6x setter=5 once configured=6 no_reopen=1\n");
+    expect(line_with(log, "event=xefg_initialized").find("buffer_count=8 latency=7 flag=waitable") !=
+        std::string::npos, "the 4x session is already sized for the six-frame ceiling");
+    expect(count_occurrences(calls, "xefg_init hwnd=") == 1,
+        "the later 6x selection reuses the ceiling-sized proxy");
+    std::printf("PASS xefg_presenter: count_live 4x -> 6x setter=5 once configured=6 no_reopen=1 "
+        "buffer_count=8\n");
 }
 
 void count_ceiling_refusal_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
@@ -1367,6 +1402,80 @@ void count_adaptive_6x_child(const fs::path& extDir, const fs::path& presenterEx
         "cadence=33333333 paired_run=%zu\n", best);
 }
 
+void count_desc_retry_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    // A provider that refuses the waitable flag must still get the burst depth:
+    // one retry without the flag, then a normal six-frame session.
+    CountSession session(L"count-desc-retry", extDir, presenterExe, scratch, 31);
+    session.env->set(L"OBS_NR_TEST_XESS_DESC_REJECT", L"flag");
+    session.start(6, true);
+    session.await_initialized(1);
+    session.publish(1, 8, 16'666'667);
+    session.await_frames(4);
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(count_occurrences(log, "event=xefg_desc_retry reason=flag_rejected") == 1,
+        "the flagged descriptor is retried exactly once");
+    expect(count_occurrences(calls, "xefg_init hwnd=") == 2,
+        "one rejected descriptor and one retry, no more");
+    expect(count_occurrences(calls, "xefg_init_rejected") == 1, "the flag rejection is recorded by the mock");
+    expect(line_with(calls, "xefg_desc buffers=").find("buffers=8 flags=0x0") != std::string::npos,
+        "the retry keeps the burst depth without the waitable flag");
+    expect(line_with(log, "event=xefg_initialized").find("buffer_count=8 latency=0 flag=none") !=
+        std::string::npos, "the retried session initializes without a latency cap");
+    expect(log.find("latency=skipped flag=none reason=flag_rejected") != std::string::npos,
+        "the retried session logs that the latency call was skipped");
+    expect(line_with(log, "event=xefg_count requested=6").find("configured=6") != std::string::npos,
+        "the retried session still configures six frames");
+    std::printf("PASS xefg_presenter: desc_retry flag_rejected=1 init_calls=2 buffers=8 configured=6 "
+        "latency=skipped\n");
+}
+
+void count_desc_stock_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    // Both extended descriptors refused: the stock three-buffer descriptor is
+    // accepted, and the session continues as the stock-2x recovery.
+    CountSession session(L"count-desc-stock", extDir, presenterExe, scratch, 32);
+    session.env->set(L"OBS_NR_TEST_XESS_DESC_REJECT", L"extended");
+    session.start(6, true);
+    session.await_initialized(1);
+    session.publish(1, 8, 16'666'667);
+    session.await_frames(4);
+    wait_for_log(session.logPath, "event=xefg_observed observed=2", 1, 20000,
+        "the stock fallback presents two counted frames", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(count_occurrences(log, "event=xefg_desc_retry reason=flag_rejected") == 1,
+        "the flagged descriptor is retried once before the stock fallback");
+    const auto fallback = line_with(log, "event=xefg_desc_fallback requested=6");
+    expect(fallback.find("buffers=3 flag=none") != std::string::npos &&
+        fallback.find("reason=descriptor_rejected route=stock_2x") != std::string::npos,
+        "both extended descriptors fall back to the stock three-buffer descriptor");
+    expect(count_occurrences(calls, "xefg_init hwnd=") == 3,
+        "two extended attempts and one accepted stock descriptor");
+    expect(count_occurrences(calls, "xefg_init_rejected") == 2, "only the extended descriptors are rejected");
+    expect(line_with(calls, "xefg_desc buffers=").find("buffers=3 flags=0x0") != std::string::npos,
+        "the applied descriptor is the stock one");
+    expect(line_with(log, "event=xefg_initialized").find("buffer_count=3 latency=0 flag=none") !=
+        std::string::npos, "the fallback initializes as the stock two-frame session");
+    const auto count = line_with(log, "event=xefg_count requested=2");
+    expect(count.find("ceiling=1 configured=2") != std::string::npos &&
+        count.find("reason=stock_recovery recovery=1") != std::string::npos,
+        "the fallback routes through the stock-2x recovery with a named reason");
+    expect(line_with(log, "event=xefg_unlock applied=0").find("reason=descriptor_rejected") !=
+        std::string::npos, "the fallback rolled the unlock back");
+    expect(log.find("event=xefg_recovery_observed observed=2 requested=2 configured=2") !=
+        std::string::npos, "the recovery is announced only after an observed 2x");
+    expect(count_occurrences(calls, "xefg_mock_ext burst frames=2") >= 4,
+        "the provider emits two counted outputs for every input");
+    expect(log.find("event=xefg_init_failed") == std::string::npos,
+        "a rejected extended descriptor is not an init fault");
+    std::printf("PASS xefg_presenter: desc_stock extended_refused=2 stock_init=1 configured=2 "
+        "observed=2 reason=descriptor_rejected\n");
+}
+
 void launch_argument_contract(const fs::path& presenterExe, const fs::path& scratch)
 {
     // A real mapping makes the parse observable: with an accepted argument the
@@ -1440,6 +1549,8 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_setter_failure_child(extDir, presenterExe, scratch);
     count_5x_cadence_child(extDir, presenterExe, scratch);
     count_adaptive_6x_child(extDir, presenterExe, scratch);
+    count_desc_retry_child(extDir, presenterExe, scratch);
+    count_desc_stock_child(extDir, presenterExe, scratch);
 }
 } // namespace
 
@@ -1460,6 +1571,12 @@ int main(int argc, char** argv)
         return 1;
     }
     const auto finalize = [&] {
+        wchar_t keep[8]{};
+        if (GetEnvironmentVariableW(L"OBS_NR_TEST_KEEP_SCRATCH", keep, ARRAYSIZE(keep)) == 1 &&
+            keep[0] == L'1') {
+            std::printf("INFO xefg_presenter: scratch=%s\n", scratch.string().c_str());
+            return;
+        }
         std::error_code ignored;
         fs::remove_all(scratch, ignored);
     };

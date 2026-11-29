@@ -63,6 +63,32 @@ xefg_swapchain_handle_t fg_context()
     return reinterpret_cast<xefg_swapchain_handle_t>(static_cast<uintptr_t>(0x58454746));
 }
 Microsoft::WRL::ComPtr<IDXGISwapChain1> fg_swap;
+
+// OBS_NR_TEST_XESS_DESC_REJECT models a provider that refuses a descriptor:
+// "flag" rejects the waitable flag, "extended" rejects any depth above the
+// stock three buffers, and a plain number rejects that many init calls.
+bool reject_init_descriptor(const DXGI_SWAP_CHAIN_DESC1& description)
+{
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(L"OBS_NR_TEST_XESS_DESC_REJECT", value,
+        ARRAYSIZE(value));
+    if (!length || length >= ARRAYSIZE(value)) return false;
+    if (wcscmp(value, L"flag") == 0)
+        return (description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+    if (wcscmp(value, L"extended") == 0) return description.BufferCount > 3u;
+    wchar_t* end{};
+    const auto parsed = wcstoul(value, &end, 10);
+    if (!end || *end) return false;
+    static uint32_t remaining = 0;
+    static bool primed = false;
+    if (!primed) {
+        primed = true;
+        remaining = static_cast<uint32_t>(parsed);
+    }
+    if (!remaining) return false;
+    --remaining;
+    return true;
+}
 }
 
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
@@ -396,9 +422,18 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChainDe
 {
     if (!window || !description || !queue || !factory || !parameters)
         return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
-    log_line("xefg_init hwnd=%p size=%ux%u format=%u buffers=%u max_interpolations=%u ui_mode=%u",
+    log_line("xefg_init hwnd=%p size=%ux%u format=%u buffers=%u flags=0x%X swap_effect=%u "
+             "scaling=%u samples=%u usage=%u max_interpolations=%u ui_mode=%u",
         static_cast<void*>(window), description->Width, description->Height, description->Format,
-        description->BufferCount, parameters->maxInterpolatedFrames, static_cast<unsigned>(parameters->uiMode));
+        description->BufferCount, description->Flags, static_cast<unsigned>(description->SwapEffect),
+        static_cast<unsigned>(description->Scaling), description->SampleDesc.Count,
+        description->BufferUsage, parameters->maxInterpolatedFrames,
+        static_cast<unsigned>(parameters->uiMode));
+    if (reject_init_descriptor(*description)) {
+        log_line("xefg_init_rejected buffers=%u flags=0x%X max_interpolations=%u",
+            description->BufferCount, description->Flags, parameters->maxInterpolatedFrames);
+        return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+    }
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
     g_init_ceiling = parameters->maxInterpolatedFrames ? parameters->maxInterpolatedFrames : 1;
     g_active_frames = g_init_ceiling;
@@ -412,6 +447,18 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChainDe
         return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
     }
     fg_swap = std::move(swap);
+    // The applied descriptor is read back from DXGI, never echoed from the
+    // argument, so a silently clamped depth or dropped flag cannot pass as a
+    // success in the tests.
+    DXGI_SWAP_CHAIN_DESC1 applied{};
+    if (SUCCEEDED(fg_swap->GetDesc1(&applied)))
+        log_line("xefg_desc buffers=%u flags=0x%X swap_effect=%u scaling=%u samples=%u usage=%u "
+                 "format=%u max_interpolations=%u",
+            applied.BufferCount, applied.Flags, static_cast<unsigned>(applied.SwapEffect),
+            static_cast<unsigned>(applied.Scaling), applied.SampleDesc.Count, applied.BufferUsage,
+            applied.Format, parameters->maxInterpolatedFrames);
+    else
+        log_line("xefg_desc_unavailable");
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
 
