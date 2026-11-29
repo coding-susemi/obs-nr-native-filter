@@ -466,13 +466,18 @@ TraceData parse_trace(const fs::path& path)
             const std::size_t eq = line.find('=');
             if (eq != std::string_view::npos) parse_double(line.substr(eq + 1), trace.periodMs);
         } else if (starts_with(line, "burst")) {
-            std::string_view rest = trim(line.substr(5));
-            if (!rest.empty() && rest.front() == '=') rest = trim(rest.substr(1));
+            const bool burstLine =
+                line.size() == 5u || line[5] == '=' || line[5] == ' ' || line[5] == '\t';
+            const bool burstMsLine = starts_with(line, "burst_ms") && line.size() > 8u &&
+                (line[8] == '=' || line[8] == ' ' || line[8] == '\t');
+            if (!burstLine && !burstMsLine) continue;
+            std::string_view rest = burstMsLine ? line : trim(line.substr(5));
+            if (burstLine && !rest.empty() && rest.front() == '=') rest = trim(rest.substr(1));
             Marker marker;
             bool parsed = false;
             bool isRaw = false;
             double number = 0.0;
-            // Tokens are `key=value` or a bare number (milliseconds).
+            // Tokens are `key=value` (`qpc`, `burst_ms`, legacy `ms`) or a bare number (milliseconds).
             while (!rest.empty()) {
                 const std::size_t space = rest.find_first_of(" \t,");
                 const std::string_view token = rest.substr(0, space);
@@ -486,7 +491,7 @@ TraceData parse_trace(const fs::path& path)
                         number = value;
                         isRaw = true;
                         parsed = true;
-                    } else if (key == "ms") {
+                    } else if (key == "ms" || key == "burst_ms") {
                         number = value;
                         isRaw = false;
                         parsed = true;

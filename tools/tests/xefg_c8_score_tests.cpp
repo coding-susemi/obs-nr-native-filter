@@ -348,6 +348,60 @@ void stock_2x_count_only()
     expect(row.reason == "ok", "2x spacing is not a gate");
 }
 
+// 7. A trace written with the header-documented `burst_ms=` token scores
+// normally, legacy `burst ms=` still parses, and unknown tokens read incomplete.
+void documented_burst_ms_token()
+{
+    Scratch scratch;
+    Capture cap{scratch.root};
+    const double periodMs = 20.0;
+    const unsigned burstsCount = 24;
+    write_capture(cap, 4, 4, 4, periodMs, repeated(burstsCount, uniform_offsets(4, periodMs)));
+
+    auto write_trace = [&](const char* lineFormat) {
+        std::ostringstream trace;
+        trace << "# xefg-c8-trace v1\nqpc_hz=1000000\ninput_period_ms=" << decimal(periodMs) << "\n";
+        for (unsigned i = 0; i != burstsCount; ++i) {
+            const double boundaryMs = 1000.0 + static_cast<double>(i) * periodMs;
+            if (std::string(lineFormat) == "burst_ms=") {
+                trace << "burst_ms=" << decimal(boundaryMs) << "\n";
+            } else if (std::string(lineFormat) == "burst index burst_ms=") {
+                trace << "burst index=" << i << " burst_ms=" << decimal(boundaryMs) << "\n";
+            } else if (std::string(lineFormat) == "burst ms=") {
+                trace << "burst index=" << i << " ms=" << decimal(boundaryMs) << "\n";
+            } else {
+                trace << lineFormat << decimal(boundaryMs) << "\n";
+            }
+        }
+        put(cap.trace(4), trace.str());
+    };
+
+    write_trace("burst_ms=");
+    const C8Row& docRow = row_of(score(cap, cap.log(4)), 4);
+    expect(docRow.verdict == C8Verdict::pass, "documented burst_ms= passes");
+    expect(docRow.bursts == burstsCount && docRow.burstsOk == burstsCount,
+        "documented burst_ms= scores all bursts");
+    expect(docRow.reason == "ok", "documented burst_ms= reason ok");
+
+    write_trace("burst index burst_ms=");
+    const C8Row& indexedDocRow = row_of(score(cap, cap.log(4)), 4);
+    expect(indexedDocRow.verdict == C8Verdict::pass, "indexed burst_ms= passes");
+
+    write_trace("burst ms=");
+    const C8Row& legacyRow = row_of(score(cap, cap.log(4)), 4);
+    expect(legacyRow.verdict == C8Verdict::pass, "legacy burst ms= alias still passes");
+
+    write_trace("burst_unknown=");
+    const C8Row& unknownPrefix = row_of(score(cap, cap.log(4)), 4);
+    expect(unknownPrefix.verdict == C8Verdict::incomplete, "unknown burst_unknown= is incomplete");
+    expect(reason_has(unknownPrefix, "bursts_missing"), "unknown token reports bursts_missing");
+
+    write_trace("burst bogus=");
+    const C8Row& unknownKey = row_of(score(cap, cap.log(4)), 4);
+    expect(unknownKey.verdict == C8Verdict::incomplete, "unknown burst bogus= is incomplete");
+    expect(reason_has(unknownKey, "bursts_missing"), "unknown key reports bursts_missing");
+}
+
 } // namespace
 
 int main()
@@ -363,6 +417,7 @@ int main()
         {"incomplete-inputs", incomplete_inputs},
         {"hash-drift", hash_drift},
         {"stock-2x-count-only", stock_2x_count_only},
+        {"documented-burst-ms-token", documented_burst_ms_token},
     };
     unsigned passed = 0;
     for (const Case& test : cases) {

@@ -25,9 +25,11 @@
 //   input_period_ms=20.000000
 //   burst index=0 qpc=123456789
 //   burst index=1 qpc=123656789
-// `burst_ms=...` is accepted in place of `burst qpc=...`. The declared input
-// period is only accepted when the recorded boundaries agree with it, so a
-// capture without a verified period reads incomplete instead of passing.
+// `burst_ms=<ms>` (or `burst index=<N> burst_ms=<ms>`) is accepted in place of
+// `burst qpc=...`; legacy aliases `burst ms=<ms>`, `burst=<ms>`, `burst <ms>`,
+// and `period_ms=<ms>` (for `input_period_ms=`) are also accepted. The declared
+// input period is only accepted when the recorded boundaries agree with it, so
+// a capture without a verified period reads incomplete instead of passing.
 //
 // Thresholds (never relaxed): configured must equal requested; FrameType must
 // separate originals from generated frames; >= 99% of input bursts must show the
