@@ -1507,8 +1507,15 @@ void count_desc_stock_child(const fs::path& extDir, const fs::path& presenterExe
     expect(count_occurrences(calls, "xefg_init_rejected") == 2, "only the extended descriptors are rejected");
     expect(line_with(calls, "xefg_desc buffers=").find("buffers=3 flags=0x0") != std::string::npos,
         "the applied descriptor is the stock one");
-    expect(line_with(log, "event=xefg_initialized").find("buffer_count=3 latency=0 flag=none") !=
-        std::string::npos, "the fallback initializes as the stock two-frame session");
+    const auto initialized = line_with(log, "event=xefg_initialized");
+    expect(initialized.find("max_interpolations=1 ") != std::string::npos &&
+        initialized.find("max_interpolations=5") == std::string::npos &&
+        initialized.find("buffer_count=3 latency=0 flag=none") != std::string::npos,
+        "the fallback initializes as the stock two-frame session");
+    const auto latency = line_with(log, "event=xefg_latency ");
+    expect(latency.find("latency=skipped flag=none reason=descriptor_rejected") != std::string::npos &&
+        latency.find("reason=flag_rejected") == std::string::npos,
+        "the fallback latency line records descriptor rejection instead of flag rejection");
     const auto count = line_with(log, "event=xefg_count requested=2");
     expect(count.find("ceiling=1 configured=2") != std::string::npos &&
         count.find("reason=stock_recovery recovery=1") != std::string::npos,

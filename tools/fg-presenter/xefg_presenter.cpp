@@ -581,6 +581,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         waitableApplied = false;
         result = initFromDesc();
     }
+    bool descFallback = false;
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS && appliedBufferCount > 3) {
         // Both extended descriptors were refused. The stock three-buffer
         // descriptor is the configuration the provider always accepts, so the
@@ -596,10 +597,13 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
             unlockReport.sites = 0;
             unlockReport.reason = "descriptor_rejected";
         }
+        descFallback = true;
         desc.BufferCount = appliedBufferCount = 3u;
         desc.Flags = 0u;
         waitableApplied = false;
+        waitableRequested = false;
         params.maxInterpolatedFrames = 1;
+        interpolations = 1;
         s.stockRecovery = true;
         s.requested = 2;
         s.ceiling = 1;
@@ -676,7 +680,10 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         }
     } else if (s.log) {
         fprintf(s.log, "event=xefg_latency latency=skipped flag=none reason=%s\n",
-            waitableRequested ? "flag_rejected" : s.stockFallback ? "pacing_unavailable" : "stock_2x");
+            descFallback ? "descriptor_rejected"
+            : waitableRequested ? "flag_rejected"
+            : s.stockFallback ? "pacing_unavailable"
+            : "stock_2x");
     }
     s.latencyReduction = true;
     result = a.set_enabled(s.swapchain, 1);
