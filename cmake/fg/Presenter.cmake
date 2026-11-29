@@ -32,6 +32,7 @@ set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/xefg_ext_scan.cpp
   tools/fg-presenter/xefg_ext_write.cpp
   tools/fg-presenter/xefg_ext_unlock.cpp
+  tools/fg-presenter/xefg_ext_pace.cpp
   src/fg/anr_dll_validator.cpp
   src/fg/xemfg_dll_validator.cpp)
 # One definition for the shipping presenter and the test-fixture presenter. The
@@ -220,6 +221,17 @@ target_compile_options(xefg_ext_write_tests PRIVATE /W4 /WX /permissive-)
 target_include_directories(xefg_ext_write_tests PRIVATE tools/fg-presenter)
 add_test(NAME xefg_ext_write_tests COMMAND xefg_ext_write_tests)
 set_tests_properties(xefg_ext_write_tests PROPERTIES TIMEOUT 30)
+
+add_executable(xefg_ext_pace_tests tools/tests/xefg_ext_pace_tests.cpp
+  tools/fg-presenter/xefg_ext_pace.cpp tools/fg-presenter/xefg_ext_scan.cpp
+  tools/fg-presenter/xefg_ext_write.cpp)
+target_compile_features(xefg_ext_pace_tests PRIVATE cxx_std_20)
+target_compile_definitions(xefg_ext_pace_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_ext_pace_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_ext_pace_tests PRIVATE tools/fg-presenter)
+target_link_libraries(xefg_ext_pace_tests PRIVATE bcrypt)
+add_test(NAME xefg_ext_pace_tests COMMAND xefg_ext_pace_tests)
+set_tests_properties(xefg_ext_pace_tests PROPERTIES TIMEOUT 10)
 
 # Version-gated unlock: the family table (fg78 installed, fg95 refused), the
 # RVA-then-signature site resolution, one transaction for all five patches and
