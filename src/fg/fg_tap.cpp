@@ -84,6 +84,12 @@ struct Tap {
     std::wstring xemfgDllPath;
     // XeFG-only opt-in bits; zero for every other backend. Default-off.
     uint32_t xefgStabilityMask{};
+    bool xefgMfgUnlock{};
+    bool xefgPacing{};
+    // The last user-requested count before any normalization, so the sheet can
+    // still explain a cap after the saved value has been rewritten to the
+    // offered count.
+    uint32_t lastRequestedMultiplier{};
     bool sharedNvof{true};
     // Locale key of the last refused launch; cleared by the next settings apply
     // or successful launch so a stale refusal never masquerades as current.
@@ -819,7 +825,7 @@ Backend decode_backend(long long value);
 std::wstring path_from_settings(obs_data_t* settings, const char* key);
 std::wstring xess_runtime_directory(bool& ready);
 ui::Selection selection_from(const Tap& tap, bool xess_ready);
-ui::Selection selection_from(obs_data_t* settings, bool xess_ready);
+ui::Selection selection_from(obs_data_t* settings, bool xess_ready, const ui::Telemetry& telemetry = {});
 
 bool start(Tap& tap, bool off)
 {
@@ -854,7 +860,10 @@ bool start(Tap& tap, bool off)
     tap.controller.reset();
     try {
         LaunchOptions opts{};
-        opts.multiplier = off ? 1u : uiPolicy.effective_multiplier;
+        // A preserved request must reach the presenter even when the last run
+        // refused it; the session header and the live request carry the truth
+        // (configured/observed) and the sheet renders both.
+        opts.multiplier = off ? 1u : (uiPolicy.keep_saved_request ? tap.multiplier : uiPolicy.effective_multiplier);
         opts.quality = tap.quality;
         opts.dedupMode = tap.dedupMode;
         opts.liveAnchor = tap.liveAnchor;
@@ -991,10 +1000,11 @@ std::wstring xess_runtime_directory(bool& ready)
 ui::Selection selection_from(const Tap& tap, bool xess_ready)
 {
     return {static_cast<uint32_t>(tap.backend), tap.multiplier, tap.xemfgOptIn,
-        !tap.xemfgDllPath.empty(), xess_ready, tap.lowLatency != 0};
+        !tap.xemfgDllPath.empty(), xess_ready, tap.lowLatency != 0,
+        tap.xefgMfgUnlock, tap.xefgPacing, {}};
 }
 
-ui::Selection selection_from(obs_data_t* settings, bool xess_ready)
+ui::Selection selection_from(obs_data_t* settings, bool xess_ready, const ui::Telemetry& telemetry)
 {
     // A missing saved/default multiplier means "use the 2x default", not the
     // 1x off-preview path; start(off) passes its 1x separately.
@@ -1004,7 +1014,26 @@ ui::Selection selection_from(obs_data_t* settings, bool xess_ready)
     return {static_cast<uint32_t>(decode_backend(obs_data_get_int(settings, "vfg_backend"))), mult,
         obs_data_get_bool(settings, "vfg_xemfg_opt_in"),
         !path_from_settings(settings, "vfg_xemfg_dll_path").empty(), xess_ready,
-        obs_data_get_bool(settings, "vfg_low_latency")};
+        obs_data_get_bool(settings, "vfg_low_latency"),
+        obs_data_get_bool(settings, xefgMfgUnlockKey), obs_data_get_bool(settings, xefgPacingKey),
+        telemetry};
+}
+
+// A malformed count is always normalized; an out-of-list count is normalized
+// only when the current switches cannot represent it, so a refused 6x keeps its
+// request while the session runs the offered stock count.
+void normalize_saved_multiplier(obs_data_t* settings, const ui::Policy& policy, uint32_t saved)
+{
+    if (!saved) {
+        // An explicit saved 0 is malformed; a missing value keeps the default.
+        if (obs_data_has_user_value(settings, "vfg_multiplier"))
+            obs_data_set_int(settings, "vfg_multiplier", static_cast<long long>(policy.effective_multiplier));
+        return;
+    }
+    const bool malformed = saved > ui::multiplier_max_xefg || saved < ui::multiplier_min;
+    const bool not_offered = saved > policy.multiplier_limit && !policy.keep_saved_request;
+    if (malformed || not_offered)
+        obs_data_set_int(settings, "vfg_multiplier", static_cast<long long>(policy.effective_multiplier));
 }
 
 void apply_settings(Tap& tap, obs_data_t* settings)
@@ -1037,18 +1066,17 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
     const bool xemfgOptIn = obs_data_get_bool(settings, "vfg_xemfg_opt_in");
     const auto xemfgDllPath = path_from_settings(settings, "vfg_xemfg_dll_path");
+    const bool xefgUnlock = obs_data_get_bool(settings, xefgMfgUnlockKey);
+    const bool xefgPacing = obs_data_get_bool(settings, xefgPacingKey);
     const auto xefgMask = xefg_stability_mask_for(backend,
-        (obs_data_get_bool(settings, xefgMfgUnlockKey) ? xefg_mask_mfg_unlock : 0u) |
-        (obs_data_get_bool(settings, xefgPacingKey) ? xefg_mask_extra_pacing : 0u));
+        (xefgUnlock ? xefg_mask_mfg_unlock : 0u) | (xefgPacing ? xefg_mask_extra_pacing : 0u));
     const bool sharedNvof = obs_data_get_bool(settings, "vfg_shared_nvof");
     bool xessReady = false;
     (void)xess_runtime_directory(xessReady);
     const auto uiPolicy = ui::policy(selection_from(settings, xessReady));
-    // XeFG is 2x-only. Normalize an explicit saved value the visible list cannot
-    // represent so the next sheet open and the session both see the capped
-    // multiplier, exactly like an invalid dedup mode.
-    if (mult && (mult < ui::multiplier_min || mult > uiPolicy.multiplier_limit))
-        obs_data_set_int(settings, "vfg_multiplier", static_cast<long long>(uiPolicy.effective_multiplier));
+    // Normalize only a count the current switches cannot represent; a refused
+    // 6x keeps its request so the next open retries it.
+    normalize_saved_multiplier(settings, uiPolicy, mult);
     if (!uiPolicy.split_compare_enabled)
         obs_data_set_bool(settings, "split_compare_enabled", false);
     std::lock_guard lock(tap.command);
@@ -1058,7 +1086,11 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     const auto previousDedup = tap.dedupMode;
     const auto previousLiveAnchor = tap.liveAnchor;
     tap.backend = backend;
-    tap.multiplier = uiPolicy.effective_multiplier;
+    tap.lastRequestedMultiplier = mult >= ui::multiplier_min ? mult : uiPolicy.effective_multiplier;
+    tap.multiplier = uiPolicy.keep_saved_request && mult >= ui::multiplier_min && mult <= ui::multiplier_max_xefg
+        ? mult : uiPolicy.effective_multiplier;
+    tap.xefgMfgUnlock = xefgUnlock;
+    tap.xefgPacing = xefgPacing;
     tap.quality = quality;
     tap.dedupMode = dedup;
     tap.liveAnchor = liveAnchor;
@@ -1216,6 +1248,9 @@ struct UiLive {
     uint64_t frames{};
     uint64_t hits{};
     std::string refusal;
+    uint32_t lastRequestedMultiplier{};
+    uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
+    LONG xefgRefusalCode{};
 };
 
 UiLive ui_live(obs_properties_t* properties)
@@ -1230,6 +1265,15 @@ UiLive ui_live(obs_properties_t* properties)
     live.frames = tap->flowFrames;
     live.hits = tap->flowHits;
     live.refusal = tap->lastRefusal;
+    live.lastRequestedMultiplier = tap->lastRequestedMultiplier;
+    if (tap->controller) {
+        const auto settings = tap->controller->live_settings();
+        live.xefgRequested = settings.xefgRequested;
+        live.xefgConfigured = settings.xefgConfigured;
+        live.xefgObserved = settings.xefgObserved;
+        live.xefgRequestMultiplier = settings.xefgRequestMultiplier;
+        live.xefgRefusalCode = settings.xefgRefusalCode;
+    }
     return live;
 }
 
@@ -1239,6 +1283,8 @@ std::string multiplier_label(uint32_t multiplier)
     case 2: return "2x (120fps)";
     case 3: return "3x (180fps)";
     case 4: return "4x (240fps)";
+    case 5: return "5x (300fps)";
+    case 6: return "6x (360fps)";
     default: return std::to_string(multiplier) + "x";
     }
 }
@@ -1277,9 +1323,16 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
     bool xessReady = false;
     const auto xessDir = xess_runtime_directory(xessReady);
-    const auto selection = selection_from(settings, xessReady);
-    const auto policy = ui::policy(selection);
     const auto live = ui_live(properties);
+    ui::Telemetry telemetry{};
+    if (backend == Backend::XeFg) {
+        telemetry.requested = live.xefgRequested ? live.xefgRequested : live.xefgRequestMultiplier;
+        telemetry.configured = live.xefgConfigured;
+        telemetry.observed = live.xefgObserved;
+        telemetry.refusal = static_cast<uint32_t>(live.xefgRefusalCode);
+    }
+    const auto selection = selection_from(settings, xessReady, telemetry);
+    const auto policy = ui::policy(selection);
 
     // Hide controls whose consumer never runs on the selected backend: the
     // presenter reads Quality only for NativeVfg and builds Reflex only for
@@ -1296,15 +1349,43 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     if (auto* mult = obs_properties_get(properties, "vfg_multiplier")) {
         obs_property_list_clear(mult);
         for (uint32_t value = ui::multiplier_min; value <= policy.multiplier_limit; ++value) {
-            const auto label = multiplier_label(value);
+            std::string label = multiplier_label(value);
+            // XeFG above 2x is offered as unproven until a run actually
+            // requested and observed that count. Other backends keep their
+            // existing labels and ceilings.
+            if (policy.xefg_toggles_visible && value > policy.proven_multiplier) {
+                label += " (";
+                label += obs_module_text("VFG.Multiplier.Unproven");
+                label += ")";
+            }
             obs_property_list_add_int(mult, label.c_str(), value);
         }
-        const auto current = obs_data_get_int(settings, "vfg_multiplier");
-        if (current && (current < static_cast<long long>(ui::multiplier_min) ||
-                current > static_cast<long long>(policy.multiplier_limit)))
-            obs_data_set_int(settings, "vfg_multiplier", static_cast<long long>(policy.effective_multiplier));
-        obs_property_set_long_description(mult, obs_module_text(
-            policy.multiplier_limit == ui::multiplier_min ? "VFG.Hint.MultiplierXeFg" : "VFG.Hint.Multiplier"));
+        normalize_saved_multiplier(settings, policy,
+            static_cast<uint32_t>(obs_data_get_int(settings, "vfg_multiplier")));
+        obs_property_set_long_description(mult, obs_module_text(policy.multiplier_hint_key));
+    }
+    if (auto* notice = obs_properties_get(properties, "vfg_multiplier_notice")) {
+        uint32_t requested = policy.requested_multiplier;
+        if (live.lastRequestedMultiplier > requested) requested = live.lastRequestedMultiplier;
+        const bool over_offered = policy.xefg_toggles_visible && requested > policy.multiplier_limit;
+        const char* noticeKey = "VFG.Status.MultiplierCapped";
+        if (over_offered) {
+            if (!policy.xefg_unlock) noticeKey = "VFG.Status.XeFg.UnlockOff";
+            else if (!policy.xefg_pacing) noticeKey = "VFG.Status.XeFg.PacingOff";
+            else if (policy.multiplier_reason_key) noticeKey = policy.multiplier_reason_key;
+        }
+        obs_property_set_visible(notice, over_offered);
+        obs_property_set_description(notice, obs_module_text(noticeKey));
+    }
+    set_visible(properties, xefgMfgUnlockKey, policy.xefg_toggles_visible);
+    set_visible(properties, xefgPacingKey, policy.xefg_toggles_visible);
+    for (const char* key : {xefgMfgUnlockKey, xefgPacingKey})
+        if (auto* row = obs_properties_get(properties, key))
+            obs_property_set_enabled(row, !live.preview_open);
+    if (auto* telemetryRow = obs_properties_get(properties, "vfg_xefg_telemetry")) {
+        obs_property_set_visible(telemetryRow, policy.xefg_toggles_visible);
+        obs_property_set_description(telemetryRow, ui::multiplier_telemetry_text(policy.xefg_telemetry,
+            [](const char* key) { return std::string(obs_module_text(key)); }).c_str());
     }
 
     for (const auto* key : {"split_compare_enabled", "split_compare_position", "split_compare_swap"})
@@ -1411,7 +1492,7 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     runtimeInfo += " ";
     runtimeInfo += obs_module_text(ui::backend_key(static_cast<uint32_t>(backend)));
     runtimeInfo += " ";
-    runtimeInfo += std::to_string(policy.effective_multiplier);
+    runtimeInfo += std::to_string(backend == Backend::XeFg ? policy.requested_multiplier : policy.effective_multiplier);
     runtimeInfo += "x";
     if (live.preview_open) {
         runtimeInfo += " | ";
@@ -1506,6 +1587,20 @@ obs_properties_t* properties(void* opaque)
     obs_property_list_add_int(mult, "4x (240fps)", 4);
     obs_property_set_long_description(mult, obs_module_text("VFG.Hint.Multiplier"));
     obs_property_set_modified_callback(mult, refresh_backend_properties);
+    auto* xefgUnlock = obs_properties_add_bool(coreGrp, xefgMfgUnlockKey,
+        obs_module_text("VFG.XeFg.Unlock"));
+    obs_property_set_long_description(xefgUnlock, obs_module_text("VFG.Hint.XeFg.Unlock"));
+    obs_property_set_modified_callback(xefgUnlock, refresh_backend_properties);
+    auto* xefgPacing = obs_properties_add_bool(coreGrp, xefgPacingKey,
+        obs_module_text("VFG.XeFg.Pacing"));
+    obs_property_set_long_description(xefgPacing, obs_module_text("VFG.Hint.XeFg.Pacing"));
+    obs_property_set_modified_callback(xefgPacing, refresh_backend_properties);
+    obs_property_set_visible(xefgUnlock, false);
+    obs_property_set_visible(xefgPacing, false);
+    auto* multiplierNotice = obs_properties_add_text(coreGrp, "vfg_multiplier_notice",
+        obs_module_text("VFG.Status.XeFg.UnlockOff"), OBS_TEXT_INFO);
+    obs_property_set_enabled(multiplierNotice, false);
+    obs_property_set_visible(multiplierNotice, false);
 
     auto* qual = obs_properties_add_list(coreGrp, qualityKey, obs_module_text("VFG.Quality"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1606,6 +1701,10 @@ obs_properties_t* properties(void* opaque)
     auto* sharedStatus = obs_properties_add_text(ctrlGrp, "vfg_shared_nvof_status",
         obs_module_text("VFG.SharedNvof.Unavailable"), OBS_TEXT_INFO);
     obs_property_set_enabled(sharedStatus, false);
+    auto* xefgTelemetry = obs_properties_add_text(ctrlGrp, "vfg_xefg_telemetry",
+        obs_module_text("VFG.XeFg.MultiplierStatus"), OBS_TEXT_INFO);
+    obs_property_set_enabled(xefgTelemetry, false);
+    obs_property_set_visible(xefgTelemetry, false);
     if (running) {
         auto* active = obs_properties_add_text(ctrlGrp, "vfg_active_status",
             obs_module_text("VFG.Status.ActivePreview"), OBS_TEXT_INFO);

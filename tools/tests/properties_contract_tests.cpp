@@ -440,6 +440,31 @@ void vfg_ui_contract()
     expect(native.multiplier_limit==4 && native.effective_multiplier==3 && native.can_launch &&
         native.split_compare_enabled && native.hud_lock_enabled && native.reported_low_latency==1 &&
         !native.low_latency_reason_key,"NativeVfg controls remain unchanged");
+    const auto xefgUnlocked=policy(Selection{backend_xefg,6,false,false,true,true,true,true});
+    expect(xefgUnlocked.multiplier_limit==6 && xefgUnlocked.effective_multiplier==6 &&
+        !xefgUnlocked.multiplier_reason_key && xefgUnlocked.keep_saved_request &&
+        xefgUnlocked.proven_multiplier==2 && xefgUnlocked.xefg_toggles_visible,
+        "both XeFG switches plus the runtime offer 2x..6x without claiming proof");
+    const auto xefgPacingOff=policy(Selection{backend_xefg,6,false,false,true,true,true,false});
+    expect(xefgPacingOff.multiplier_limit==2 && !xefgPacingOff.keep_saved_request &&
+        std::string_view(xefgPacingOff.multiplier_reason_key?xefgPacingOff.multiplier_reason_key:"")==
+            "VFG.Status.XeFg.PacingOff","unlock on with pacing off stays at 2x and names pacing");
+    const auto xefgNonXefg=policy(Selection{backend_native_vfg,4,false,false,true,true,true,true});
+    expect(xefgNonXefg.multiplier_limit==4 && xefgNonXefg.effective_multiplier==4 &&
+        !xefgNonXefg.xefg_toggles_visible,"the XeFG unlock leaves other backends unchanged");
+    const auto xefgProven4=policy(Selection{backend_xefg,4,false,false,true,true,true,true,Telemetry{4,4,4,0}});
+    expect(xefgProven4.multiplier_limit==6 && xefgProven4.proven_multiplier==4,
+        "a 4x run keeps 6x selectable but unproven");
+    const auto xefgFailed6=policy(Selection{backend_xefg,6,false,false,true,true,true,true,
+        Telemetry{6,2,2,1}});
+    expect(xefgFailed6.requested_multiplier==6 && xefgFailed6.proven_multiplier==2 &&
+        xefgFailed6.keep_saved_request &&
+        std::string_view(xefgFailed6.multiplier_reason_key?xefgFailed6.multiplier_reason_key:"")==
+            "VFG.Status.XeFg.ExtFailed","a refused 6x keeps the request and names the extension failure");
+    const auto triple=multiplier_telemetry_text(Telemetry{6,6,2,0},
+        [](const char* key){return std::string(key);});
+    expect(triple=="VFG.Status.Requested 6x | VFG.Status.Configured 6x | VFG.Status.ProviderReported 2x",
+        "the telemetry triple renders requested, configured and observed as separate counts");
     expect(std::string(backend_key(backend_xefg))=="VFG.Backend.XeFg" &&
         std::string(backend_key(backend_xemfg))=="VFG.Backend.XeMfg" &&
         std::string(status_state_key(false,true))=="VFG.Status.Refused","VFG backend/status keys");
@@ -486,11 +511,17 @@ void vfg_locale_parity()
             "VFG.Status.XeMfg.Ready","VFG.Status.SplitCompareXeFg","VFG.Status.HudLockXeFg",
             "VFG.Status.MultiplierCapped","VFG.Status.LowLatencyForced","VFG.Status.NextOpen",
             "VFG.Status.PreviewOpen","VFG.Status.Refused","VFG.Status.Requested","VFG.Status.FallbackNote",
-            "VFG.Status.NoPresenterAbove1x","VFG.Hint.MultiplierXeFg","VFG.Hint.LowLatencyXeFg"})
+            "VFG.Status.NoPresenterAbove1x","VFG.Hint.MultiplierXeFg","VFG.Hint.LowLatencyXeFg",
+            "VFG.Status.XeFg.UnlockOff","VFG.Status.XeFg.PacingOff","VFG.Status.XeFg.ExtFailed",
+            "VFG.Hint.MultiplierXeFgUnlocked","VFG.Hint.MultiplierXeFgPacingOff",
+            "VFG.Hint.MultiplierXeFgRuntimeMissing","VFG.Status.Configured","VFG.Status.ProviderReported",
+            "VFG.Status.NoSample","VFG.Multiplier.Unproven","VFG.XeFg.Unlock","VFG.Hint.XeFg.Unlock",
+            "VFG.XeFg.Pacing","VFG.Hint.XeFg.Pacing","VFG.XeFg.MultiplierStatus"})
         expect(en.contains(key) && !en.at(key).empty() && ko.contains(key) && !ko.at(key).empty(),key);
+    // VFG.Backend.XeFg's rendered wording is reviewed prose; only its presence
+    // is a contract here. The strings below are machine-consumed values.
     expect(en.at("VFG.SharedNvof.FromNr")=="\"Shared from NR (OFA 0 local)\"" &&
         en.at("VFG.SharedNvof.LocalFallback")=="\"Local NVOF fallback\"" &&
-        en.at("VFG.Backend.XeFg")=="\"XeFG (Intel 3.0.2, 2x)\"" &&
         en.at("VFG.Backend.XeMfg")=="\"XeMFG (3x/4x Opt-in)\"","VFG English status strings are exact");
     std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, exact XeFG/XeMFG/Shared NVOF strings");
 }

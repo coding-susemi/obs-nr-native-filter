@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 std::filesystem::path vfg_stage_anr_addon(const std::filesystem::path& fixture,
@@ -308,7 +309,8 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
             expect(obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_hide_from_capture", "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
                  "split_compare_enabled", "vfg_experimental_anr", "vfg_xemfg_opt_in", "vfg_hud_lock",
-                 "vfg_gpu_shot_change", "vfg_pacing_repair", "vfg_adaptive_fg"})
+                 "vfg_gpu_shot_change", "vfg_pacing_repair", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
+                 "vfg_xefg_pacing"})
             expect(!obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_monitor", "dlss_runtime_path", "vfg_anr_dll_path", "vfg_xemfg_dll_path"})
             expect(std::string_view(obs_data_get_string(saved.get(), key)).empty(), key);
@@ -455,6 +457,204 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     expect(!obs_property_visible(get("vfg_xemfg_opt_in")), "XeFG hides XeMFG opt-in");
     std::printf("PASS VFG XeFG controls: multiplier=2x split_compare=off hud_lock=off low_latency=forced\n");
     std::fflush(stdout);
+
+    // XeFG 2x..6x is capability-gated. The runtime fixture makes the sheet see
+    // the folder without loading a provider; the two switches decide the list
+    // and the telemetry row stays the only place that names a measured count.
+    {
+    const auto xessDir = scratch / L"xefg-dummy-runtime";
+    fs::create_directories(xessDir);
+    std::ofstream(xessDir / L"libxess_fg.dll") << "inert runtime fixture";
+    std::ofstream(xessDir / L"libxell.dll") << "inert runtime fixture";
+    wchar_t priorXess[4096]{};
+    const auto priorXessLen = GetEnvironmentVariableW(L"OBS_NR_XESS_RUNTIME", priorXess, ARRAYSIZE(priorXess));
+    struct RestoreXess {
+        std::wstring prior;
+        ~RestoreXess() { SetEnvironmentVariableW(L"OBS_NR_XESS_RUNTIME", prior.empty() ? nullptr : prior.c_str()); }
+    } restoreXess{priorXessLen && priorXessLen < ARRAYSIZE(priorXess) ?
+        std::wstring(priorXess, priorXessLen) : std::wstring{}};
+    expect(SetEnvironmentVariableW(L"OBS_NR_XESS_RUNTIME", xessDir.c_str()) != FALSE,
+        "isolate the XeFG runtime fixture");
+
+    struct SheetState {
+        std::unique_ptr<obs_source_t, decltype(&obs_source_release)> source;
+        std::unique_ptr<obs_properties_t, decltype(&obs_properties_destroy)> props;
+        std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved;
+    };
+    const auto open_sheet = [&](long long mult, bool unlock, bool pacing, long long backendValue) {
+        auto saved = settings();
+        obs_data_set_int(saved.get(), "vfg_backend", backendValue);
+        obs_data_set_int(saved.get(), "vfg_multiplier", mult);
+        obs_data_set_bool(saved.get(), "vfg_xefg_mfg_unlock", unlock);
+        obs_data_set_bool(saved.get(), "vfg_xefg_pacing", pacing);
+        auto filter = source(filterId, saved.get());
+        auto props = properties(filter.get());
+        return SheetState{std::move(filter), std::move(props), std::move(saved)};
+    };
+    const auto saved_multiplier = [](obs_source_t* filter) {
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved(
+            obs_source_get_settings(filter), obs_data_release);
+        return obs_data_get_int(saved.get(), "vfg_multiplier");
+    };
+    const auto saved_bool = [](obs_source_t* filter, const char* key) {
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> saved(
+            obs_source_get_settings(filter), obs_data_release);
+        return obs_data_get_bool(saved.get(), key);
+    };
+    const auto list_values = [](obs_property_t* property) {
+        std::vector<long long> out;
+        for (size_t i = 0; i < obs_property_list_item_count(property); ++i)
+            out.push_back(obs_property_list_item_int(property, i));
+        return out;
+    };
+    {
+        auto opened = open_sheet(4, false, false, 3);
+        expect(!saved_bool(opened.source.get(), "vfg_xefg_mfg_unlock") &&
+            !saved_bool(opened.source.get(), "vfg_xefg_pacing"), "XeFG opt-ins default off");
+        auto* unlockRow = obs_properties_get(opened.props.get(), "vfg_xefg_mfg_unlock");
+        auto* pacingRow = obs_properties_get(opened.props.get(), "vfg_xefg_pacing");
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        auto* notice = obs_properties_get(opened.props.get(), "vfg_multiplier_notice");
+        auto* telemetry = obs_properties_get(opened.props.get(), "vfg_xefg_telemetry");
+        expect(unlockRow && pacingRow && multiplier && notice && telemetry, "XeFG rows exist");
+        expect(obs_property_visible(unlockRow) && obs_property_visible(pacingRow) &&
+            obs_property_get_type(unlockRow) == OBS_PROPERTY_BOOL &&
+            obs_property_get_type(pacingRow) == OBS_PROPERTY_BOOL &&
+            obs_property_enabled(unlockRow) && obs_property_enabled(pacingRow),
+            "the two XeFG rows are enabled booleans while no preview is open");
+        expect(saved_multiplier(opened.source.get()) == 2, "unlock off normalizes a saved 4x to 2x");
+        expect(list_values(multiplier) == std::vector<long long>{2}, "unlock off offers exactly 2x");
+        std::printf("XeFG unlock off debug: saved=%lld notice_visible=%d notice=%s hint=%s\n",
+            saved_multiplier(opened.source.get()), obs_property_visible(notice) ? 1 : 0,
+            obs_property_description(notice), obs_property_long_description(multiplier));
+        std::fflush(stdout);
+        expect(obs_property_visible(notice) &&
+            std::string_view(obs_property_description(notice)) == text("VFG.Status.XeFg.UnlockOff"),
+            "unlock off shows the unlock cap notice");
+        expect(std::string_view(obs_property_long_description(multiplier)) == text("VFG.Hint.MultiplierXeFg"),
+            "unlock off keeps the 2x-only hint");
+        expect(obs_property_visible(telemetry) &&
+            std::string_view(obs_property_description(telemetry)).find(text("VFG.Status.NoSample")) !=
+                std::string_view::npos,
+            "the XeFG telemetry row reports no sample before a run");
+        std::printf("XeFG unlock off: limit=2 list=1 notice=%s\n", obs_property_description(notice));
+        std::fflush(stdout);
+    }
+    {
+        auto opened = open_sheet(6, true, true, 3);
+        auto* unlockRow = obs_properties_get(opened.props.get(), "vfg_xefg_mfg_unlock");
+        auto* pacingRow = obs_properties_get(opened.props.get(), "vfg_xefg_pacing");
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        auto* notice = obs_properties_get(opened.props.get(), "vfg_multiplier_notice");
+        expect(obs_property_get_type(unlockRow) == OBS_PROPERTY_BOOL &&
+            obs_property_get_type(pacingRow) == OBS_PROPERTY_BOOL &&
+            obs_property_enabled(unlockRow) && obs_property_enabled(pacingRow),
+            "the two XeFG rows stay enabled while no preview is open");
+        expect(saved_multiplier(opened.source.get()) == 6, "a saved 6x is preserved when the unlock is on");
+        expect(list_values(multiplier) == std::vector<long long>{2, 3, 4, 5, 6},
+            "both switches plus the runtime offer 2x..6x");
+        expect(std::string_view(obs_property_list_item_name(multiplier, 4)).find(
+                   text("VFG.Multiplier.Unproven")) != std::string_view::npos,
+            "6x is selectable but labeled unproven before a 6x run");
+        expect(!obs_property_visible(notice), "no cap notice when the request is offered");
+        expect(std::string_view(obs_property_long_description(multiplier)) ==
+            text("VFG.Hint.MultiplierXeFgUnlocked"), "unlock on uses the 2x..6x hint");
+        obs_source_load(opened.source.get());
+        expect(saved_multiplier(opened.source.get()) == 6, "a saved 6x survives a reload with the unlock on");
+        std::printf("XeFG unlocked: limit=6 list=5 saved=6\n");
+        std::fflush(stdout);
+    }
+    {
+        auto opened = open_sheet(6, true, false, 3);
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        auto* notice = obs_properties_get(opened.props.get(), "vfg_multiplier_notice");
+        expect(saved_multiplier(opened.source.get()) == 2, "unlock on plus pacing off keeps the saved 2x");
+        expect(list_values(multiplier) == std::vector<long long>{2}, "pacing off offers exactly 2x");
+        expect(obs_property_visible(notice) &&
+            std::string_view(obs_property_description(notice)) == text("VFG.Status.XeFg.PacingOff"),
+            "pacing off shows the pacing reason");
+        expect(std::string_view(obs_property_long_description(multiplier)) ==
+            text("VFG.Hint.MultiplierXeFgPacingOff"), "pacing off uses its own hint");
+        std::printf("XeFG pacing off: limit=2 list=1 notice=%s\n", obs_property_description(notice));
+        std::fflush(stdout);
+    }
+    {
+        auto opened = open_sheet(4, true, true, 0);
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        auto* unlockRow = obs_properties_get(opened.props.get(), "vfg_xefg_mfg_unlock");
+        auto* pacingRow = obs_properties_get(opened.props.get(), "vfg_xefg_pacing");
+        expect(list_values(multiplier) == std::vector<long long>{2, 3, 4},
+            "the XeFG switches leave another backend's 2x..4x list unchanged");
+        expect(!obs_property_visible(unlockRow) && !obs_property_visible(pacingRow),
+            "the XeFG opt-in rows are hidden on another backend");
+        expect(saved_multiplier(opened.source.get()) == 4, "another backend keeps its saved 4x");
+        std::printf("non-XeFg with both switches on: list=3 saved=4 rows=hidden\n");
+        std::fflush(stdout);
+    }
+    {
+        auto opened = open_sheet(7, true, true, 3);
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        auto* notice = obs_properties_get(opened.props.get(), "vfg_multiplier_notice");
+        expect(saved_multiplier(opened.source.get()) == 6, "a malformed saved 7x normalizes to the 6x ceiling");
+        expect(list_values(multiplier) == std::vector<long long>{2, 3, 4, 5, 6} &&
+            obs_property_visible(notice) &&
+            std::string_view(obs_property_description(notice)) == text("VFG.Status.MultiplierCapped"),
+            "the malformed request still shows the cap notice");
+        auto zero = open_sheet(0, false, false, 3);
+        expect(saved_multiplier(zero.source.get()) == 2, "a saved 0x normalizes to the 2x default");
+        std::printf("XeFG malformed inputs: 7x->6x, 0x->2x\n");
+        std::fflush(stdout);
+    }
+    {
+        // One source, three saved requests, two reopens: 4x -> 2x -> 6x keeps
+        // the request while the offered list stays 2x..6x.
+        auto opened = open_sheet(4, true, true, 3);
+        auto* multiplier = obs_properties_get(opened.props.get(), "vfg_multiplier");
+        expect(saved_multiplier(opened.source.get()) == 4 && list_values(multiplier) ==
+            std::vector<long long>{2, 3, 4, 5, 6}, "4x opens with the full unlocked list");
+        obs_data_set_int(opened.saved.get(), "vfg_multiplier", 2);
+        obs_source_update(opened.source.get(), opened.saved.get());
+        const auto props2 = properties(opened.source.get());
+        auto* multiplier2 = obs_properties_get(props2.get(), "vfg_multiplier");
+        expect(saved_multiplier(opened.source.get()) == 2 && list_values(multiplier2) ==
+            std::vector<long long>{2, 3, 4, 5, 6}, "2x reopens with the full unlocked list");
+        obs_data_set_int(opened.saved.get(), "vfg_multiplier", 6);
+        obs_source_update(opened.source.get(), opened.saved.get());
+        const auto props3 = properties(opened.source.get());
+        auto* multiplier3 = obs_properties_get(props3.get(), "vfg_multiplier");
+        expect(saved_multiplier(opened.source.get()) == 6 && list_values(multiplier3) ==
+            std::vector<long long>{2, 3, 4, 5, 6}, "6x reopens with the request preserved");
+        std::printf("XeFG sheet sequence: 5/4 -> 5/2 -> 5/6 (list/request) across two reopens\n");
+        std::fflush(stdout);
+    }
+    {
+        // The saved request travels through the property sheet into the session
+        // view the presenter reads; the sheet keeps telemetry separate.
+        auto opened = open_sheet(6, true, true, 3);
+        auto input = source("vfg_test_color");
+        obs_source_filter_add(input.get(), opened.source.get());
+        obs_set_output_source(0, input.get());
+        struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
+        TapLogCapture tapLog;
+        auto* backendRow = obs_properties_get(opened.props.get(), "vfg_backend");
+        expect(obs_property_button_clicked(obs_properties_get(opened.props.get(), "vfg_start"), opened.source.get()),
+            "start a 6x XeFG preview from the property sheet");
+        expect(!tapLog.wait_last("[vfg] open request mode=6x", std::chrono::seconds(2)).empty(),
+            "the saved 6x reaches the session request");
+        expect(obs_property_modified(backendRow, opened.saved.get()), "refresh live XeFG telemetry");
+        auto* telemetry = obs_properties_get(opened.props.get(), "vfg_xefg_telemetry");
+        const std::string shown = obs_property_description(telemetry);
+        expect(shown.find("Requested 6x") != std::string::npos, "the live sheet reports the 6x request");
+        expect(shown.find("provider-reported") != std::string::npos &&
+            shown.find("no sample") != std::string::npos,
+            "no provider sample is invented before the presenter reports one");
+        std::printf("XeFG live telemetry: %s\n", shown.c_str());
+        std::fflush(stdout);
+        expect(obs_property_button_clicked(obs_properties_get(opened.props.get(), "vfg_stop"), opened.source.get()),
+            "stop the 6x XeFG preview");
+        obs_source_filter_remove(input.get(), opened.source.get());
+    }
+    }
 
     obs_data_set_int(values.get(), "vfg_backend", 4);
     obs_data_set_bool(values.get(), "vfg_xemfg_opt_in", false);
