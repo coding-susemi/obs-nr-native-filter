@@ -7,7 +7,9 @@
 // presenter passes in, exactly like the official library creates its proxy.
 #include <windows.h>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <utility>
 
@@ -49,6 +51,10 @@ bool sleep_is_low()
 #include <wrl/client.h>
 #include "xess_fg/xefg_swapchain_d3d12.h"
 
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+#pragma section(".unlocktext", execute, read)
+#endif
+
 namespace {
 xefg_swapchain_handle_t fg_context()
 {
@@ -56,6 +62,165 @@ xefg_swapchain_handle_t fg_context()
 }
 Microsoft::WRL::ComPtr<IDXGISwapChain1> fg_swap;
 }
+
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+namespace {
+// The fixture carries the fg78 layout verbatim: the five patch sites at their
+// reference RVAs, three 16-byte pacing thunk slots, and the fg78 build identity
+// in its own NT headers. install() therefore runs against a real mapped image
+// with no test-only branch in the production unlock path.
+constexpr uint32_t kExtSignatureRvas[5] = {0x20DA4Du, 0x1A5DE0u, 0x1A5170u, 0x1A45BEu, 0x20973Bu};
+constexpr uint32_t kExtSignatureSizes[5] = {11, 15, 18, 15, 10};
+// The complete U1..U5 signatures with their wildcards filled in, embedded at
+// the signature start RVA (`patch RVA - imm offset`). The scanner must find
+// each one exactly once, and the patch window inside it must match the
+// reference expected bytes.
+constexpr uint8_t kExtSignatureBytes[5][18] = {
+    {0x84, 0xC0, 0x0F, 0x85, 0xCC, 0x00, 0x00, 0x00, 0x83, 0xFB, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00},
+    {0x80, 0x79, 0x4D, 0x00, 0x74, 0x09, 0x80, 0x79, 0x64, 0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3,
+        0x00, 0x00, 0x00},
+    {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xBB, 0x03,
+        0x00, 0x00, 0x00},
+    {0x84, 0xC0, 0x75, 0x00, 0xC7, 0x87, 0x6C, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00},
+    {0xB8, 0x01, 0x00, 0x00, 0x00, 0x89, 0x47, 0x20, 0x33, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00},
+};
+constexpr uint32_t kExtThunkRvas[3] = {0x20F000u, 0x20F040u, 0x20F080u};
+constexpr uint8_t kExtThunkPrefix[6] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+constexpr uint32_t kExtThunkSize = 16;
+constexpr uint32_t kExtStamp = 0x69CB0F4Du;
+constexpr uint32_t kExtSizeOfImage = 0x015ED000u;
+constexpr uint32_t kExtU3ImmRva = 0x1A517Du + 1;
+
+// Zero-filled code payload wide enough to contain every reference RVA. It is
+// referenced from ext_prepare so the linker keeps it, and it lives in its own
+// executable section so the fixture never has to touch the code section.
+__declspec(allocate(".unlocktext")) volatile unsigned char g_ext_image_pad[0x210000] = {};
+
+uint16_t read_u16_le(const uint8_t* data) noexcept
+{
+    return static_cast<uint16_t>(data[0] | (static_cast<uint16_t>(data[1]) << 8));
+}
+
+uint32_t read_u32_le(const uint8_t* data) noexcept
+{
+    return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8)
+        | (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
+}
+
+void write_u32_le(uint8_t* data, uint32_t value) noexcept
+{
+    data[0] = static_cast<uint8_t>(value);
+    data[1] = static_cast<uint8_t>(value >> 8);
+    data[2] = static_cast<uint8_t>(value >> 16);
+    data[3] = static_cast<uint8_t>(value >> 24);
+}
+
+struct ExtHeaders {
+    uint32_t nt_offset = 0;
+    uint32_t optional_offset = 0;
+};
+
+uintptr_t pad_begin() noexcept
+{
+    return reinterpret_cast<uintptr_t>(const_cast<unsigned char*>(g_ext_image_pad));
+}
+
+uintptr_t pad_end() noexcept
+{
+    return pad_begin() + sizeof g_ext_image_pad;
+}
+
+bool parse_ext_headers(const uint8_t* image, ExtHeaders& out) noexcept
+{
+    if (!image || image[0] != 'M' || image[1] != 'Z') return false;
+    const uint32_t nt = read_u32_le(image + 0x3C);
+    if (std::memcmp(image + nt, "PE\0\0", 4) != 0) return false;
+    const uint32_t optional = nt + 24;
+    if (read_u16_le(image + optional) != 0x020Bu) return false;
+    out.nt_offset = nt;
+    out.optional_offset = optional;
+    return true;
+}
+
+bool inside_pad(const uint8_t* image, uint32_t rva, uint32_t size) noexcept
+{
+    const uintptr_t target = reinterpret_cast<uintptr_t>(image) + rva;
+    if (target < pad_begin() || target > pad_end()) return false;
+    return size <= pad_end() - target;
+}
+
+void ext_prepare(HINSTANCE self)
+{
+    uint8_t* image = reinterpret_cast<uint8_t*>(self);
+    ExtHeaders headers{};
+    if (!parse_ext_headers(image, headers)) return;
+
+    // The payload section is read-only after mapping. The fixture makes it
+    // writable, fills the five reference sites and the three thunk slots, then
+    // restores the page protection.
+    DWORD previous = 0;
+    const uintptr_t writable_begin = pad_begin() & ~static_cast<uintptr_t>(0xFFF);
+    if (VirtualProtect(reinterpret_cast<void*>(writable_begin), pad_end() - writable_begin,
+            PAGE_EXECUTE_READWRITE, &previous)) {
+        for (size_t index = 0; index < 5; ++index) {
+            if (inside_pad(image, kExtSignatureRvas[index], kExtSignatureSizes[index]))
+                std::memcpy(image + kExtSignatureRvas[index], kExtSignatureBytes[index],
+                    kExtSignatureSizes[index]);
+        }
+        for (const uint32_t rva : kExtThunkRvas) {
+            if (!inside_pad(image, rva, kExtThunkSize)) continue;
+            uint8_t slot[kExtThunkSize]{};
+            std::memcpy(slot, kExtThunkPrefix, sizeof kExtThunkPrefix);
+            slot[14] = 0xCC;
+            slot[15] = 0xCC;
+            std::memcpy(image + rva, slot, sizeof slot);
+        }
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(pad_begin()),
+            sizeof g_ext_image_pad);
+        DWORD ignored = 0;
+        VirtualProtect(reinterpret_cast<void*>(writable_begin), pad_end() - writable_begin,
+            previous, &ignored);
+    }
+
+    // Report the fg78 build identity that install() gates on. Only the loaded
+    // copy changes; the file on disk stays the linker's output.
+    if (VirtualProtect(image, 0x1000, PAGE_READWRITE, &previous)) {
+        write_u32_le(image + headers.nt_offset + 8, kExtStamp);
+        write_u32_le(image + headers.optional_offset + 56, kExtSizeOfImage);
+        DWORD ignored = 0;
+        VirtualProtect(image, 0x1000, previous, &ignored);
+    }
+    log_line("xefg_mock_ext layout stamp=0x%08x size=0x%x pad_rva=0x%x pad_size=0x%x", kExtStamp,
+        kExtSizeOfImage, static_cast<unsigned>(pad_begin() - reinterpret_cast<uintptr_t>(image)),
+        static_cast<unsigned>(sizeof g_ext_image_pad));
+}
+
+// The provider's own capability report is read back from the installed
+// immediate, never from a constant: stock bytes report 3, an installed ceiling
+// of 5 reports 5. This is what proves the coupling in xefg_ext_unlock_tests.
+uint32_t ext_installed_interpolations()
+{
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&ext_installed_interpolations), &module))
+        return 1;
+    const uint8_t* image = reinterpret_cast<const uint8_t*>(module);
+    const uintptr_t target = reinterpret_cast<uintptr_t>(image) + kExtU3ImmRva;
+    if (target < pad_begin() || target > pad_end() || pad_end() - target < 4) return 1;
+    return read_u32_le(reinterpret_cast<const uint8_t*>(target));
+}
+}
+
+extern "C" BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) ext_prepare(self);
+    return TRUE;
+}
+#endif
 
 extern "C" {
 XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetVersion(xefg_swapchain_version_t* version)
@@ -70,8 +235,14 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetProperties(xefg_swapc
 {
     if (!properties) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     *properties = {};
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+    const uint32_t interpolations = ext_installed_interpolations();
+    properties->maxSupportedInterpolations = interpolations;
+    log_line("xefg_get_properties max_interpolations=%u derived=1", interpolations);
+#else
     properties->maxSupportedInterpolations = 3;
     log_line("xefg_get_properties max_interpolations=3");
+#endif
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
 
@@ -114,6 +285,12 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainTagFrameConstants(xefg_s
 XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetPresentId(xefg_swapchain_handle_t, uint32_t presentId)
 {
     log_line("xefg_present_id present_id=%u", presentId);
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+    // A synthetic burst derived from the installed immediate: the presenter can
+    // assert per-present output counts above 2x without a real GPU workload.
+    log_line("xefg_mock_ext burst frames=%u present_id=%u", 1u + ext_installed_interpolations(),
+        presentId);
+#endif
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
 
@@ -122,7 +299,11 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetLastPresentStatus(xef
 {
     if (!status) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     *status = {};
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+    status->framesPresented = 1u + ext_installed_interpolations();
+#else
     status->framesPresented = 2;
+#endif
     status->frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
     status->isFrameGenEnabled = 1;
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;

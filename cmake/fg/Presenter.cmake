@@ -31,6 +31,7 @@ set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/xemfg_evaluate.cpp
   tools/fg-presenter/xefg_ext_scan.cpp
   tools/fg-presenter/xefg_ext_write.cpp
+  tools/fg-presenter/xefg_ext_unlock.cpp
   src/fg/anr_dll_validator.cpp
   src/fg/xemfg_dll_validator.cpp)
 # One definition for the shipping presenter and the test-fixture presenter. The
@@ -139,6 +140,20 @@ target_compile_options(xefg_mock_fg PRIVATE /W4 /WX /permissive-)
 target_include_directories(xefg_mock_fg PRIVATE deps/xess-3.0.2/inc)
 target_link_libraries(xefg_mock_fg PRIVATE d3d12 dxgi)
 
+# Unlock fixture: the same XeFG ABI, but its .text carries the five fg78 patch
+# sites at their reference RVAs, three 16-byte thunk slots and the fg78 build
+# identity in its own NT headers. GetProperties derives the reported ceiling
+# from the installed immediate, so the unlock test can prove the coupling. The
+# refusal fixture above is a separate target and keeps its stock bytes.
+add_library(xefg_mock_fg_ext MODULE tools/tests/xefg_mock_dll.cpp)
+set_target_properties(xefg_mock_fg_ext PROPERTIES PREFIX "" OUTPUT_NAME "libxess_fg_ext")
+target_compile_features(xefg_mock_fg_ext PRIVATE cxx_std_20)
+target_compile_definitions(xefg_mock_fg_ext PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+  XEFG_MOCK_LIBRARY_FG=1 XEFG_MOCK_LIBRARY_FG_EXT=1 XEFG_SWAPCHAIN_EXPORT_API=1)
+target_compile_options(xefg_mock_fg_ext PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_mock_fg_ext PRIVATE deps/xess-3.0.2/inc)
+target_link_libraries(xefg_mock_fg_ext PRIVATE d3d12 dxgi)
+
 add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
   tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_presenter.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
@@ -205,6 +220,24 @@ target_compile_options(xefg_ext_write_tests PRIVATE /W4 /WX /permissive-)
 target_include_directories(xefg_ext_write_tests PRIVATE tools/fg-presenter)
 add_test(NAME xefg_ext_write_tests COMMAND xefg_ext_write_tests)
 set_tests_properties(xefg_ext_write_tests PROPERTIES TIMEOUT 30)
+
+# Version-gated unlock: the family table (fg78 installed, fg95 refused), the
+# RVA-then-signature site resolution, one transaction for all five patches and
+# the post-init capability confirm. Every case drives a fresh copy of the ext
+# fixture image; a corrupted U4 and a duplicated U2 prove the refusals leave
+# the mapped image byte-identical to its pre-install snapshot.
+add_executable(xefg_ext_unlock_tests tools/tests/xefg_ext_unlock_tests.cpp
+  tools/fg-presenter/xefg_ext_unlock.cpp tools/fg-presenter/xefg_ext_scan.cpp
+  tools/fg-presenter/xefg_ext_write.cpp)
+target_compile_features(xefg_ext_unlock_tests PRIVATE cxx_std_20)
+target_compile_definitions(xefg_ext_unlock_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(xefg_ext_unlock_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(xefg_ext_unlock_tests PRIVATE tools/fg-presenter deps/xess-3.0.2/inc)
+target_link_libraries(xefg_ext_unlock_tests PRIVATE bcrypt)
+add_dependencies(xefg_ext_unlock_tests xefg_mock_fg_ext)
+add_test(NAME xefg_ext_unlock_tests COMMAND xefg_ext_unlock_tests
+  "$<TARGET_FILE:xefg_mock_fg_ext>")
+set_tests_properties(xefg_ext_unlock_tests PROPERTIES TIMEOUT 120)
 
 add_library(xemfg_mock_dll MODULE tools/tests/xemfg_mock_dll.cpp)
 set_target_properties(xemfg_mock_dll PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker")
