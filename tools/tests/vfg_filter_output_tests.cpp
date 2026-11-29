@@ -644,9 +644,15 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         expect(obs_property_modified(backendRow, opened.saved.get()), "refresh live XeFG telemetry");
         auto* telemetry = obs_properties_get(opened.props.get(), "vfg_xefg_telemetry");
         const std::string shown = obs_property_description(telemetry);
-        expect(shown.find("Requested 6x") != std::string::npos, "the live sheet reports the 6x request");
-        expect(shown.find("provider-reported") != std::string::npos &&
-            shown.find("no sample") != std::string::npos,
+        constexpr uint32_t expectedRequestCount = 6;
+        const std::string expectedRequested =
+            text("VFG.Status.Requested") + " " + std::to_string(expectedRequestCount) + "x";
+        const std::string expectedProvider =
+            text("VFG.Status.ProviderReported") + " " + text("VFG.Status.NoSample");
+        expect(shown.find(expectedRequested) != std::string::npos &&
+            saved_multiplier(opened.source.get()) == expectedRequestCount,
+            "the live sheet reports the session request count");
+        expect(shown.find(expectedProvider) != std::string::npos,
             "no provider sample is invented before the presenter reports one");
         std::printf("XeFG live telemetry: %s\n", shown.c_str());
         std::fflush(stdout);

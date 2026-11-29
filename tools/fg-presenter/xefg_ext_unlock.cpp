@@ -89,11 +89,6 @@ void put_le32(uint8_t* dst, uint32_t value) noexcept
 
 } // namespace
 
-std::span<const ProviderFamily> provider_families() noexcept
-{
-    return kFamilies;
-}
-
 const ProviderFamily* find_provider_family(uint32_t time_date_stamp, uint32_t size_of_image) noexcept
 {
     for (const ProviderFamily& family : kFamilies) {
@@ -149,7 +144,6 @@ UnlockReport UnlockSession::install(HMODULE fg, uint32_t n)
         report_.reason = "unsupported_family";
         return report_;
     }
-    family_ = family;
     report_.family = family->name;
     report_.buildKnown = true;
     if (!family->unlockable || family->patch_count == 0

@@ -30,7 +30,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
-#include <span>
 #include <utility>
 
 #include "xefg_ext_scan.h"
@@ -122,9 +121,7 @@ struct ProviderFamily {
     bool unlockable;
 };
 
-// The family table: fg78 (installed) and fg95 (refused). This is the whole
-// version gate; no other build is ever patched.
-std::span<const ProviderFamily> provider_families() noexcept;
+// Version gate lookup for known provider layouts (fg78 installed, fg95 refused).
 const ProviderFamily* find_provider_family(uint32_t time_date_stamp, uint32_t size_of_image) noexcept;
 
 struct UnlockReport {
@@ -170,7 +167,6 @@ public:
 
     bool applied() const noexcept { return transaction_.applied(); }
     const UnlockReport& report() const noexcept { return report_; }
-    const ProviderFamily* family() const noexcept { return family_; }
     // True once install() ran, whether it applied or refused; retries report
     // the cached result and must not repeat the session's one-line records.
     bool attempted() const noexcept { return attempted_; }
@@ -178,7 +174,6 @@ public:
 private:
     Transaction transaction_;
     UnlockReport report_;
-    const ProviderFamily* family_ = nullptr;
     std::optional<xefg_ext::OwnerClaim> owner_;
     bool installed_ = false;
     bool attempted_ = false;
