@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "xefg_presenter.h"
+#include "xefg_ext_pace.h"
 #include "xefg_ext_unlock.h"
+#include "xefg_ext_write.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -49,6 +51,161 @@ float sanitized_scale(float value) noexcept
 [[nodiscard]] bool succeeded(xefg_swapchain_result_t result) noexcept
 {
     return result >= XEFG_SWAPCHAIN_RESULT_SUCCESS;
+}
+
+// ---- pacing ---------------------------------------------------------------
+// QPC is the monotonic clock the engine measures bursts against. The wall-clock
+// fallback only runs when the provider's own scheduler is refused; the engine
+// bounds its target to one real frame, so the wait cannot outlive the frame it
+// is pacing.
+struct QpcClock {
+    static int64_t now(void*) noexcept
+    {
+        LARGE_INTEGER value{};
+        QueryPerformanceCounter(&value);
+        return value.QuadPart;
+    }
+    static void wait(void*, int64_t target) noexcept
+    {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        const int64_t ticks = frequency.QuadPart ? frequency.QuadPart : 1;
+        for (;;) {
+            LARGE_INTEGER value{};
+            QueryPerformanceCounter(&value);
+            const int64_t remaining = target - value.QuadPart;
+            if (remaining <= 0) return;
+            const int64_t ms = remaining * 1000 / ticks;
+            Sleep(ms > 1000 ? static_cast<DWORD>(std::min<int64_t>(ms / 1000, 4)) : 0);
+        }
+    }
+    static PaceClock clock() noexcept
+    {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        return {nullptr, now, wait, frequency.QuadPart};
+    }
+};
+
+// The engine's own five-second accounting line, never a per-present record.
+void pace_report(void* user, std::string_view line)
+{
+    auto* log = static_cast<FILE*>(user);
+    if (!log || line.empty()) return;
+    std::fprintf(log, "event=xefg_pace %.*s\n", static_cast<int>(line.size()), line.data());
+}
+
+// The 16 bytes hook_thunk writes: FF 25, a zero disp32, an absolute detour
+// target and int3 padding. Restoring compares these bytes before it writes the
+// original E9 thunk back, so every padding byte must match hook_thunk exactly.
+Bytes detour_thunk(void* detour)
+{
+    Bytes bytes(16, 0xcc);
+    bytes[0] = 0xff;
+    bytes[1] = 0x25;
+    for (size_t index = 2; index != 6; ++index) bytes[index] = 0;
+    std::memcpy(bytes.data() + 6, &detour, sizeof detour);
+    return bytes;
+}
+
+bool restore_thunk(void* slot, void* detour, const ThunkBytes& expected)
+{
+    Transaction tx;
+    if (!tx.stage(slot, detour_thunk(detour), Bytes(expected.begin(), expected.end()))) return false;
+    return tx.commit();
+}
+
+// One session's pacing state. The engine is emplaced only after all three thunks
+// are written, and destroyed after every thunk is restored.
+struct PaceState {
+    void* base{};
+    PaceNative native{};
+    std::optional<PaceEngine> engine;
+    bool installed{};
+    std::string_view reason{"not_attempted"};
+};
+
+// Installs the three fg78 thunks while the provider is quiescent and binds the
+// engine to the image base. On any refusal every thunk written so far is
+// restored and the failing reason is returned; nothing is left half-hooked.
+std::string_view install_pacing(PaceState& state, HMODULE module, FILE* log)
+{
+    void* base = module;
+#ifdef NR_FG_TEST_MOCK_XESS
+    // The ext fixture maps a synthetic provider image whose reference RVAs hold
+    // real E9 thunks, so this install path runs unmodified against it.
+    if (const auto image = reinterpret_cast<void* (*)()>(
+            GetProcAddress(module, "xefgMockPaceImage"))) {
+        if (void* synthetic = image()) base = synthetic;
+    }
+#endif
+    if (!base) return "invalid_argument";
+    state.base = base;
+    const auto slot = [base](const PaceThunk& thunk) {
+        return static_cast<uint8_t*>(base) + thunk.rva;
+    };
+    void* nativePresent{};
+    void* nativeSchedule{};
+    void* nativeTimestamp{};
+    auto* presentDetour = reinterpret_cast<void*>(&PaceDetours::present);
+    auto* scheduleDetour = reinterpret_cast<void*>(&PaceDetours::schedule);
+    auto* timestampDetour = reinterpret_cast<void*>(&PaceDetours::timestamp);
+    auto result = hook_thunk(base, pace_present.rva, pace_present.expected, presentDetour, &nativePresent);
+    if (result != "ok") return result;
+    result = hook_thunk(base, pace_schedule.rva, pace_schedule.expected, scheduleDetour, &nativeSchedule);
+    if (result != "ok") {
+        restore_thunk(slot(pace_present), presentDetour, pace_present.expected);
+        return result;
+    }
+    result = hook_thunk(base, pace_timestamp.rva, pace_timestamp.expected, timestampDetour, &nativeTimestamp);
+    if (result != "ok") {
+        restore_thunk(slot(pace_schedule), scheduleDetour, pace_schedule.expected);
+        restore_thunk(slot(pace_present), presentDetour, pace_present.expected);
+        return result;
+    }
+    state.native.present = reinterpret_cast<PacePresentFn>(nativePresent);
+    state.native.schedule = reinterpret_cast<PaceSchedFn>(nativeSchedule);
+    state.native.timestamp = reinterpret_cast<PaceTimestampFn>(nativeTimestamp);
+    state.native.snapshot = reinterpret_cast<PaceSnapshotFn>(
+        static_cast<uint8_t*>(base) + pace_ring_snapshot_rva);
+    state.engine.emplace(QpcClock::clock(), state.native, pace_report, log);
+    if (!PaceDetours::bind(base, *state.engine)) {
+        restore_thunk(slot(pace_timestamp), timestampDetour, pace_timestamp.expected);
+        restore_thunk(slot(pace_schedule), scheduleDetour, pace_schedule.expected);
+        restore_thunk(slot(pace_present), presentDetour, pace_present.expected);
+        state.engine.reset();
+        return "bind_refused";
+    }
+    state.installed = true;
+    return "ok";
+}
+
+// Restores every thunk, unbinds the table and destroys the engine. A non-zero
+// return is the number of thunks that could not be restored; close() reports it
+// because a stale detour must never disappear silently.
+unsigned uninstall_pacing(PaceState& state) noexcept
+{
+    unsigned failed = 0;
+    if (!state.base) return 0;
+    const auto slot = [&state](const PaceThunk& thunk) {
+        return static_cast<uint8_t*>(state.base) + thunk.rva;
+    };
+    if (state.installed) {
+        if (!restore_thunk(slot(pace_timestamp), reinterpret_cast<void*>(&PaceDetours::timestamp),
+                pace_timestamp.expected))
+            ++failed;
+        if (!restore_thunk(slot(pace_schedule), reinterpret_cast<void*>(&PaceDetours::schedule),
+                pace_schedule.expected))
+            ++failed;
+        if (!restore_thunk(slot(pace_present), reinterpret_cast<void*>(&PaceDetours::present),
+                pace_present.expected))
+            ++failed;
+        if (state.engine) PaceDetours::unbind(*state.engine);
+        state.installed = false;
+    }
+    state.engine.reset();
+    state.base = nullptr;
+    return failed;
 }
 } // namespace
 
@@ -280,6 +437,12 @@ struct XeFgPresenter::Impl {
     bool statusLogged{}, sleepFailureLogged{}, faulted{}, closed{}, initialized{}, latencyReduction{};
     bool forcedNotice{};
     bool stockRecovery{}, recoveryReported{};
+    // Pacing hooks exist exactly while a session runs more than two outputs.
+    // paced is the session's own fact; stockFallback marks the in-open relaunch
+    // that capped it at two when the hooks could not be installed.
+    PaceState pace;
+    bool paced{}, stockFallback{};
+    double extElapsedMs{};
 };
 
 XeFgPresenter::XeFgPresenter(Gpu& gpu, Session& session, FILE* log)
@@ -336,21 +499,28 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     s.ceiling = 1;
     const bool countExports = a.set_num_interpolated_frames != nullptr &&
         a.d3d12_get_initialization_parameters != nullptr;
+    const uint32_t stabilityMask = static_cast<uint32_t>(
+        InterlockedCompareExchange(&s.session.xefgStabilityMask, 0, 0));
+    // The pacing switch owns every count above two. Without it the request is the
+    // stock double: no unlock, no burst descriptor and no hooks. The sheet never
+    // offers such a request, so this is the presenter's backstop.
+    const bool pacingOff = !s.stockRecovery && s.requested > 2 &&
+        (stabilityMask & xefg_mask_extra_pacing) == 0;
+    const bool burstWanted = !s.stockRecovery && s.requested > 2 && !pacingOff;
     // The unlock is written into the mapped provider image before the context
     // exists, then confirmed against the provider's own report. A refused or
     // unchanged report rolls every site back before initialization.
-    const bool unlockWanted = !s.stockRecovery && s.requested > 2 && countExports &&
-        (static_cast<uint32_t>(InterlockedCompareExchange(&s.session.xefgStabilityMask, 0, 0)) &
-            xefg_mask_mfg_unlock) != 0;
+    const bool unlockWanted = burstWanted && countExports &&
+        (stabilityMask & xefg_mask_mfg_unlock) != 0;
+    HMODULE fgModule = nullptr;
+    if (const auto getVersion = a.get_version)
+        (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(getVersion), &fgModule);
+    const auto extBegin = clock_ns();
     UnlockReport unlockReport{};
-    if (unlockWanted) {
-        HMODULE fgModule = nullptr;
-        if (const auto getVersion = a.get_version; getVersion &&
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(getVersion), &fgModule))
-            unlockReport = s.unlock.install(fgModule, s.requested);
-    }
+    if (unlockWanted && fgModule)
+        unlockReport = s.unlock.install(fgModule, s.requested);
     auto result = a.d3d12_create_context(s.gpu.d3d_device(), &s.swapchain);
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_create_context", result);
     xefg_swapchain_properties_t properties{};
@@ -365,7 +535,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     // interpolation so the stock provider sees its documented configuration.
     if (countExports && unlockReport.applied)
         s.ceiling = std::min<uint32_t>(properties.maxSupportedInterpolations, xe_fg_session_ceiling);
-    const uint32_t interpolations = s.ceiling;
+    uint32_t interpolations = s.ceiling;
     result = a.set_latency_reduction(s.swapchain, s.xell);
     if (s.log) fprintf(s.log, "event=xefg_latency_reduction result=%d\n", static_cast<int>(result));
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("set_latency_reduction", result);
@@ -377,7 +547,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         s.stockRecovery ? 2u : std::min<uint32_t>(s.requested, s.ceiling + 1);
     const uint32_t bufferCount = s.ceiling <= 1 ? 3u : std::min<uint32_t>(8u, s.ceiling + 1u + 3u);
     const UINT waitableFlag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    const bool waitableRequested = plannedConfigured > 2;
+    bool waitableRequested = plannedConfigured > 2;
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = s.session.width;
     desc.Height = s.session.height;
@@ -438,6 +608,54 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_init_from_swapchain_desc", result);
     result = a.d3d12_get_swapchain_ptr(s.swapchain, IID_PPV_ARGS(&s.proxy));
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_get_swapchain_ptr", result);
+    // Pacing is forced for every session that will actually present more than
+    // two outputs, and only after the provider context exists. A refused install
+    // is not fatal: the burst proxy is torn down and relaunched on the stock
+    // three-buffer descriptor, so the first present runs at two outputs. The
+    // request and the reason stay in the log.
+    if (burstWanted && plannedConfigured > 2 && !s.stockRecovery) {
+        s.pace.reason = install_pacing(s.pace, fgModule, s.log);
+        s.paced = s.pace.installed;
+        if (!s.paced) {
+            if (s.log) fprintf(s.log,
+                "event=xefg_pace_retry requested=%u detail=%s route=stock_2x\n",
+                s.requested, s.pace.reason.data());
+            s.stockFallback = true;
+            if (unlockReport.applied) {
+                s.unlock.rollback();
+                unlockReport.applied = false;
+                unlockReport.sites = 0;
+                unlockReport.reason = "pacing_unavailable";
+            }
+            s.proxy.Reset();
+            auto relaunched = s.swapchain ? a.destroy(s.swapchain) : XEFG_SWAPCHAIN_RESULT_SUCCESS;
+            s.swapchain = nullptr;
+            if (relaunched != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                return fail("pace_retry_destroy", relaunched);
+            relaunched = a.d3d12_create_context(s.gpu.d3d_device(), &s.swapchain);
+            if (relaunched != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                return fail("pace_retry_create_context", relaunched);
+            relaunched = a.get_properties(s.swapchain, &properties);
+            if (relaunched != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                return fail("pace_retry_properties", relaunched);
+            s.reportedMax = properties.maxSupportedInterpolations;
+            relaunched = a.set_latency_reduction(s.swapchain, s.xell);
+            if (relaunched != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                return fail("pace_retry_latency_reduction", relaunched);
+            desc.BufferCount = 3u;
+            desc.Flags = 0u;
+            params.maxInterpolatedFrames = 1;
+            interpolations = 1;
+            s.ceiling = 1;
+            appliedBufferCount = 3u;
+            waitableApplied = false;
+            waitableRequested = false;
+            result = initFromDesc();
+            if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("pace_retry_init", result);
+            result = a.d3d12_get_swapchain_ptr(s.swapchain, IID_PPV_ARGS(&s.proxy));
+            if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("pace_retry_swapchain_ptr", result);
+        }
+    }
     // The waitable flag is what makes SetMaximumFrameLatency legal: without it
     // DXGI answers INVALID_CALL, so a stock or retried descriptor only records
     // that the cap was skipped. A failed cap is never fatal.
@@ -458,7 +676,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         }
     } else if (s.log) {
         fprintf(s.log, "event=xefg_latency latency=skipped flag=none reason=%s\n",
-            waitableRequested ? "flag_rejected" : "stock_2x");
+            waitableRequested ? "flag_rejected" : s.stockFallback ? "pacing_unavailable" : "stock_2x");
     }
     s.latencyReduction = true;
     result = a.set_enabled(s.swapchain, 1);
@@ -510,6 +728,8 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     InterlockedExchange(&s.session.xefgConfigured, static_cast<LONG>(s.configured));
     const char* countReason = "ok";
     if (s.stockRecovery) countReason = "stock_recovery";
+    else if (s.stockFallback) countReason = "pacing_unavailable";
+    else if (pacingOff) countReason = "pacing_off";
     else if (!countExports) countReason = "count_exports_absent";
     else if (s.requested > 2 && !unlockWanted) countReason = "unlock_off";
     else if (unlockWanted && !unlockReport.applied) countReason = unlockReport.reason;
@@ -524,6 +744,32 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
             fprintf(s.log, "event=xefg_unlock applied=%d family=%s sites=%u/%u reason=%s\n",
                 unlockReport.applied ? 1 : 0, unlockReport.family, unlockReport.sites,
                 xe_fg_session_ceiling, unlockReport.reason);
+    }
+    // One bounded summary of the two provider modules, emitted before the first
+    // present. A reason is present exactly when a module declined; detail names
+    // the refusal the module itself reported.
+    s.extElapsedMs = static_cast<double>(clock_ns() - extBegin) / 1e6;
+    if (s.log) {
+        const char* extReason = nullptr;
+        const char* extDetail = nullptr;
+        if (s.stockFallback) {
+            extReason = "pacing_unavailable";
+            extDetail = s.pace.reason.data();
+        } else if (!s.paced) {
+            if (!burstWanted) extReason = "count_is_two";
+            else extReason = unlockWanted && !unlockReport.applied ? unlockReport.reason : countReason;
+            if (pacingOff) extReason = "pacing_off";
+        }
+        fprintf(s.log,
+            "event=xefg_ext elapsed_ms=%.2f unlock=%d pace=%d family=%s sites=%u/%u "
+            "requested=%u configured=%u reported_max=%u",
+            s.extElapsedMs, unlockReport.applied ? 1 : 0, s.paced ? 1 : 0,
+            unlockWanted ? unlockReport.family : "stock",
+            unlockReport.applied ? unlockReport.sites : 0u, xe_fg_session_ceiling,
+            s.requested, s.configured, s.reportedMax);
+        if (extReason) fprintf(s.log, " reason=%s", extReason);
+        if (extDetail) fprintf(s.log, " detail=%s", extDetail);
+        fputc('\n', s.log);
     }
     s.initialized = true;
     if (s.log) {
@@ -547,6 +793,23 @@ bool XeFgPresenter::close() noexcept
     if (s.closed && !s.runtime && !s.swapchain && !s.xell) return true;
     xefg_swapchain_result_t destroyed = XEFG_SWAPCHAIN_RESULT_SUCCESS;
     xell_result_t xellDestroyed = XELL_RESULT_SUCCESS;
+    // The detours go first: once the provider is destroyed nothing may enter a
+    // detour whose engine is gone. The counters are the paced-frame evidence.
+    const bool paced = s.pace.installed;
+    const PaceCounters counters = s.pace.engine ? s.pace.engine->counters() : PaceCounters{};
+    const unsigned unrestored = uninstall_pacing(s.pace);
+    if (s.log && paced)
+        fprintf(s.log,
+            "event=xefg_pace_done frames=%llu scheduler_calls=%llu refused=%llu deadlines=%llu "
+            "rebased=%llu clamped=%llu\n",
+            static_cast<unsigned long long>(counters.calls),
+            static_cast<unsigned long long>(counters.calls),
+            static_cast<unsigned long long>(counters.refused),
+            static_cast<unsigned long long>(counters.deadlines),
+            static_cast<unsigned long long>(counters.rebased),
+            static_cast<unsigned long long>(counters.clamped));
+    if (s.log && unrestored)
+        fprintf(s.log, "event=xefg_pace_restore_failed sites=%u\n", unrestored);
     s.proxy.Reset();
     if (s.swapchain && s.runtime) {
         destroyed = s.runtime->api().destroy(s.swapchain);
@@ -693,6 +956,14 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
             if (s.log) fprintf(s.log,
                 "event=xefg_count_reopen_required requested=%u ceiling=%u configured=%u "
                 "reason=count_exports_absent\n",
+                wanted, s.ceiling, s.configured);
+        } else if (wanted <= 2 && s.paced) {
+            // Hooks belong to the session, not to the count: dropping to the
+            // stock double would leave the detours live at 2x, so the presenter
+            // reopens instead of toggling them.
+            if (s.log) fprintf(s.log,
+                "event=xefg_count_reopen_required requested=%u ceiling=%u configured=%u "
+                "reason=pacing_boundary\n",
                 wanted, s.ceiling, s.configured);
         } else if (s.ceiling > 2) {
             const auto count = wanted - 1;

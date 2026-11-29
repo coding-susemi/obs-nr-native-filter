@@ -11,6 +11,8 @@
 // wrong-hash runtimes. The mock DLLs append every ABI call to a file so the
 // assertions are made from observed state, not from the presenter's claims.
 #include "fg_controller.h"
+#include "xefg_ext_pace.h"
+#include "xefg_ext_write.h"
 #include "xefg_presenter.h"
 #include "xefg_runtime.h"
 #include <bcrypt.h>
@@ -27,6 +29,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -81,6 +84,49 @@ std::string line_with(const std::string& text, const char* needle)
     expect(at != std::string::npos, needle);
     const auto end = text.find('\n', at);
     return text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+// Value of `key=` in one log line, up to the next space. Empty when absent.
+std::string field_of(const std::string& line, const char* key)
+{
+    const auto at = line.find(key);
+    if (at == std::string::npos) return {};
+    const auto start = at + std::strlen(key);
+    const auto end = line.find(' ', start);
+    return line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+// Independent per-input output count from the fixture's own `out` records. It
+// never reads the presenter's framesPresented claim.
+std::map<uint32_t, uint32_t> fixture_outputs(const std::string& calls)
+{
+    std::map<uint32_t, uint32_t> counts;
+    for (const auto& line : split_lines(calls)) {
+        if (line.find("xefg_mock_ext out present_id=") == std::string::npos) continue;
+        counts[static_cast<uint32_t>(std::stoul(field_of(line, "present_id=")))] += 1;
+    }
+    return counts;
+}
+
+uint32_t last_observed(const std::string& log)
+{
+    const auto at = log.rfind("event=xefg_observed observed=");
+    if (at == std::string::npos) return 0;
+    const auto end = log.find('\n', at);
+    return static_cast<uint32_t>(std::stoul(field_of(
+        log.substr(at, end == std::string::npos ? std::string::npos : end - at), "observed=")));
+}
+
+// The fixture's output count must equal what the provider reported for every
+// input, so a provider that reports two frames while emitting one fails.
+bool burst_agrees(const std::string& calls, const std::string& log)
+{
+    const auto observed = last_observed(log);
+    const auto counts = fixture_outputs(calls);
+    if (!observed || counts.empty()) return false;
+    for (const auto& entry : counts)
+        if (entry.second != observed) return false;
+    return true;
 }
 
 struct EnvScope {
@@ -1041,22 +1087,25 @@ struct CountSession {
             896, 504);
     }
     LaunchOptions options(uint32_t multiplier, bool unlock, bool adaptive = false,
-        uint32_t targetFps = 0) const
+        uint32_t targetFps = 0, bool pacing = true) const
     {
         LaunchOptions value{};
         value.backend = Backend::XeFg;
         value.multiplier = multiplier;
         value.xessRuntimeDir = runtimeDir.wstring();
-        value.xefgStabilityMask = unlock ? xefg_mask_mfg_unlock : 0u;
+        uint32_t mask = unlock ? xefg_mask_mfg_unlock : 0u;
+        if (unlock && pacing) mask |= xefg_mask_extra_pacing;
+        value.xefgStabilityMask = mask;
         value.adaptiveFg = adaptive ? 1u : 0u;
         value.adaptiveTargetFps = targetFps;
         value.fpsOverlay = 1;
         value.lowLatency = 1;
         return value;
     }
-    void start(uint32_t multiplier, bool unlock, bool adaptive = false, uint32_t targetFps = 0)
+    void start(uint32_t multiplier, bool unlock, bool adaptive = false, uint32_t targetFps = 0,
+        bool pacing = true)
     {
-        controller = std::make_unique<Controller>(options(multiplier, unlock, adaptive, targetFps));
+        controller = std::make_unique<Controller>(options(multiplier, unlock, adaptive, targetFps, pacing));
         auto offer = fixture->producer->connect(controller->peer());
         expect(controller->offer(offer, fixture->shape, fixture->luid), "count offer");
         expect(WaitForSingleObject(fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
@@ -1476,6 +1525,285 @@ void count_desc_stock_child(const fs::path& extDir, const fs::path& presenterExe
         "observed=2 reason=descriptor_rejected\n");
 }
 
+// Pacing is forced for every session whose configured count is above two. The
+// fixture's own records prove the hooks were installed once, that every burst
+// entered them, and how many outputs each input actually produced.
+void count_pace_4x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    const auto started = clock_ns();
+    CountSession session(L"pace-4x", extDir, presenterExe, scratch, 40);
+    session.start(4, true);
+    session.await_initialized(1);
+    session.publish(1, 6, 16'666'667);
+    session.await_frames(3);
+    wait_for_log(session.logPath, "event=xefg_observed observed=4", 1, 20000,
+        "the provider observed four frames", session.controller.get());
+    session.stop();
+    const auto wallMs = static_cast<double>(clock_ns() - started) / 1e6;
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(count_occurrences(log, "event=xefg_ext ") == 1, "exactly one pacing summary");
+    const auto ext = line_with(log, "event=xefg_ext ");
+    expect(ext.find(" unlock=1 pace=1 ") != std::string::npos &&
+        ext.find("family=fg78 sites=5/5 requested=4 configured=4 reported_max=5") != std::string::npos,
+        "the healthy 4x installs the unlock and the three hooks");
+    expect(ext.find("reason=") == std::string::npos, "no reason when both modules accept");
+    const auto summaryAt = log.find("event=xefg_ext ");
+    const auto firstPresent = log.find("event=xefg_frame ");
+    expect(summaryAt != std::string::npos && firstPresent != std::string::npos && summaryAt < firstPresent,
+        "the summary precedes the first present");
+    const auto elapsed = field_of(ext, "elapsed_ms=");
+    expect(!elapsed.empty() && std::stod(elapsed) < 50.0, "scan+install stays under 50 ms");
+    const auto done = line_with(log, "event=xefg_pace_done");
+    const auto scheduled = std::stoull(field_of(done, "scheduler_calls="));
+    expect(scheduled > 0, "a nonzero paced-frame counter");
+    expect(count_occurrences(calls, "xefg_mock_ext pace ") >= 3, "one fixture burst per input");
+    size_t bursts = 0;
+    for (const auto& line : split_lines(calls)) {
+        if (line.find("xefg_mock_ext pace present_id=") == std::string::npos) continue;
+        ++bursts;
+        expect(line.find("hooks=3") != std::string::npos,
+            "no install pass ran during presents: every burst saw exactly three hooks");
+    }
+    expect(bursts >= 3, "the fixture counted every burst");
+    expect(last_observed(log) == 4 && burst_agrees(calls, log),
+        "the fixture counts four outputs per input independently");
+    std::printf("PASS xefg_presenter: pace_4x unlock=1 pace=1 elapsed_ms=%s paced_frames=%llu "
+        "outputs_per_input=4 wall_ms=%.0f\n",
+        elapsed.c_str(), static_cast<unsigned long long>(scheduled), wallMs);
+}
+
+void count_pace_off_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"pace-off", extDir, presenterExe, scratch, 41);
+    session.start(4, true, false, 0, false);
+    session.await_initialized(1);
+    session.publish(1, 5, 16'666'667);
+    session.await_frames(2);
+    wait_for_log(session.logPath, "event=xefg_observed observed=2", 1, 20000,
+        "the pacing-off session presents two frames", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    const auto ext = line_with(log, "event=xefg_ext ");
+    expect(ext.find("unlock=0 pace=0") != std::string::npos &&
+        ext.find("family=stock sites=0/5 requested=4 configured=2 reported_max=3") != std::string::npos &&
+        ext.find("reason=pacing_off") != std::string::npos,
+        "an unlock-on request above two with pacing off runs the stock double");
+    expect(line_with(calls, "xefg_desc buffers=").find("buffers=3 flags=0x0") != std::string::npos,
+        "the stock three-buffer descriptor is applied");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames") == 0, "no count setter");
+    expect(log.find("event=xefg_unlock") == std::string::npos, "the unlock is never staged");
+    expect(log.find("latency=skipped flag=none reason=stock_2x") != std::string::npos,
+        "no latency cap is applied");
+    expect(calls.find("xefg_mock_ext pace ") != std::string::npos &&
+        calls.find("hooks=0") != std::string::npos, "the fixture bursts run with no detour");
+    expect(last_observed(log) == 2, "the capping session presents two frames");
+    std::printf("PASS xefg_presenter: pace_off requested=4 configured=2 reason=pacing_off "
+        "buffers=3 setters=0 hooks=0\n");
+}
+
+void count_pace_unavailable_child(const fs::path& extDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession session(L"pace-unavailable", extDir, presenterExe, scratch, 42);
+    session.env->set(L"OBS_NR_TEST_XEFG_PACE_CORRUPT", L"1");
+    session.start(4, true);
+    session.await_initialized(1);
+    session.publish(1, 5, 16'666'667);
+    session.await_frames(2);
+    wait_for_log(session.logPath, "event=xefg_observed observed=2 configured=2", 1, 20000,
+        "the fallback presents the stock double", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    expect(count_occurrences(log, "event=xefg_ext ") == 1, "exactly one pacing summary");
+    const auto ext = line_with(log, "event=xefg_ext ");
+    expect(ext.find("unlock=0 pace=0") != std::string::npos &&
+        ext.find("requested=4 configured=2 reported_max=3") != std::string::npos &&
+        ext.find("reason=pacing_unavailable") != std::string::npos &&
+        ext.find("detail=thunk_mismatch") != std::string::npos,
+        "a refused install names its reason and the module's own detail");
+    expect(count_occurrences(log,
+        "event=xefg_pace_retry requested=4 detail=thunk_mismatch route=stock_2x") == 1,
+        "the burst session is relaunched on the stock descriptor once");
+    expect(count_occurrences(log, "event=xefg_init_failed") == 0, "the retry is not an init fault");
+    expect(log.find("event=xefg_count requested=4 ceiling=1 configured=2 reported_max=3") !=
+        std::string::npos && log.find("reason=pacing_unavailable recovery=0") != std::string::npos,
+        "the count line reports the capped configuration");
+    expect(count_occurrences(calls, "xefg_init hwnd=") == 2, "burst then stock init");
+    expect(line_with(calls, "xefg_init hwnd=").find("buffers=8 flags=0x40") != std::string::npos,
+        "the burst descriptor came first");
+    expect(calls.rfind("xefg_desc buffers=3 flags=0x0") != std::string::npos,
+        "the presenting proxy is the stock three-buffer one");
+    const auto firstCreate = calls.find("xefg_create_context");
+    const auto firstDestroy = calls.find("xefg_destroy");
+    const auto secondCreate = firstCreate == std::string::npos ? std::string::npos :
+        calls.find("xefg_create_context", firstCreate + 1);
+    expect(firstDestroy != std::string::npos && secondCreate != std::string::npos &&
+        firstDestroy < secondCreate, "the burst context is torn down before the stock relaunch");
+    expect(count_occurrences(calls, "xefg_set_num_interpolated_frames") == 0, "no count setter at two");
+    expect(calls.find("hooks=0") != std::string::npos, "the first present runs without a detour");
+    expect(last_observed(log) == 2, "observed=2 on the stock descriptor");
+    std::printf("PASS xefg_presenter: pace_unavailable requested=4 configured=2 observed=2 "
+        "reason=pacing_unavailable detail=thunk_mismatch relaunch=1\n");
+}
+
+// A live count change that crosses the two-output boundary reopens the presenter
+// instead of toggling hooks: 4x -> 2x and 2x -> 6x each ask for a relaunch, and
+// the fresh 6x session owns its hooks before its first present.
+void count_pace_boundary_child(const fs::path& extDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession four(L"pace-boundary-4x", extDir, presenterExe, scratch, 43);
+    four.start(4, true);
+    four.await_initialized(1);
+    four.publish(1, 5, 16'666'667);
+    four.await_frames(2);
+    four.controller->set_multiplier(2);
+    four.publish(5, 3, 16'666'667);
+    wait_for_log(four.logPath, "event=xefg_count_reopen_required requested=2", 1, 20000,
+        "the down-crossing asks for a reopen", four.controller.get());
+    four.stop();
+    const auto fourLog = four.log();
+    const auto fourCalls = four.calls();
+    expect(line_with(fourLog, "event=xefg_count_reopen_required requested=2").find(
+        "reason=pacing_boundary") != std::string::npos, "the down-crossing names the pacing boundary");
+    expect(count_occurrences(fourCalls, "xefg_set_num_interpolated_frames count=1") == 0,
+        "the hooks are never toggled down to two in place");
+    expect(line_with(fourCalls, "xefg_desc buffers=").find("buffers=8 flags=0x40") != std::string::npos,
+        "the 4x session presents on the eight-buffer burst descriptor");
+    expect(line_with(fourLog, "event=xefg_initialized").find("latency=7 flag=waitable") !=
+        std::string::npos, "the 4x session caps latency at seven");
+
+    CountSession two(L"pace-boundary-2x", extDir, presenterExe, scratch, 44);
+    two.start(2, false);
+    two.await_initialized(1);
+    two.publish(1, 5, 16'666'667);
+    two.await_frames(2);
+    two.controller->set_multiplier(6);
+    two.publish(6, 3, 16'666'667);
+    wait_for_log(two.logPath, "event=xefg_count_reopen_required requested=6", 1, 20000,
+        "the up-crossing asks for a reopen", two.controller.get());
+    two.stop();
+    const auto twoLog = two.log();
+    const auto twoCalls = two.calls();
+    expect(line_with(twoLog, "event=xefg_ext ").find("pace=0") != std::string::npos,
+        "the two-output session owns no hooks");
+    size_t bursts = 0;
+    for (const auto& line : split_lines(twoCalls)) {
+        if (line.find("xefg_mock_ext pace present_id=") == std::string::npos) continue;
+        ++bursts;
+        expect(line.find("hooks=0") != std::string::npos, "every 2x burst ran without a detour");
+    }
+    expect(bursts >= 1, "the 2x fixture bursted");
+    expect(line_with(twoCalls, "xefg_desc buffers=").find("buffers=3 flags=0x0") != std::string::npos,
+        "the 2x session presents on the stock three-buffer descriptor");
+    expect(line_with(twoLog, "event=xefg_initialized").find("latency=0 flag=none") !=
+        std::string::npos, "the 2x session applies no latency cap");
+    expect(count_occurrences(twoCalls, "xefg_set_num_interpolated_frames") == 0,
+        "the 2x session never calls the setter");
+
+    CountSession six(L"pace-boundary-6x", extDir, presenterExe, scratch, 45);
+    six.start(6, true);
+    six.await_initialized(1);
+    six.publish(1, 6, 16'666'667);
+    six.await_frames(3);
+    six.stop();
+    const auto sixLog = six.log();
+    const auto sixCalls = six.calls();
+    const auto summaryAt = sixLog.find("event=xefg_ext ");
+    const auto firstPresent = sixLog.find("event=xefg_frame ");
+    expect(summaryAt != std::string::npos && firstPresent != std::string::npos && summaryAt < firstPresent &&
+        line_with(sixLog, "event=xefg_ext ").find("pace=1") != std::string::npos,
+        "pacing is active before the first 6x present");
+    expect(line_with(sixCalls, "xefg_desc buffers=").find("buffers=8 flags=0x40") != std::string::npos,
+        "the 6x session is sized to the same burst descriptor");
+    expect(sixCalls.find("hooks=3") != std::string::npos, "the 6x bursts enter the detours");
+    std::printf("PASS xefg_presenter: pace_boundary 4x->2x reopen=pacing_boundary 2x->6x reopen=1 "
+        "descriptors=8/7,3/0,8/7 hooks_at_two=0\n");
+}
+
+// The fixture counts its own outputs: two per input agrees with observed=2, one
+// per input while the provider still reports two does not.
+void count_output_guard_child(const fs::path& extDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    {
+        CountSession misleading(L"count-output-guard", extDir, presenterExe, scratch, 46);
+        misleading.env->set(L"OBS_NR_TEST_XESS_BURST_OUTPUTS", L"1");
+        misleading.env->set(L"OBS_NR_TEST_XESS_REPORT_COUNT", L"2");
+        misleading.start(2, false);
+        misleading.await_initialized(1);
+        misleading.publish(1, 5, 16'666'667);
+        misleading.await_frames(2);
+        wait_for_log(misleading.logPath, "event=xefg_observed observed=2", 1, 20000,
+            "the misleading provider still reports two frames", misleading.controller.get());
+        misleading.stop();
+        const auto calls = misleading.calls();
+        const auto log = misleading.log();
+        const auto counts = fixture_outputs(calls);
+        expect(!counts.empty(), "the fixture counted its output frames");
+        for (const auto& entry : counts) expect(entry.second == 1, "one output per input was emitted");
+        expect(last_observed(log) == 2, "the provider's own line still says observed=2");
+        expect(!burst_agrees(calls, log), "the independent count rejects the misleading report");
+    }
+
+    CountSession healthy(L"count-output-healthy", extDir, presenterExe, scratch, 47);
+    healthy.start(2, false);
+    healthy.await_initialized(1);
+    healthy.publish(1, 5, 16'666'667);
+    healthy.await_frames(2);
+    wait_for_log(healthy.logPath, "event=xefg_observed observed=2", 1, 20000,
+        "the honest provider reports two frames", healthy.controller.get());
+    healthy.stop();
+    expect(burst_agrees(healthy.calls(), healthy.log()), "two outputs per input matches observed=2");
+    std::printf("PASS xefg_presenter: output_guard one_output/observed2=rejected "
+        "two_outputs/observed2=accepted\n");
+}
+
+// The fixture exposes its synthetic provider image so this test can force a
+// second install pass on an already-hooked slot. The failure is the byte
+// precondition, not the clock, and it stays far under the open budget.
+void pace_fixture_probe(const fs::path& extDir)
+{
+    HMODULE module = LoadLibraryW((extDir / L"libxess_fg.dll").c_str());
+    expect(module != nullptr, "the extended fixture loads");
+    struct Unload {
+        HMODULE module;
+        ~Unload() { if (module) FreeLibrary(module); }
+    } unload{module};
+    const auto provider = reinterpret_cast<void* (*)()>(GetProcAddress(module, "xefgMockPaceImage"));
+    expect(provider != nullptr, "the fixture exposes its synthetic provider image");
+    void* base = provider();
+    expect(base != nullptr, "the synthetic image is mapped");
+    void* native{};
+    const auto firstAt = clock_ns();
+    const auto first = hook_thunk(base, pace_present.rva, pace_present.expected,
+        reinterpret_cast<void*>(&PaceDetours::present), &native);
+    const auto firstNs = clock_ns() - firstAt;
+    expect(first == "ok" && native != nullptr, "the first install pass writes the thunk");
+    const auto secondAt = clock_ns();
+    const auto second = hook_thunk(base, pace_present.rva, pace_present.expected,
+        reinterpret_cast<void*>(&PaceDetours::present), &native);
+    const auto secondNs = clock_ns() - secondAt;
+    expect(second == "thunk_mismatch", "a forced second pass fails on the byte precondition");
+    expect(firstNs < 50'000'000 && secondNs < 50'000'000, "both passes stay under 50 ms");
+    Bytes installed(16, 0xcc);
+    installed[0] = 0xff;
+    installed[1] = 0x25;
+    std::fill(installed.begin() + 2, installed.begin() + 6, uint8_t{0});
+    void* detour = reinterpret_cast<void*>(&PaceDetours::present);
+    std::memcpy(installed.data() + 6, &detour, sizeof detour);
+    Transaction restore;
+    expect(restore.stage(static_cast<uint8_t*>(base) + pace_present.rva, installed,
+               Bytes(pace_present.expected.begin(), pace_present.expected.end())) && restore.commit(),
+        "the probe restores the slot");
+    std::printf("PASS xefg_presenter: pace_install_once first_ms=%.2f second_fail_ms=%.2f "
+        "second=%.*s\n", static_cast<double>(firstNs) / 1e6, static_cast<double>(secondNs) / 1e6,
+        static_cast<int>(second.size()), second.data());
+}
+
 void launch_argument_contract(const fs::path& presenterExe, const fs::path& scratch)
 {
     // A real mapping makes the parse observable: with an accepted argument the
@@ -1551,6 +1879,12 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_adaptive_6x_child(extDir, presenterExe, scratch);
     count_desc_retry_child(extDir, presenterExe, scratch);
     count_desc_stock_child(extDir, presenterExe, scratch);
+    count_pace_4x_child(extDir, presenterExe, scratch);
+    count_pace_off_child(extDir, presenterExe, scratch);
+    count_pace_unavailable_child(extDir, presenterExe, scratch);
+    count_pace_boundary_child(extDir, presenterExe, scratch);
+    count_output_guard_child(extDir, presenterExe, scratch);
+    pace_fixture_probe(extDir);
 }
 } // namespace
 

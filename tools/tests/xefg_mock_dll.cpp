@@ -54,6 +54,7 @@ bool sleep_is_low()
 #include "xess_fg/xefg_swapchain_d3d12.h"
 
 #ifdef XEFG_MOCK_LIBRARY_FG_EXT
+#include "xefg_ext_pace.h"
 #pragma section(".unlocktext", execute, read)
 #endif
 
@@ -115,9 +116,6 @@ constexpr uint8_t kExtSignatureBytes[5][18] = {
     {0xB8, 0x01, 0x00, 0x00, 0x00, 0x89, 0x47, 0x20, 0x33, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00},
 };
-constexpr uint32_t kExtThunkRvas[3] = {0x20F000u, 0x20F040u, 0x20F080u};
-constexpr uint8_t kExtThunkPrefix[6] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-constexpr uint32_t kExtThunkSize = 16;
 constexpr uint32_t kExtStamp = 0x69CB0F4Du;
 constexpr uint32_t kExtSizeOfImage = 0x015ED000u;
 constexpr uint32_t kExtU3ImmRva = 0x1A517Du + 1;
@@ -226,14 +224,6 @@ void ext_prepare(HINSTANCE self)
                 std::memcpy(image + kExtSignatureRvas[index], kExtSignatureBytes[index],
                     kExtSignatureSizes[index]);
         }
-        for (const uint32_t rva : kExtThunkRvas) {
-            if (!inside_pad(image, rva, kExtThunkSize)) continue;
-            uint8_t slot[kExtThunkSize]{};
-            std::memcpy(slot, kExtThunkPrefix, sizeof kExtThunkPrefix);
-            slot[14] = 0xCC;
-            slot[15] = 0xCC;
-            std::memcpy(image + rva, slot, sizeof slot);
-        }
         FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(pad_begin()),
             sizeof g_ext_image_pad);
         DWORD ignored = 0;
@@ -268,6 +258,211 @@ uint32_t ext_installed_interpolations()
     const uintptr_t target = reinterpret_cast<uintptr_t>(image) + kExtU3ImmRva;
     if (target < pad_begin() || target > pad_end() || pad_end() - target < 4) return 1;
     return read_u32_le(reinterpret_cast<const uint8_t*>(target));
+}
+
+// ---- synthetic provider image for the pacing thunks -------------------------
+// A DLL can never host the fg78 thunk RVAs in its own .text (the linker places
+// real code below them), so the fixture maps a second PE image whose single
+// executable section carries the reference layout verbatim: the three E9 thunk
+// slots, their native targets, the ring-snapshot helper and the two provider
+// callers whose return addresses the detour discriminates on. The presenter's
+// install path is unchanged; it only asks the fixture for this image base.
+namespace vfg = nr::fg::vfg;
+constexpr uint32_t kPaceImageSize = 0x240000;
+constexpr uint32_t kPaceHeaders = 0x1000;
+// sub rsp,8; copy arg5..arg7 one slot down; call; add rsp,8; ret.
+constexpr uint32_t kCallerPrologue = 34;
+
+uint32_t pace_thunk_target(const vfg::PaceThunk& thunk) noexcept
+{
+    const uint32_t raw = static_cast<uint32_t>(thunk.expected[1])
+        | (static_cast<uint32_t>(thunk.expected[2]) << 8)
+        | (static_cast<uint32_t>(thunk.expected[3]) << 16)
+        | (static_cast<uint32_t>(thunk.expected[4]) << 24);
+    return thunk.rva + 5 + static_cast<uint32_t>(static_cast<int32_t>(raw));
+}
+
+uint64_t read_u64_le(const uint8_t* data) noexcept
+{
+    return static_cast<uint64_t>(read_u32_le(data))
+        | (static_cast<uint64_t>(read_u32_le(data + 4)) << 32);
+}
+
+int64_t pace_native_present(void*, uint32_t, uint32_t, uint64_t, void*, void*, uint64_t)
+{
+    return 0;
+}
+bool pace_native_schedule(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index);
+void* pace_native_timestamp(void*, int64_t* out, void* lookup, void*, uint32_t index, uint32_t)
+{
+    if (out) *out = static_cast<int64_t>(index) * 2000000;
+    return lookup;
+}
+void* pace_native_snapshot(void*, void* timing)
+{
+    if (timing) *static_cast<vfg::PaceTiming*>(timing) = vfg::PaceTiming{9, 8000000};
+    return timing;
+}
+
+uint8_t* pace_image();
+
+
+bool pace_native_schedule(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index)
+{
+    const auto multiplier = static_cast<uint32_t>(read_u64_le(static_cast<const uint8_t*>(burst) + 8) + 1);
+    int64_t deadline = 0;
+    const auto timestamp = reinterpret_cast<vfg::PaceTimestampFn>(
+        pace_image() + vfg::pace_timestamp.rva);
+    (void)timestamp(ctx, &deadline, ctx, timing, index, multiplier);
+    log_line("xefg_mock_ext schedule index=%u gate=%u deadline_ns=%lld", index,
+        static_cast<unsigned>(gate), static_cast<long long>(deadline));
+    return gate != 0;
+}
+
+void write_absolute_jump(uint8_t* image, uint32_t rva, const void* target)
+{
+    uint8_t code[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+    std::memcpy(code + 2, &target, sizeof target);
+    std::memcpy(image + rva, code, sizeof code);
+}
+
+// The caller owns a full frame for the thunk call: 0x20 bytes of shadow space,
+// three stack arguments and enough padding that rsp is 16-aligned at the call.
+// The stub's own return address therefore stays above its frame, which is what
+// keeps the detour's home space from overwriting it.
+void write_caller_stub(uint8_t* image, uint32_t return_rva, uint32_t thunk_rva)
+{
+    constexpr uint8_t prologue[kCallerPrologue] = {
+        0x48, 0x83, 0xEC, 0x38,             // sub rsp, 0x38
+        0x48, 0x8B, 0x44, 0x24, 0x60,       // mov rax, [rsp+0x60]  (arg5)
+        0x48, 0x89, 0x44, 0x24, 0x20,       // mov [rsp+0x20], rax
+        0x48, 0x8B, 0x44, 0x24, 0x68,       // mov rax, [rsp+0x68]  (arg6)
+        0x48, 0x89, 0x44, 0x24, 0x28,       // mov [rsp+0x28], rax
+        0x48, 0x8B, 0x44, 0x24, 0x70,       // mov rax, [rsp+0x70]  (arg7)
+        0x48, 0x89, 0x44, 0x24, 0x30,       // mov [rsp+0x30], rax
+    };
+    const uint32_t call_rva = return_rva - 5;
+    const uint32_t relative = thunk_rva - return_rva;
+    uint8_t call[5] = {0xE8, static_cast<uint8_t>(relative), static_cast<uint8_t>(relative >> 8),
+        static_cast<uint8_t>(relative >> 16), static_cast<uint8_t>(relative >> 24)};
+    constexpr uint8_t epilogue[5] = {0x48, 0x83, 0xC4, 0x38, 0xC3}; // add rsp,0x38; ret
+    std::memcpy(image + call_rva - kCallerPrologue, prologue, sizeof prologue);
+    std::memcpy(image + call_rva, call, sizeof call);
+    std::memcpy(image + return_rva, epilogue, sizeof epilogue);
+}
+
+uint8_t* build_pace_image()
+{
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, kPaceImageSize,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!base) return nullptr;
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x80;
+    std::memcpy(base, &dos, sizeof dos);
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections = 1;
+    nt.FileHeader.SizeOfOptionalHeader = sizeof nt.OptionalHeader;
+    nt.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.ImageBase = reinterpret_cast<ULONGLONG>(base);
+    nt.OptionalHeader.SectionAlignment = 0x1000;
+    nt.OptionalHeader.FileAlignment = 0x200;
+    nt.OptionalHeader.SizeOfImage = kPaceImageSize;
+    nt.OptionalHeader.SizeOfHeaders = kPaceHeaders;
+    std::memcpy(base + dos.e_lfanew, &nt, sizeof nt);
+    IMAGE_SECTION_HEADER section{};
+    std::memcpy(section.Name, ".pace", 5);
+    section.VirtualAddress = kPaceHeaders;
+    section.Misc.VirtualSize = kPaceImageSize - kPaceHeaders;
+    section.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    std::memcpy(base + dos.e_lfanew + sizeof nt, &section, sizeof section);
+
+    const vfg::PaceThunk* thunks[] = {&vfg::pace_present, &vfg::pace_schedule, &vfg::pace_timestamp};
+    for (const auto* thunk : thunks)
+        std::memcpy(base + thunk->rva, thunk->expected.data(), thunk->expected.size());
+    write_absolute_jump(base, pace_thunk_target(vfg::pace_present),
+        reinterpret_cast<const void*>(&pace_native_present));
+    write_absolute_jump(base, pace_thunk_target(vfg::pace_schedule),
+        reinterpret_cast<const void*>(&pace_native_schedule));
+    write_absolute_jump(base, pace_thunk_target(vfg::pace_timestamp),
+        reinterpret_cast<const void*>(&pace_native_timestamp));
+    write_absolute_jump(base, vfg::pace_ring_snapshot_rva,
+        reinterpret_cast<const void*>(&pace_native_snapshot));
+    write_caller_stub(base, vfg::pace_loop_caller, vfg::pace_present.rva);
+    write_caller_stub(base, vfg::pace_last_caller, vfg::pace_present.rva);
+    // OBS_NR_TEST_XEFG_PACE_CORRUPT models a provider whose thunk slot drifted by
+    // one byte, so hook_thunk refuses it with thunk_mismatch.
+    wchar_t corrupt[8]{};
+    if (GetEnvironmentVariableW(L"OBS_NR_TEST_XEFG_PACE_CORRUPT", corrupt, ARRAYSIZE(corrupt)) == 1
+        && corrupt[0] == L'1')
+        base[vfg::pace_present.rva + 15] ^= 0x01;
+    DWORD previous = 0;
+    (void)VirtualProtect(base, kPaceImageSize, PAGE_EXECUTE_READ, &previous);
+    FlushInstructionCache(GetCurrentProcess(), base, kPaceImageSize);
+    log_line("xefg_mock_ext pace_image base=%p size=0x%x present_rva=0x%x schedule_rva=0x%x "
+             "timestamp_rva=0x%x loop_caller=0x%x last_caller=0x%x",
+        static_cast<void*>(base), kPaceImageSize, vfg::pace_present.rva, vfg::pace_schedule.rva,
+        vfg::pace_timestamp.rva, vfg::pace_loop_caller, vfg::pace_last_caller);
+    return base;
+}
+
+uint8_t* pace_image()
+{
+    static uint8_t* image = build_pace_image();
+    return image;
+}
+
+uint8_t g_pace_ctx[0x350];
+uint64_t g_pace_frames[6];
+uint8_t g_pace_burst[0xc8];
+
+// One provider-side burst per original present. The generated frames enter the
+// installed thunks through the reference callers, so the pacing engine sees the
+// same caller/argument shape it sees in the real provider.
+void pace_burst(uint32_t presentId)
+{
+    uint8_t* image = pace_image();
+    if (!image) return;
+    uint32_t outputs = 1u + g_active_frames;
+    const auto limited = env_count(L"OBS_NR_TEST_XESS_BURST_OUTPUTS");
+    if (limited && limited < outputs) outputs = limited;
+    if (outputs < 1u || outputs > 6u) return;
+    const uint32_t generated = outputs - 1u;
+    uint32_t hooks = 0;
+    for (const auto* thunk : {&vfg::pace_present, &vfg::pace_schedule, &vfg::pace_timestamp})
+        hooks += image[thunk->rva] == 0xFF ? 1u : 0u;
+    log_line("xefg_mock_ext pace present_id=%u outputs=%u hooks=%u generated=%u", presentId,
+        outputs, hooks, generated);
+    log_line("xefg_mock_ext out present_id=%u index=0 outputs=%u", presentId, outputs);
+    if (!generated) return;
+    std::memset(g_pace_ctx, 0, sizeof g_pace_ctx);
+    g_pace_ctx[0x341] = 1;
+    const float measured = 8.0f;
+    std::memcpy(g_pace_ctx + 0x168 + 0x1b8, &measured, sizeof measured);
+    std::memset(g_pace_frames, 0, sizeof g_pace_frames);
+    std::memset(g_pace_burst, 0, sizeof g_pace_burst);
+    uint64_t* frames = g_pace_frames;
+    std::memcpy(g_pace_burst, &frames, sizeof frames);
+    const uint64_t count = generated;
+    std::memcpy(g_pace_burst + 8, &count, sizeof count);
+    g_pace_burst[0xc0] = 0xff;
+    const auto loop = reinterpret_cast<vfg::PacePresentFn>(
+        image + vfg::pace_loop_caller - 5 - kCallerPrologue);
+    const auto last = reinterpret_cast<vfg::PacePresentFn>(
+        image + vfg::pace_last_caller - 5 - kCallerPrologue);
+    // One call per generated frame: indices 1..count-1 arrive from the burst
+    // loop caller and the last one from the last-frame caller, exactly like the
+    // provider's own loop. The original frame is the present itself.
+    for (uint32_t index = 1; index < generated; ++index) {
+        log_line("xefg_mock_ext out present_id=%u index=%u outputs=%u", presentId, index, outputs);
+        (void)loop(g_pace_ctx, 2, 3, 0, g_pace_burst + 0x38, g_pace_frames + index, 1);
+    }
+    log_line("xefg_mock_ext out present_id=%u index=%u outputs=%u last=1", presentId, generated,
+        outputs);
+    (void)last(g_pace_ctx, 2, 3, 0, g_pace_burst + 0x38, nullptr, 0);
 }
 }
 
@@ -383,6 +578,7 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainSetPresentId(xefg_swapch
     // A synthetic burst derived from the active count: the presenter can assert
     // per-present output counts above 2x without a real GPU workload.
     log_line("xefg_mock_ext burst frames=%u present_id=%u", 1u + g_active_frames, presentId);
+    pace_burst(presentId);
 #endif
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
@@ -483,6 +679,15 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainD3D12TagFrameResource(xe
         static_cast<int>(description.Format), static_cast<void*>(commandList));
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
+
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+// Test-only: the mapped image whose reference RVAs hold the pacing thunks. The
+// shipping presenter never resolves this name.
+__declspec(dllexport) void* xefgMockPaceImage()
+{
+    return pace_image();
+}
+#endif
 }
 #endif
 

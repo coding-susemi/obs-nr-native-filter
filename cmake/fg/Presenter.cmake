@@ -152,7 +152,7 @@ target_compile_features(xefg_mock_fg_ext PRIVATE cxx_std_20)
 target_compile_definitions(xefg_mock_fg_ext PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
   XEFG_MOCK_LIBRARY_FG=1 XEFG_MOCK_LIBRARY_FG_EXT=1 XEFG_SWAPCHAIN_EXPORT_API=1)
 target_compile_options(xefg_mock_fg_ext PRIVATE /W4 /WX /permissive-)
-target_include_directories(xefg_mock_fg_ext PRIVATE deps/xess-3.0.2/inc)
+target_include_directories(xefg_mock_fg_ext PRIVATE tools/fg-presenter deps/xess-3.0.2/inc)
 target_link_libraries(xefg_mock_fg_ext PRIVATE d3d12 dxgi)
 
 add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
@@ -160,7 +160,7 @@ add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp
   tools/fg-presenter/xefg_ext_scan.cpp tools/fg-presenter/xefg_ext_write.cpp
-  tools/fg-presenter/xefg_ext_unlock.cpp)
+  tools/fg-presenter/xefg_ext_unlock.cpp tools/fg-presenter/xefg_ext_pace.cpp)
 target_compile_features(xefg_presenter_tests PRIVATE cxx_std_20)
 target_compile_definitions(xefg_presenter_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
   NR_FG_TEST_MOCK_XESS=1)
@@ -170,7 +170,7 @@ target_include_directories(xefg_presenter_tests PRIVATE src src/fg tools/fg-pres
 target_link_libraries(xefg_presenter_tests PRIVATE fg_control fg_ipc nr_guides d3d11 d3d12 dxgi
   user32 winmm bcrypt wintrust crypt32)
 add_dependencies(xefg_presenter_tests vfg_presenter_shaders nr_guides_shaders xefg_mock_fg xefg_mock_xell
-  obs-nr-fg-presenter-xefg-mock)
+  xefg_mock_fg_ext obs-nr-fg-presenter-xefg-mock)
 add_custom_command(TARGET xefg_presenter_tests POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:xefg_presenter_tests>/xess-fg"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xefg_mock_fg>"
