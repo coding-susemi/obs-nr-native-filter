@@ -3,6 +3,7 @@
 // ownership, pair retirement and teardown. Evaluation and parameter population
 // live in xemfg_evaluate.cpp; provider ABI/SEH isolation in xemfg_runtime.cpp.
 #include "xemfg_impl.h"
+#include "xefg_ext_unlock.h"
 #include <algorithm>
 #include <exception>
 
@@ -31,6 +32,14 @@ bool XeMfgBackend::open(const XeMfgOpen& args)
     if (impl_) return false;
     if (!args.device || !args.queue || !args.log || !args.gpu) {
         if (args.log) fprintf(args.log, "event=xemfg_runtime_fault reason=arguments\n");
+        return false;
+    }
+    // One presentation owner per process. An applied XeFG unlock owns the shared
+    // provider image, so this transport must not open a second presenter. The
+    // companion validator loading libxess_fg.dll is deliberate and is not a
+    // conflict; only the installed unlock patches are.
+    if (xefg_ext::installed()) {
+        fprintf(args.log, "event=xemfg_refused reason=xefg_unlock_installed\n");
         return false;
     }
     if (args.size.width < 640 || args.size.width > 7680 || args.size.height < 360 || args.size.height > 4320) {

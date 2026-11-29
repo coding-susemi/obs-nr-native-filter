@@ -4,6 +4,11 @@
 #include <cstring>
 #include <string>
 
+// The session protocol owns the Backend tag. It is only on the presenter's
+// include path, while the unlock contract test compiles this file directly, so
+// bridge to it relative to this translation unit.
+#include "../../src/fg/fg_vfg_session.h"
+
 namespace nr::fg::vfg {
 namespace {
 
@@ -233,6 +238,7 @@ UnlockReport UnlockSession::install(HMODULE fg, uint32_t n)
     }
 
     installed_ = true;
+    owner_.emplace();
     report_.applied = true;
     report_.sites = static_cast<uint32_t>(site_count);
     report_.reason = "ok";
@@ -247,6 +253,7 @@ UnlockReport UnlockSession::confirm(uint32_t max_supported_interpolations,
     if (max_supported_interpolations >= required) return report_;
 
     installed_ = false;
+    owner_.reset();
     report_.applied = false;
     report_.sites = 0;
     report_.reason = transaction_.rollback() ? "report_unchanged" : "rollback_failed";
@@ -257,11 +264,30 @@ void UnlockSession::rollback()
 {
     if (!installed_) return;
     installed_ = false;
+    owner_.reset();
     report_.applied = false;
     if (!transaction_.rollback())
         report_.reason = "rollback_failed";
     else if (std::strcmp(report_.reason, "ok") == 0)
         report_.reason = "rolled_back";
+}
+
+UnlockReport xefg_ext::install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n,
+    const wchar_t* xemfgDllPath, FILE* log)
+{
+    UnlockReport refused;
+    if (backend != Backend::XeFg) {
+        // A XeMfg session shares libxess_fg.dll with the companion validator but
+        // must never become a second owner of the presentation path.
+        refused.reason = "backend_not_xefg";
+        return refused;
+    }
+    // The XeMfg DLL path is sheet configuration for every backend; an XeFg
+    // preview ignores it. install() is idempotent, so gating on the first
+    // attempt keeps this to one line per session even if the caller retries.
+    if (!session.attempted() && xemfgDllPath != nullptr && xemfgDllPath[0] != L'\0' && log != nullptr)
+        std::fprintf(log, "event=xefg_ext_coexist xemfg_path_ignored=1\n");
+    return session.install(fg, n);
 }
 
 } // namespace nr::fg::vfg

@@ -5,6 +5,7 @@
 #include "anr_mock_gpu.h"
 #include "anr_mock_addon.h"
 #include "xemfg_backend.h"
+#include "xefg_ext_unlock.h"
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
@@ -383,6 +384,44 @@ void validation(Fixture& fixture, const fs::path& scratch, const fs::path& mock,
     std::puts("validation: opt_in=false no_export no_companions wrong_hash junction=rejected_before_load");
 }
 
+// One presentation owner per process: with the XeFG unlock applied, the XeMfg
+// transport refuses before it loads or calls the provider. The claim models the
+// process-local state a real UnlockSession holds while its patches are applied;
+// releasing it proves the gate is the ownership state and not a broken
+// provider. No provider call may reach the mock during the refusal.
+void ownership_gate(Fixture& fixture, const fs::path& scratch, const fs::path& mock, const fs::path& xess)
+{
+    const auto dll = stage(scratch / L"ownership", mock);
+    const auto log = scratch / L"ownership.log";
+    const auto trace = scratch / L"ownership.trace";
+    const Environment traceEnv(L"OBS_NR_TEST_XEMFG_TRACE", trace.c_str());
+    require(!xefg_ext::installed(), "no process owner before the subject installs the unlock");
+    Log logFile(log);
+    XeMfgBackend backend;
+    {
+        const xefg_ext::OwnerClaim unlock;
+        require(xefg_ext::installed(), "an applied unlock owns the process");
+        require(!backend.open(options(fixture, dll, xess, 3, logFile.file)),
+            "XeMfg open refused while the XeFG unlock owns presentation");
+        require(backend.faulted() && backend.multiplier_limit() == 1, "refused XeMfg stays 1x");
+        const auto logText = read_bytes(log);
+        require(logText.find("event=xemfg_refused reason=xefg_unlock_installed") != std::string::npos,
+            "ownership refusal is logged with its reason");
+        require(logText.find("event=xemfg_initialized") == std::string::npos,
+            "ownership refusal precedes any provider initialization");
+        const auto traceText = read_bytes(trace);
+        for (const char* call : {"getapi\n", "init\n", "create\n", "shutdown\n"})
+            require(traceText.find(call) == std::string::npos, "ownership refusal never reaches the provider");
+        std::printf("ownership: refused=1 reason=xefg_unlock_installed trace_bytes=%zu shutdown=0 create=0\n",
+            traceText.size());
+    }
+    require(!xefg_ext::installed(), "releasing the claim clears the process owner");
+    open_backend(backend, options(fixture, dll, xess, 3, logFile.file), log,
+        "XeMfg opens once the unlock owner is gone");
+    require(backend.close(), "post-ownership close");
+    std::puts("ownership: released=opens");
+}
+
 void fault_and_relaunch(Fixture& fixture, const fs::path& scratch, const fs::path& mock, const fs::path& xess)
 {
     const auto trace = scratch / L"fault.trace";
@@ -620,6 +659,7 @@ int wmain(int argc, wchar_t** argv)
         refusal(fixture, scratch.dir, mock, xess);
         capability(fixture, scratch.dir, mock, xess);
         validation(fixture, scratch.dir, mock, xess);
+        ownership_gate(fixture, scratch.dir, mock, xess);
         fault_and_relaunch(fixture, scratch.dir, mock, xess);
         teardown_refusals(fixture, scratch.dir, mock, xess);
         unsupported_size(fixture, scratch.dir, mock, xess);

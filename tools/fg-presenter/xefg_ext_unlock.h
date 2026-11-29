@@ -17,16 +17,78 @@
 // xefgSwapChainGetProperties, then calls confirm() with the provider's own
 // maxSupportedInterpolations; a provider that still reports a lower ceiling is
 // rolled back and reported as "report_unchanged".
+//
+// Ownership is process-local: while an applied session holds the patches, this
+// process is the XeFG presentation owner and the XeMfg transport refuses to
+// open. Every preview is its own presenter process, so a second preview runs
+// as an independent session with its own switches; nothing here is a
+// cross-process lock or shared with the XeMfg swapchain, pacing or telemetry.
 #include <windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <optional>
 #include <span>
+#include <utility>
 
 #include "xefg_ext_scan.h"
 #include "xefg_ext_write.h"
 
 namespace nr::fg::vfg {
+
+// Defined by fg_vfg_session.h. The unlock is legal only for the XeFG preview,
+// so the guard only needs the session's backend tag.
+enum class Backend : uint32_t;
+
+namespace xefg_ext {
+
+namespace detail {
+// The one process-local counter. It is read by XeMfgBackend::open through
+// installed(); there is no named mutex, no shared memory and no file.
+inline std::atomic<int>& owner_claims() noexcept
+{
+    static std::atomic<int> claims{};
+    return claims;
+}
+} // namespace detail
+
+// RAII claim on the shared provider image. UnlockSession holds one exactly
+// while its five patches are applied, so a live claim means another presenter
+// backend must not open in this process.
+class OwnerClaim final {
+    bool held_{true};
+public:
+    OwnerClaim() noexcept { detail::owner_claims().fetch_add(1, std::memory_order_acq_rel); }
+    ~OwnerClaim() { release(); }
+    OwnerClaim(const OwnerClaim&) = delete;
+    OwnerClaim& operator=(const OwnerClaim&) = delete;
+    OwnerClaim(OwnerClaim&& other) noexcept : held_(std::exchange(other.held_, false)) {}
+    OwnerClaim& operator=(OwnerClaim&& other) noexcept
+    {
+        if (this != &other) {
+            release();
+            held_ = std::exchange(other.held_, false);
+        }
+        return *this;
+    }
+    void release() noexcept
+    {
+        if (!held_) return;
+        held_ = false;
+        detail::owner_claims().fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
+// True while at least one installed session in this process still holds its
+// patches. A refused or rolled-back install leaves it false.
+inline bool installed() noexcept
+{
+    return detail::owner_claims().load(std::memory_order_acquire) > 0;
+}
+
+} // namespace xefg_ext
 
 // Interpolated frames per original frame: 5 means six outputs (6x).
 inline constexpr uint32_t xe_fg_session_ceiling = 5;
@@ -94,13 +156,29 @@ public:
     bool applied() const noexcept { return transaction_.applied(); }
     const UnlockReport& report() const noexcept { return report_; }
     const ProviderFamily* family() const noexcept { return family_; }
+    // True once install() ran, whether it applied or refused; retries report
+    // the cached result and must not repeat the session's one-line records.
+    bool attempted() const noexcept { return attempted_; }
 
 private:
     Transaction transaction_;
     UnlockReport report_;
     const ProviderFamily* family_ = nullptr;
+    std::optional<xefg_ext::OwnerClaim> owner_;
     bool installed_ = false;
     bool attempted_ = false;
 };
+
+namespace xefg_ext {
+
+// The only install entry a preview may call. A session whose backend is not
+// Backend::XeFg is refused with "backend_not_xefg" before a byte is resolved,
+// so a XeMfg session can never patch the companion image. An XeFg session that
+// also carries a configured XeMfg DLL path records that the slot is ignored
+// exactly once per session. Call once per session, before create_context.
+UnlockReport install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n,
+    const wchar_t* xemfgDllPath, FILE* log);
+
+} // namespace xefg_ext
 
 } // namespace nr::fg::vfg
