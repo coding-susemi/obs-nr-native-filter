@@ -41,6 +41,7 @@ namespace nr::fg::vfg {
 // Defined by fg_vfg_session.h. The unlock is legal only for the XeFG preview,
 // so the guard only needs the session's backend tag.
 enum class Backend : uint32_t;
+class UnlockSession;
 
 namespace xefg_ext {
 
@@ -54,11 +55,16 @@ inline std::atomic<int>& owner_claims() noexcept
 }
 } // namespace detail
 
-// RAII claim on the shared provider image. UnlockSession holds one exactly
-// while its five patches are applied, so a live claim means another presenter
-// backend must not open in this process.
+// RAII claim on the shared provider image. UnlockSession holds one while its
+// five patches are applied (or if a rollback fails to restore the image), so a
+// live claim means another presenter backend must not open in this process.
 class OwnerClaim final {
+    friend class nr::fg::vfg::UnlockSession;
     bool held_{true};
+    // Only used when UnlockSession::~UnlockSession() detects a failed rollback:
+    // keeping the counter non-zero ensures installed() stays true while
+    // patches may remain mapped.
+    void leak() noexcept { held_ = false; }
 public:
     OwnerClaim() noexcept { detail::owner_claims().fetch_add(1, std::memory_order_acq_rel); }
     ~OwnerClaim() { release(); }
@@ -131,11 +137,20 @@ struct UnlockReport {
 
 // Owns one install transaction for the lifetime of a provider session.
 // install() commits the five patches; confirm() rolls them back when the
-// provider's own report did not move; rollback() must be called before the
-// module is unloaded.
+// provider's own report did not move; rollback() restores the image explicitly.
+//
+// Destruction contract (roll-back-on-destroy): ~UnlockSession() rolls back any
+// still-applied install before releasing OwnerClaim, rather than leaving the
+// image patched and keeping the claim held. Rolling back on destruction is the
+// safest contract for a shared DLL image that must never be left patched on an
+// error path, and avoids leaking installed()==true forever if a caller forgets
+// to call rollback(). Only if transaction_.rollback() fails (or throws) is the
+// claim kept held so installed() never reports false while patches remain
+// mapped.
 class UnlockSession {
 public:
     UnlockSession() = default;
+    ~UnlockSession();
     UnlockSession(const UnlockSession&) = delete;
     UnlockSession& operator=(const UnlockSession&) = delete;
 

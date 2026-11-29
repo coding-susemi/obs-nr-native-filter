@@ -103,6 +103,20 @@ const ProviderFamily* find_provider_family(uint32_t time_date_stamp, uint32_t si
     return nullptr;
 }
 
+UnlockSession::~UnlockSession()
+{
+    try {
+        rollback();
+    } catch (...) {
+        // If rollback throws before restoring the image, keep the claim held.
+    }
+    if (owner_.has_value()) {
+        // Rollback failed or threw: patches may still remain mapped, so keep
+        // the process-local claim held rather than releasing it in ~OwnerClaim().
+        owner_->leak();
+    }
+}
+
 UnlockReport UnlockSession::install(HMODULE fg, uint32_t n)
 {
     if (attempted_) return report_;
@@ -253,10 +267,15 @@ UnlockReport UnlockSession::confirm(uint32_t max_supported_interpolations,
     if (max_supported_interpolations >= required) return report_;
 
     installed_ = false;
-    owner_.reset();
     report_.applied = false;
     report_.sites = 0;
-    report_.reason = transaction_.rollback() ? "report_unchanged" : "rollback_failed";
+    if (transaction_.rollback()) {
+        owner_.reset();
+        report_.reason = "report_unchanged";
+    } else {
+        // Keep OwnerClaim held while patches may still remain mapped.
+        report_.reason = "rollback_failed";
+    }
     return report_;
 }
 
@@ -264,12 +283,15 @@ void UnlockSession::rollback()
 {
     if (!installed_) return;
     installed_ = false;
-    owner_.reset();
     report_.applied = false;
-    if (!transaction_.rollback())
+    if (transaction_.rollback()) {
+        owner_.reset();
+        if (std::strcmp(report_.reason, "ok") == 0)
+            report_.reason = "rolled_back";
+    } else {
+        // Keep OwnerClaim held while patches may still remain mapped.
         report_.reason = "rollback_failed";
-    else if (std::strcmp(report_.reason, "ok") == 0)
-        report_.reason = "rolled_back";
+    }
 }
 
 UnlockReport xefg_ext::install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n,

@@ -5,11 +5,13 @@
 // the fg78 build identity in its NT headers and the five reference patch sites
 // at their exact RVAs inside its own .text. The installer therefore resolves,
 // stages and writes a real mapped image; no production provider is touched.
-// Seven cases cover the acceptance clauses: the 5/5 install with the session
+// Eight cases cover the acceptance clauses: the 5/5 install with the session
 // ceiling, the derived capability report, a corrupted U4, a duplicated U2
-// signature, the fg95 stamp, the N=1 refusal, and the XeFg-only process owner
-// (wrong backend, ignored XeMfg path, rollback). The corrupted and repeated
-// cases also prove the image is byte-identical to its pre-install snapshot.
+// signature, the fg95 stamp, the N=1 refusal, the XeFg-only process owner
+// (wrong backend, ignored XeMfg path, rollback), and destruction without
+// calling rollback (restoring the mapped image and releasing the claim). The
+// corrupted, repeated, and destruction-path cases also prove the image is
+// byte-identical to its pre-install snapshot.
 #include "xefg_ext_unlock.h"
 
 #include <windows.h>
@@ -231,6 +233,20 @@ bool image_identical(HMODULE module, const ImageSnapshot& snapshot)
             return false;
     }
     return true;
+}
+
+std::string snapshot_sha256(const ImageSnapshot& snapshot)
+{
+    std::vector<uint8_t> flat;
+    for (size_t index = 0; index < snapshot.bytes.size(); ++index) {
+        const uint32_t rva = snapshot.rvas[index];
+        flat.push_back(static_cast<uint8_t>(rva));
+        flat.push_back(static_cast<uint8_t>(rva >> 8));
+        flat.push_back(static_cast<uint8_t>(rva >> 16));
+        flat.push_back(static_cast<uint8_t>(rva >> 24));
+        flat.insert(flat.end(), snapshot.bytes[index].begin(), snapshot.bytes[index].end());
+    }
+    return sha256_hex(flat);
 }
 
 const ProviderFamily* fg78_family()
@@ -517,6 +533,56 @@ void case_owner_scope()
     }
 }
 
+// Destroying an applied UnlockSession without calling rollback() (e.g. on an
+// error path) must restore the mapped image and release the process claim so
+// the image and installed() agree, and a later install still succeeds.
+void case_destroy_without_rollback()
+{
+    FixtureModule fixture = load_fresh();
+    expect(!xefg_ext::installed(), "no owner before destruction-path session");
+    expect(reported_max(fixture.module) == 3, "stock fixture reports 3 before session");
+    const ImageSnapshot before = snapshot_image(fixture.module);
+    const std::string sha256_before = snapshot_sha256(before);
+
+    std::string sha256_applied;
+    {
+        UnlockSession session;
+        const UnlockReport report = session.install(fixture.module, 4);
+        print_report("destroy-without-rollback", report);
+        expect(report.applied && report.sites == 5, "destruction-path install applies");
+        expect(xefg_ext::installed(), "applied session holds process claim");
+        expect(reported_max(fixture.module) == xe_fg_session_ceiling,
+            "applied session raises provider ceiling");
+        sha256_applied = snapshot_sha256(snapshot_image(fixture.module));
+        expect(sha256_applied != sha256_before, "applied session modifies mapped image");
+    }
+
+    const ImageSnapshot after = snapshot_image(fixture.module);
+    const std::string sha256_after = snapshot_sha256(after);
+    expect(sha256_after == sha256_before, "mapped image sha256 matches pre-session snapshot");
+    expect(image_identical(fixture.module, before),
+        "destruction without rollback restores mapped image byte-for-byte");
+    expect(!xefg_ext::installed(), "destruction without rollback releases process claim");
+    expect(reported_max(fixture.module) == 3, "report returns to stock value after destruction");
+
+    {
+        UnlockSession next;
+        const UnlockReport retry = next.install(fixture.module, 4);
+        expect(retry.applied && retry.sites == 5, "later install succeeds after destruction");
+        expect(xefg_ext::installed(), "later install acquires process claim");
+        expect(reported_max(fixture.module) == xe_fg_session_ceiling,
+            "later install raises provider ceiling");
+        next.rollback();
+    }
+    expect(!xefg_ext::installed(), "later session cleanup leaves claim released");
+    expect(snapshot_sha256(snapshot_image(fixture.module)) == sha256_before,
+        "image remains identical to snapshot after later install and rollback");
+
+    std::printf("  sha256_before =%s\n  sha256_applied=%s\n  sha256_after  =%s\n"
+                "  installed_after=false later_install=ok\n",
+        sha256_before.c_str(), sha256_applied.c_str(), sha256_after.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -546,6 +612,7 @@ int main(int argc, char** argv)
         {"unsupported-family", case_unsupported_family},
         {"count-is-two", case_count_is_two},
         {"owner-scope", case_owner_scope},
+        {"destroy-without-rollback", case_destroy_without_rollback},
     };
     const unsigned case_count = static_cast<unsigned>(sizeof(cases) / sizeof(cases[0]));
     unsigned passed = 0;
