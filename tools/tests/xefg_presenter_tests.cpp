@@ -631,7 +631,7 @@ struct ProducerFixture {
         return ipc::FrameKey{0x51u, static_cast<uint32_t>(producer->generation()), frame, tick, 1, 2};
     }
     void publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667,
-        ipc::FlowProvenance provenance = ipc::FlowProvenance::Valid)
+        ipc::FlowProvenance provenance = ipc::FlowProvenance::Valid, uint64_t arrivalAgeNs = 0)
     {
         const uint32_t bar = static_cast<uint32_t>((frame * 40) % (shape.width - 64));
         std::fill(pixels.begin(), pixels.end(), 0xFF102030u);
@@ -654,7 +654,7 @@ struct ProducerFixture {
         flow.prevColor = frame > 1 ? key(frame - 1, tick - intervalNs) :
             key(0x1000, 0x1000ull * 16'666'667ull);
         const ipc::FlowBundle bundle{validFlow ? motion.Get() : nullptr, flow.currColor, flow};
-        const auto status = producer->publish(color.Get(), tick, clock_ns(), false, tick, nullptr, 50,
+        const auto status = producer->publish(color.Get(), tick, clock_ns() - arrivalAgeNs, false, tick, nullptr, 50,
             false, bundle);
         if (status != ipc::Status::Ok && status != ipc::Status::Dropped) {
             D3D11_TEXTURE2D_DESC colorDesc{}, motionDesc{};
@@ -1143,8 +1143,9 @@ struct CountSession {
     std::unique_ptr<Controller> controller;
 
     CountSession(std::wstring tag, const fs::path& runtime, const fs::path& exe,
-        const fs::path& scratch, uint32_t serial)
-        : logPath(scratch / (tag + L"-presenter.log")), callPath(scratch / (tag + L"-calls.log")),
+        const fs::path& scratch, uint32_t serial, bool detailed = true)
+        : logPath(scratch / (detailed ? tag + L"-presenter.log" : L"obs-nr-vfg-presenter.log")),
+          callPath(scratch / (tag + L"-calls.log")),
           runtimeDir(runtime), presenterExe(exe), name(std::move(tag))
     {
         std::error_code ignored;
@@ -1153,7 +1154,12 @@ struct CountSession {
         env = std::make_unique<EnvScope>();
         trust_mock(*env, runtimeDir, callPath.wstring());
         env->set(L"OBS_NR_VFG_PRESENTER", presenterExe.wstring());
-        env->set(L"OBS_NR_VFG_LOG", logPath.wstring());
+        if (detailed) env->set(L"OBS_NR_VFG_LOG", logPath.wstring());
+        else {
+            env->clear(L"OBS_NR_VFG_LOG");
+            env->clear(L"OBS_NR_VFG_TRACE");
+            env->set(L"TMP", scratch.wstring());
+        }
         env->clear(L"OBS_NR_TEST_STALL_WORKER_MS");
         fixture = std::make_unique<ProducerFixture>(mapping_name(name.c_str(), serial), 1280, 720,
             896, 504);
@@ -2006,6 +2012,85 @@ void dedup_reused_bridged_4x_child(const fs::path& extDir, const fs::path& prese
     std::printf("PASS xefg_presenter: dedup_reused_bridged_4x unique_presented=6 observed=4\n");
 }
 
+void default_log_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"default-log", runtimeDir, presenterExe, scratch, 79, false);
+    session.start(2, false);
+    session.await_initialized(1);
+    session.publish(1, 24, 33'333'333);
+    wait_for_log(session.callPath, "xefg_tag_constants ", 12, 10000,
+        "mock saw a burst of originals", session.controller.get());
+    session.stop();
+    const auto log = session.log();
+    const auto detailed = count_occurrences(log, "event=xefg_frame ");
+    const auto summaries = count_occurrences(log, "event=xefg_frame_summary ");
+    size_t accounted = 0;
+    for (const auto& line : split_lines(log))
+        if (line.starts_with("event=xefg_frame_summary ")) accounted += std::stoul(field_of(line, " frames="));
+    const auto presents = std::stoul(field_of(line_with(log, "event=xefg_teardown "), " presents="));
+    std::printf("default_log bytes=%zu details=%zu summaries=%zu accounted=%zu presents=%lu\n",
+        log.size(), detailed, summaries, accounted, presents);
+    expect(presents >= 12 && accounted == presents, "summary accounts for each successful original");
+    expect(log.size() < 3000 && detailed == 0 &&
+        log.find("event=xefg_observed ") == std::string::npos &&
+        log.find("event=xefg_present_status ") == std::string::npos,
+        "default log stays within the burst diagnostic budget without high-frequency detail");
+}
+
+void unlocked_cadence_history_child(const fs::path& runtimeDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession session(L"unlocked-cadence-history", runtimeDir, presenterExe, scratch, 80);
+    session.start(2, false);
+    session.await_initialized(1);
+    constexpr uint64_t period = 29'000'000; // Outside every fixed cadence band.
+    const auto start = clock_ns();
+    for (uint64_t frame = 1; frame <= 8; ++frame) {
+        session.fixture->publish(frame, start + frame * period, frame == 5, period);
+        session.await_frames(static_cast<size_t>(frame));
+    }
+    session.stop();
+    const auto log = session.log();
+    expect(log.find("event=cadence_locked ") == std::string::npos &&
+        log.find("event=pair_admitted ") == std::string::npos,
+        "the out-of-band stream runs without local cadence tickets");
+    bool correct = true;
+    const auto calls = session.calls();
+    for (unsigned id = 1; id <= 8; ++id) {
+        const auto key = "xefg_tag_constants present_id=" + std::to_string(id) + " ";
+        const auto line = line_with(calls, key.c_str());
+        const auto reset = field_of(line, " reset=");
+        std::printf("unlocked_cadence present_id=%u reset=%s\n", id, reset.c_str());
+        if (id != 2) correct = correct && reset == ((id == 1 || id == 5) ? "1" : "0");
+    }
+    expect(correct, "XeFG keeps history with valid motion when cadence is unlocked, except on a shot cut");
+}
+
+void missed_cutoff_history_child(const fs::path& runtimeDir, const fs::path& presenterExe,
+    const fs::path& scratch)
+{
+    CountSession session(L"missed-cutoff-history", runtimeDir, presenterExe, scratch, 81);
+    session.start(2, false);
+    session.await_initialized(1);
+    constexpr uint64_t period = 33'333'333;
+    const auto start = clock_ns();
+    for (uint64_t frame = 1; frame <= 5; ++frame) {
+        // Frame five locks 30 Hz. Its arrival is after the synthetic cutoff
+        // (~20 ms), but still before the original's 38 ms drop deadline.
+        session.fixture->publish(frame, start + frame * period, false, period,
+            ipc::FlowProvenance::Valid, frame == 5 ? 24'000'000 : 0);
+        session.await_frames(static_cast<size_t>(frame));
+    }
+    session.stop();
+    const auto log = session.log();
+    const auto late = line_with(log, "event=drop_vfg_pair_late ");
+    expect(field_of(late, " b=") == "5", "frame five missed the local synthetic cutoff");
+    const auto constants = line_with(session.calls(), "xefg_tag_constants present_id=5 ");
+    expect(field_of(constants, " reset=") == "0",
+        "local cutoff miss does not reset the provider's successfully presented predecessor");
+    std::printf("missed_cutoff input=5 original=5 reset=0\n");
+}
+
 void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     expect(fs::exists(runtimeDir / L"libxess_fg.dll") && fs::exists(runtimeDir / L"libxell.dll"),
@@ -2044,6 +2129,9 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_output_guard_child(extDir, presenterExe, scratch);
     dedup_reused_presents_original_child(extDir, presenterExe, scratch);
     dedup_reused_bridged_4x_child(extDir, presenterExe, scratch);
+    default_log_child(runtimeDir, presenterExe, scratch);
+    unlocked_cadence_history_child(runtimeDir, presenterExe, scratch);
+    missed_cutoff_history_child(runtimeDir, presenterExe, scratch);
     pace_fixture_probe(extDir);
 }
 } // namespace
@@ -2085,6 +2173,21 @@ int main(int argc, char** argv)
         }
     }
     try {
+        if (argc >= 4 && std::string(argv[3]) == "--default-log") {
+            default_log_child(runtimeDir, presenterExe, scratch);
+            finalize();
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[3]) == "--unlocked-cadence") {
+            unlocked_cadence_history_child(runtimeDir, presenterExe, scratch);
+            finalize();
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[3]) == "--missed-cutoff") {
+            missed_cutoff_history_child(runtimeDir, presenterExe, scratch);
+            finalize();
+            return 0;
+        }
         run_all(runtimeDir, presenterExe, scratch);
         finalize();
         std::printf("PASS xefg_presenter: all contracts\n");

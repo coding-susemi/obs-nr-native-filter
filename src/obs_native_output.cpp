@@ -131,8 +131,10 @@ struct NativeOutput::Impl {
         else { model=std::make_shared<model::Processor>(context,config,instance);processor=model; }
         checked(renderer->CreateVertexShader(vertexBytes.data(),vertexBytes.size(),nullptr,&vertex),"native analysis vertex shader");
         checked(renderer->CreatePixelShader(analysisBytes.data(),analysisBytes.size(),nullptr,&analysis),"native analysis pixel shader");
-        D3D11_BUFFER_DESC cb{};cb.ByteWidth=16;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-        checked(renderer->CreateBuffer(&cb,nullptr,&constants),"native analysis constants");
+        D3D11_BUFFER_DESC cb{};cb.ByteWidth=16;cb.Usage=D3D11_USAGE_IMMUTABLE;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        const uint32_t params[]{static_cast<uint32_t>(frame.color),static_cast<uint32_t>(frame.alpha),0,0};
+        D3D11_SUBRESOURCE_DATA constantData{};constantData.pSysMem=params;
+        checked(renderer->CreateBuffer(&cb,&constantData,&constants),"native analysis constants");
         D3D11_RASTERIZER_DESC rs{};rs.FillMode=D3D11_FILL_SOLID;rs.CullMode=D3D11_CULL_NONE;rs.DepthClipEnable=TRUE;
         checked(renderer->CreateRasterizerState(&rs,&raster),"native analysis raster");
         ComPtr<ID3D11Device1> stateDevice;checked(renderer.As(&stateDevice),"native analysis state device");
@@ -287,8 +289,6 @@ struct NativeOutput::Impl {
             ~Restore() { if(saved) graphics->SwapDeviceContextState(saved.Get(),nullptr); }
         } restore{graphics,{}};
         graphics->SwapDeviceContextState(analysisState.Get(),&restore.saved);
-        const uint32_t params[]{static_cast<uint32_t>(frame.color),static_cast<uint32_t>(frame.alpha),0,0};
-        graphics->UpdateSubresource(constants.Get(),0,nullptr,params,0,0);
         ID3D11RenderTargetView* target=rtv.Get();graphics->OMSetRenderTargets(1,&target,nullptr);
         graphics->OMSetBlendState(nullptr,nullptr,UINT_MAX);graphics->OMSetDepthStencilState(nullptr,0);
         graphics->RSSetState(raster.Get());

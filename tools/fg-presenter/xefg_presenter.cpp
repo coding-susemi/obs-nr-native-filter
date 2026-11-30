@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "xefg_presenter.h"
+#include "vfg_trace.h"
 #include "xefg_ext_pace.h"
 #include "xefg_ext_unlock.h"
 #include "xefg_ext_write.h"
@@ -413,6 +414,7 @@ struct XeFgPresenter::Impl {
     Gpu& gpu;
     Session& session;
     FILE* log;
+    TraceSink* trace;
     std::unique_ptr<XeFgRuntime> runtime;
     xefg_swapchain_handle_t swapchain{};
     xell_context_handle_t xell{};
@@ -426,6 +428,8 @@ struct XeFgPresenter::Impl {
     uint64_t pairId{};
     uint64_t presents{};
     uint64_t lastPresentNs{};
+    uint64_t summaryStartNs{}, summaryFrames{}, summaryResets{}, summaryDiscontinuities{},
+        summaryShared{}, summaryObservedChanges{};
     xefg_swapchain_present_status_t lastPresent{};
     xefg_swapchain_result_t lastStatus{};
     uint32_t lastFrames{}, lastEnabled{};
@@ -443,10 +447,39 @@ struct XeFgPresenter::Impl {
     PaceState pace;
     bool paced{}, stockFallback{};
     double extElapsedMs{};
+
+    [[nodiscard]] bool summarize() const noexcept
+    {
+        return !trace || !trace->enabled || trace->limitBytes > 0;
+    }
+
+    template<class... Fields>
+    void detail(const char* format, Fields... fields)
+    {
+        if (!trace || !trace->enabled ||
+            (trace->limitBytes > 0 && trace->writtenBytes >= trace->limitBytes)) return;
+        char line[384];
+        const int n = std::snprintf(line, sizeof(line), format, fields...);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) trace->send(line, n);
+    }
+
+    void report_frames(uint64_t now, bool final = false)
+    {
+        if (!log || !summaryFrames || (!final && now - summaryStartNs < 5'000'000'000ULL)) return;
+        const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+        fprintf(log,
+            "event=xefg_frame_summary window_ms=%llu frames=%llu resets=%llu discontinuities=%llu "
+            "shared_mv=%llu observed_changes=%llu requested=%u configured=%u observed=%ld result=%d enabled=%u\n",
+            n((now - summaryStartNs) / 1'000'000), n(summaryFrames), n(summaryResets),
+            n(summaryDiscontinuities), n(summaryShared), n(summaryObservedChanges),
+            requested, configured, lastObserved, static_cast<int>(lastStatus), lastEnabled);
+        summaryStartNs = now;
+        summaryFrames = summaryResets = summaryDiscontinuities = summaryShared = summaryObservedChanges = 0;
+    }
 };
 
-XeFgPresenter::XeFgPresenter(Gpu& gpu, Session& session, FILE* log)
-    : impl_(new Impl{gpu, session, log})
+XeFgPresenter::XeFgPresenter(Gpu& gpu, Session& session, FILE* log, TraceSink* trace)
+    : impl_(new Impl{gpu, session, log, trace})
 {}
 
 XeFgPresenter::~XeFgPresenter() { (void)close(); }
@@ -799,6 +832,7 @@ bool XeFgPresenter::close() noexcept
 {
     auto& s = *impl_;
     if (s.closed && !s.runtime && !s.swapchain && !s.xell) return true;
+    if (s.summaryFrames) s.report_frames(clock_ns(), true);
     xefg_swapchain_result_t destroyed = XEFG_SWAPCHAIN_RESULT_SUCCESS;
     xell_result_t xellDestroyed = XELL_RESULT_SUCCESS;
     // The detours go first: once the provider is destroyed nothing may enter a
@@ -915,7 +949,8 @@ void XeFgPresenter::log_present_status(uint32_t presentId)
         if (static_cast<LONG>(observed) != s.lastObserved) {
             s.lastObserved = static_cast<LONG>(observed);
             InterlockedExchange(&s.session.xefgObserved, static_cast<LONG>(observed));
-            if (s.log) fprintf(s.log,
+            if (s.summarize()) ++s.summaryObservedChanges;
+            s.detail(
                 "event=xefg_observed observed=%u configured=%u requested=%u ceiling=%u present_id=%u\n",
                 observed, s.configured, s.requested, s.ceiling, presentId);
             if (s.stockRecovery && observed == 2 && !s.recoveryReported) {
@@ -932,7 +967,7 @@ void XeFgPresenter::log_present_status(uint32_t presentId)
     s.lastStatus = status.frameGenResult;
     s.lastFrames = status.framesPresented;
     s.lastEnabled = status.isFrameGenEnabled;
-    if (s.log) fprintf(s.log,
+    s.detail(
         "event=xefg_present_status present_id=%u frames=%u result=%d enabled=%u\n", presentId,
         status.framesPresented, static_cast<int>(status.frameGenResult), status.isFrameGenEnabled);
 }
@@ -1118,7 +1153,7 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
         throw ipc::Error(ipc::Status::ProtocolError, present, "XeFG proxy Present");
     }
     ++s.presents;
-    if (s.log) fprintf(s.log,
+    s.detail(
         "event=xefg_frame present_id=%u reset=%d shot_cut=%d discontinuity=%d repeat=%d shared_mv=%d "
         "guide=%ux%u mv_scale=%.4f,%.4f render=%ux%u fence=%llu\n",
         presentId, reset ? 1 : 0, original.shotCut || flow.shotCut ? 1 : 0, original.discontinuity ? 1 : 0,
@@ -1126,6 +1161,14 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
         input.mvScaleX, input.mvScaleY, s.session.width, s.session.height,
         static_cast<unsigned long long>(fence));
     log_present_status(presentId);
+    if (s.summarize()) {
+        if (!s.summaryStartNs) s.summaryStartNs = now;
+        ++s.summaryFrames;
+        s.summaryResets += reset;
+        s.summaryDiscontinuities += original.discontinuity;
+        s.summaryShared += shared;
+        s.report_frames(now);
+    }
     UINT count{};
     (void)s.proxy->GetLastPresentCount(&count);
     return count ? count : static_cast<UINT>(s.presents);

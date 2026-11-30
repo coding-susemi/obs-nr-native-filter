@@ -454,7 +454,7 @@ void frames(Feed& f)
                 fprintf(f.log, "event=xefg_unavailable_fallback_1x\n");
                 break;
             }
-            auto owner = std::make_unique<XeFgPresenter>(gpu, f.view, f.log);
+            auto owner = std::make_unique<XeFgPresenter>(gpu, f.view, f.log, &f.trace);
             if (!owner->open(std::move(xefgRuntime))) {
                 fprintf(f.log, "event=xefg_init_failed_fallback_fault\n");
                 check(E_FAIL, "XeFG initialization failed");
@@ -766,10 +766,12 @@ void frames(Feed& f)
             original.color = gpu.input[index].Get();
             original.index = index;
             original.multiplier = p.telemetry.multiplier;
-            // No admitted pair means there is no previous original to
-            // interpolate from (first frame, stage busy, or a dropped pair),
-            // so XeFG must not reuse a history that does not belong to it.
-            original.discontinuity = p.discontinuity || !p.ticket.has_value();
+            // XeFG synthesizes inside Present, not in our synthetic slots.
+            // A missing cadence plan or a missed synthetic cutoff does not
+            // invalidate the original that actually reached the provider.
+            const auto& presented = history.anchor();
+            original.discontinuity = p.discontinuity || !presented ||
+                presented->frame.generation != a.generation || presented->frame.serial != a.serial;
             original.shotCut = p.telemetry.shotCut;
             original.repeat = p.repeat;
             original.flow = imported[index];
@@ -914,7 +916,7 @@ void frames(Feed& f)
         const auto lockedPeriod = interpolate ? cadence.observe(timestamp,
             live ? cadence_max_interval_live_ns : cadence_max_interval_legacy_ns) : 0;
         if (lockedPeriod && lockedPeriod != lastLockedPeriod) {
-            trace_event(f, "event=cadence_locked period_ns=%llu repairing=%d\n",
+            trace(f, "event=cadence_locked period_ns=%llu repairing=%d\n",
                 static_cast<unsigned long long>(lockedPeriod), repairing ? 1 : 0);
         }
         lastLockedPeriod = lockedPeriod;

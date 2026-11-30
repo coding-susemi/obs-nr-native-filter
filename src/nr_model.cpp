@@ -974,6 +974,7 @@ struct Processor::Impl {
     const Config config;
     const uint64_t instance;
     std::thread::id worker;
+    std::optional<PixelFormat> admittedColorFormat;
     std::shared_ptr<SdkSession> session; // Exactly one explicit owner lease.
     std::shared_ptr<Driver> driver;
     std::shared_ptr<runtime::Module> module;
@@ -1422,10 +1423,13 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     if(producerCode)return fail(producerCode);
     job->qaTiming[1]=t?t->producerEnd:stamp();
     auto* device=p.context->device();
-    const auto plan=color_plan(d,job->exposure,
-        typed(device,interop::source_format(d.format),false) &&
-        typed(device,DXGI_FORMAT_R16G16B16A16_FLOAT,true) &&
-        typed(device,interop::canonical_format(d.format),true));
+    if(p.admittedColorFormat!=d.format) {
+        if(!typed(device,interop::source_format(d.format),false) ||
+           !typed(device,DXGI_FORMAT_R16G16B16A16_FLOAT,true) ||
+           !typed(device,interop::canonical_format(d.format),true)) return fail(0xe006);
+        p.admittedColorFormat=d.format;
+    }
+    const auto plan=color_plan(d,job->exposure,true);
     if(!plan) return fail(0xe006);
     if(p.prewarmStarted) {
         job->prewarmAdopted=job->fault==Fault::None && p.adopt_prewarm(work.job);
@@ -1581,6 +1585,9 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
         appliedPerf.store(static_cast<uint32_t>(p.guides->perf_level()));appliedGrid.store(p.guides->grid_size());appliedHint.store(p.guides->hint_grid_size());
     if(previous) job->guideReferenceKey.emplace(previous->key);
     p.pendingGuide.emplace(work.job.key);
+    // The guide conversion feeds this job's inputs; waiting here keeps the
+    // arrival-to-done window on the GPU critical path instead of leaving the
+    // next frame's settle to stall on an unfinished guide.
     checked(p.context->queue()->Wait(guide->complete.fence,guide->complete.value),"native guide queue dependency");
     const int64_t tGuide1=stamp();
     if(t)t->guideDone=tGuide1;

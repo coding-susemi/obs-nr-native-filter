@@ -11,6 +11,8 @@
 #include <optional>
 
 namespace nr::fg::vfg {
+struct TraceSink;
+
 struct XeFgFrameInput {
     bool shotCut{};
     bool discontinuity{};
@@ -75,7 +77,7 @@ class XeFgPresenter final : public IFgBackend {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    XeFgPresenter(Gpu&, Session&, FILE* log);
+    XeFgPresenter(Gpu&, Session&, FILE* log, TraceSink* trace = nullptr);
     ~XeFgPresenter() override;
     XeFgPresenter(const XeFgPresenter&) = delete;
     XeFgPresenter& operator=(const XeFgPresenter&) = delete;
