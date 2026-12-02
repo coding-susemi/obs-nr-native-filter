@@ -35,7 +35,7 @@ struct JitterTiming {
 };
 constexpr JitterTiming jitter60{frame60Ns,9'000'000,24'000'000,12.5,20.0,true,"9ms/24ms"};
 constexpr JitterTiming jitter120{frame120Ns,8'333'333,16'666'667,12.5,10.0,false,"8.33ms/16.67ms"};
-const fs::path install=L"C:/Program Files/obs-studio/bin/64bit";
+const fs::path install=NR_TEST_OBS_DIR;
 void expect(bool ok,const char* message) { if(!ok)throw std::runtime_error(message); }
 void check(HRESULT hr) { if(FAILED(hr))throw interop::HResultError(hr,"pipeline test hardware"); }
 std::vector<std::byte> shader(const fs::path& path) {

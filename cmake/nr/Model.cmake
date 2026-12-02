@@ -36,6 +36,7 @@ add_executable(nr_model_pipeline_tests "${CMAKE_CURRENT_LIST_DIR}/../../tools/te
   "${CMAKE_CURRENT_LIST_DIR}/../../src/obs_native_output.cpp")
 target_link_libraries(nr_model_pipeline_tests PRIVATE nr_model nr_lifecycle OBS::libobs)
 target_compile_options(nr_model_pipeline_tests PRIVATE /W4 /WX /permissive-)
+target_compile_definitions(nr_model_pipeline_tests PRIVATE "NR_TEST_OBS_DIR=\"$<TARGET_FILE_DIR:OBS::libobs>\"")
 add_dependencies(nr_model_pipeline_tests nr_color_shaders nr_obs_analysis_shader)
 add_test(NAME nr_model_pipeline COMMAND nr_model_pipeline_tests)
 set_tests_properties(nr_model_pipeline PROPERTIES TIMEOUT 120 RESOURCE_LOCK nr_gpu

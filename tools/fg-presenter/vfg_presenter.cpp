@@ -805,8 +805,9 @@ void frames(Feed& f)
         return true;
     };
     const auto log_dedup = [&] {
-        trace(f, "[content-dedup] mode=%u samples=%llu repeat=%llu decimated=%llu content_fps=%.3f half_locked=%d\n",
-            static_cast<unsigned>(lastMode), dedupSamples, repeats, decimated, contentFps, int(halfRate.first.has_value()));
+        trace(f, "[content-dedup] mode=%u samples=%llu repeat=%llu decimated=%llu content_fps=%.3f half_locked=%d flow_unavailable=%llu\n",
+            static_cast<unsigned>(lastMode), dedupSamples, repeats, decimated, contentFps, int(halfRate.first.has_value()),
+            flowUnavailable);
     };
     const auto admit = [&] {
         const auto b = incoming->copy.frame;

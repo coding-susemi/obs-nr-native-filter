@@ -47,7 +47,7 @@ std::wstring secondary_monitor_id()
     return found;
 }
 
-enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120 };
+enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup };
 
 void wait_initialized(const std::wstring& logPath, Controller& controller)
 {
@@ -68,6 +68,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const std::wstring& monitorId, uint32_t cadence = 0, Quality quality = Quality::Medium, Fixture fixture = Fixture::Standard)
 {
     const bool hotfix = fixture == Fixture::Hotfix, wiring = fixture == Fixture::PacingAdaptive;
+    const bool nrDedup = fixture == Fixture::NrAutoDedup;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
@@ -91,7 +92,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     DXGI_ADAPTER_DESC desc{};
     expect(SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)), "adapter");
 
-    ipc::Shape shape{hotfix ? 2560u : wiring || split || scheduler ? 1280u : 1920u, hotfix ? 1440u : wiring || split || scheduler ? 720u : 1080u,
+    ipc::Shape shape{hotfix ? 2560u : wiring || split || scheduler || nrDedup ? 1280u : 1920u,
+        hotfix ? 1440u : wiring || split || scheduler || nrDedup ? 720u : 1080u,
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     shape.splitCompare = split;
     D3D11_TEXTURE2D_DESC td{};
@@ -112,6 +114,11 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     opts.multiplier = mult;
     opts.quality = quality;
     opts.monitorId = monitorId;
+    if (nrDedup) {
+        opts.transportIntervalNs = 16'666'667;
+        opts.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+        opts.hideFromCapture = 1;
+    }
     if (scheduler) { opts.lowLatency = 0; opts.transportIntervalNs = 1'000'000'000 / transportHz; }
     opts.pacingRepair = wiring;
     opts.adaptiveFg = wiring;
@@ -129,7 +136,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 
     const DWORD waitHandshake = WaitForSingleObject(producer.control_event(), 10000);
     expect(waitHandshake == WAIT_OBJECT_0 && producer.status() == ipc::Status::Ok, "IPC handshake ready");
-    if (parity) wait_initialized(logPath, controller);
+    if (parity || nrDedup) wait_initialized(logPath, controller);
 
     std::vector<uint32_t> row(shape.width * 64, 0xFF2080FFu);
     std::vector<uint32_t> background;
@@ -180,10 +187,24 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
             const D3D11_BOX box{x, 200, 0, x + 64, 264, 1};
             ctx->UpdateSubresource(tex.Get(), 0, &box, row.data(), 64 * 4, 0);
         }
+        if (nrDedup && repeat) {
+            // Deliberately change a visible patch so pixel compare cannot
+            // replace the assertion that the presenter honors NR provenance.
+            const D3D11_BOX drift{1100, 350, 0, 1164, 414, 1};
+            ctx->UpdateSubresource(tex.Get(), 0, &drift, row.data(), 64 * 4, 0);
+        } else if (nrDedup && f) {
+            const D3D11_BOX drift{1100, 350, 0, 1164, 414, 1};
+            ctx->UpdateSubresource(tex.Get(), 0, &drift, background.data(), 64 * 4, 0);
+        }
         last = unique;
         const auto now = clock_ns();
-        const auto pub = producer.publish(tex.Get(), ts, now, !hotfix && !wiring && !parity && cadence && f == 48,
-            cadence ? ts : 0, split ? tex.Get() : nullptr, 50);
+        ipc::FlowBundle flow{};
+        if (nrDedup) {
+            flow.pair.owner = repeat ? ipc::FlowOwner::NrOwned : ipc::FlowOwner::ConsumerFallback;
+            flow.pair.provenance = repeat ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Unknown;
+        }
+        const auto pub = producer.publish(tex.Get(), ts, now, !hotfix && !wiring && !parity && !nrDedup && cadence && f == 48,
+            cadence ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
         expect(pub == ipc::Status::Ok || pub == ipc::Status::Dropped, "publish");
         if (pub == ipc::Status::Ok) {
             ++accepted;
@@ -191,7 +212,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         }
         if (!cadence && !parity) Sleep(16);
     }
-    if (parity) Sleep(300);
+    if (parity || nrDedup) Sleep(300);
 
     controller.stop();
     Sleep(100);
@@ -210,6 +231,20 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (nrDedup) {
+        const auto position = content.rfind("[content-dedup]");
+        expect(position != std::string::npos, "missing presenter content-rate summary");
+        const auto summary = content.substr(position, content.find('\n', position) - position);
+        const auto at = summary.find("content_fps=");
+        expect(at != std::string::npos && summary.find("mode=1 ") != std::string::npos &&
+            summary.find("flow_unavailable=0") != std::string::npos, "Auto dedup without unavailable-flow ticks");
+        const auto fps = std::stod(summary.substr(at + 12));
+        const auto repeats = events("event=repeat_input ");
+        expect(fps >= cadence - 1.5 && fps <= cadence + 1.5 && repeats >= repeated * 9 / 10 &&
+            origCount > 15, "the presenter must count unique content rather than 60 transport FPS");
+        std::printf("PASS VFG NR Auto target=%u %s\n", cadence, summary.c_str());
+        return;
+    }
     if (parity) {
         // 4x keeps one pair in flight so its ~4.2 ms subframe windows are not
         // queued behind a second pair's staging/enqueue; 2x keeps both banks.
@@ -341,13 +376,14 @@ int wmain(int argc, wchar_t** argv)
         const bool parity = argc >= 4 && std::wstring_view(argv[3]) == L"--parity";
         const bool batch = argc == 4 && std::wstring_view(argv[3]) == L"--batch-capacity-2";
         const bool hz120 = argc == 4 && std::wstring_view(argv[3]) == L"--120fps-2x";
+        const bool nrDedup = argc == 4 && std::wstring_view(argv[3]) == L"--nr-auto-dedup";
 #ifdef OBS_NR_VFG_QA_ACTION
         constexpr bool allowPrimary = false;
 #else
         const bool allowPrimary = (argc == 4 && std::wstring_view(argv[3]) == L"--allow-primary") ||
             (parity && argc == 5 && std::wstring_view(argv[4]) == L"--allow-primary");
 #endif
-        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 ||
+        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup ||
             (parity && (argc == 4 || allowPrimary)) || (allowPrimary && argc == 4),
             "usage: vfg_native_smoke_tests <presenter.exe> <log_dir> [--cadence|--pacing-adaptive|--split-telemetry|--1440p-4x|--1440p-4x-high|--parity [--allow-primary]|--allow-primary]");
         const std::wstring presenter = argv[1];
@@ -356,6 +392,13 @@ int wmain(int argc, wchar_t** argv)
         expect(allowPrimary || !monId.empty(), "no active secondary display");
         expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", monId.empty() ? nullptr : monId.c_str()) != FALSE,
             "set QA monitor override");
+        if (nrDedup) {
+            std::filesystem::create_directories(logDir);
+            for (const auto fps : {30u, 40u})
+                run_multiplier(2, presenter, (logDir / (L"nr-auto-" + std::to_wstring(fps) + L".log")).wstring(),
+                    monId, fps, Quality::Medium, Fixture::NrAutoDedup);
+            return 0;
+        }
         if (batch || hz120) {
             std::filesystem::create_directories(logDir);
             run_multiplier(2, presenter, (logDir / (batch ? L"batch-capacity-2.log" : L"120fps-2x.log")).wstring(),

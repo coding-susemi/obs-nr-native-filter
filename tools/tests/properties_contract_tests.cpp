@@ -125,8 +125,8 @@ void locale_keys()
 void model_b_controls(const std::shared_ptr<const nr::Settings>& initial)
 {
     auto* data=obs_data_create();defaults(data);
-    expect(!obs_data_get_bool(data,"nr_perf_model") && !obs_data_get_bool(data,"nr_dedup_reuse"),
-        "performance model and dedup reuse default off");
+    expect(!obs_data_get_bool(data,"nr_perf_model") && obs_data_get_bool(data,"nr_dedup_reuse"),
+        "performance model remains opt-in and exact reuse defaults on");
     obs_data_set_bool(data,"nr_perf_model",true);obs_data_set_bool(data,"nr_dedup_reuse",true);
     const auto decoded=decode(data,default_runtime,initial->runtimePath);
     expect(decoded.reason.empty() && decoded.perfModel && decoded.dedupReuse,"performance model decode");
@@ -332,9 +332,12 @@ void multipass_controls(const std::shared_ptr<const nr::Settings>& initial)
     {
         auto* sdata=obs_data_create();defaults(sdata);
         const auto def=decode(sdata,default_runtime,initial->runtimePath);
-        expect(def.reason.empty() && def.stabilize.temporalStrength==0.45f &&
-            def.stabilize.holdStrength==0.45f && def.stabilize.holdTolerance==0.02f,
-            "anti-flicker defaults");
+        expect(def.reason.empty() && def.stabilize.temporalStrength==0.15f &&
+            def.stabilize.holdStrength==0.0f && def.stabilize.holdTolerance==0.015f && def.dedupReuse,
+            "fresh settings use light temporal stability and exact reuse without static hold");
+        obs_data_set_bool(sdata,"nr_hold_enabled",true);
+        expect(decode(sdata,default_runtime,initial->runtimePath).stabilize.holdStrength==0.25f,
+            "enabling hold without an override uses the safe default");
         obs_data_set_bool(sdata,"nr_hold_enabled",false);
         obs_data_set_double(sdata,"nr_temporal_stability",0.0);
         const auto off=decode(sdata,default_runtime,initial->runtimePath);

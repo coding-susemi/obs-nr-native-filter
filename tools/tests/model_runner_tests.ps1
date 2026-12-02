@@ -57,7 +57,7 @@ function global:Test-Path {
     Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
 }
 try{
-    & '@RUNNER@' -Scenario native-model -Evidence '@EVIDENCE@' -HostRoot '@ROOT@' -Runtime '@RUNTIME@'
+    & '@RUNNER@' -Scenario native-model -Evidence '@EVIDENCE@' -HostRoot '@ROOT@' -Runtime '@RUNTIME@' -PreflightRuntimeCopy ([string]$env:NR_TEST_QA_RUNTIME_DLL)
     throw 'native build probe reached host'
 }catch{
     if($_.Exception.Message -ne 'NR_QA_BUILD_MISSING: @MISSING@'){throw}

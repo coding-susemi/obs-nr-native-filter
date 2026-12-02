@@ -18,7 +18,7 @@ struct ObsUpscaleDlss;
 // whenever susemi_nr_filter is active on the captured source chain; only a
 // genuine consumer fallback (no NR, disabled, or unable to process) may run
 // the local D3D11 NVOF session.
-enum class SrFlowMode : uint32_t { LocalFallback = 0, UseShared = 1, ForbidLocal = 2 };
+enum class SrFlowMode : uint32_t { LocalFallback = 0, UseShared = 1, ForbidLocal = 2, HoldDedup = 3 };
 
 struct SrFlowInput {
     bool nrPresent = false;  // susemi_nr_filter found on the parent's filter chain
@@ -38,6 +38,8 @@ inline SrFlowMode sr_flow_mode(const SrFlowInput& input) noexcept
         return SrFlowMode::ForbidLocal; // NR owns the chain but has no displayed provenance yet
     switch (input.owner) {
     case nr::FlowOwnerPolicy::NrOwned:
+        if (input.provenance == nr::FlowProvenance::DedupReused)
+            return SrFlowMode::HoldDedup;
         return input.provenance == nr::FlowProvenance::Valid && input.pairAvailable
             ? SrFlowMode::UseShared : SrFlowMode::ForbidLocal;
     case nr::FlowOwnerPolicy::ConsumerFallback:
@@ -70,6 +72,7 @@ inline SrMotionScale sr_motion_scale(uint32_t guideWidth, uint32_t guideHeight, 
 
 struct SrFlowCounters {
     uint64_t frames = 0, ofaExec = 0, sharedHits = 0, sharedFallbacks = 0, localFallback = 0, sharedMisses = 0;
+    uint64_t dedupHolds = 0, ngxResets = 0;
 
     void observe(SrFlowMode mode, bool executedOfa) noexcept
     {
@@ -79,6 +82,7 @@ struct SrFlowCounters {
         case SrFlowMode::UseShared: ++sharedHits; break;
         case SrFlowMode::ForbidLocal: ++sharedFallbacks; break;
         case SrFlowMode::LocalFallback: ++localFallback; break;
+        case SrFlowMode::HoldDedup: ++dedupHolds; break;
         }
     }
 };
@@ -107,6 +111,7 @@ struct ObsUpscaleDlssStats {
     uint64_t sharedMvFallbacks = 0; // sr_shared_mv_fallbacks: NR-owned without usable shared MV
     uint64_t sharedMvMisses = 0;    // displayed pair was Valid but the ring slot was gone
     uint64_t localFallback = 0;     // ConsumerFallback frames that ran local OFA
+    uint64_t dedupHolds = 0, ngxResets = 0;
     uint64_t presentTick = 0, capturedTick = 0;
     bool upscaled = false, temporal = false, ngxActive = false;
 };

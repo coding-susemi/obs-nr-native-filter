@@ -25,6 +25,8 @@ std::filesystem::path utf8_path(const std::string& value)
 {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(value.data()),value.size()));
 }
+static constexpr double defaultTemporalStability=0.15, defaultHoldStrength=0.25, defaultHoldTolerance=0.015;
+
 void defaults(obs_data_t* data)
 {
     const auto tuning=core_default_tuning();
@@ -35,7 +37,7 @@ void defaults(obs_data_t* data)
     obs_data_set_default_int(data,"nr_passes",1);
     obs_data_set_default_int(data,"nr_work_scale",100);
     obs_data_set_default_bool(data,"nr_perf_model",false);
-    obs_data_set_default_bool(data,"nr_dedup_reuse",false);
+    obs_data_set_default_bool(data,"nr_dedup_reuse",true);
     obs_data_set_default_int(data,"nr_preset",tuning.preset);
     obs_data_set_default_int(data,"nr_style",tuning.style);
     obs_data_set_default_double(data,"nr_intensity",tuning.intensity);
@@ -53,10 +55,10 @@ void defaults(obs_data_t* data)
     obs_data_set_default_double(data,"nr_pass2_local_tone",0);
     obs_data_set_default_double(data,"nr_pass2_skin_structure",tuning.skinStructure);
     obs_data_set_default_bool(data,"nr_pass2_auto_mask",tuning.autoMask);
-    obs_data_set_default_double(data,"nr_temporal_stability",0.45);
-    obs_data_set_default_bool(data,"nr_hold_enabled",true);
-    obs_data_set_default_double(data,"nr_hold_strength",0.45);
-    obs_data_set_default_double(data,"nr_hold_tolerance",0.020);
+    obs_data_set_default_double(data,"nr_temporal_stability",defaultTemporalStability);
+    obs_data_set_default_bool(data,"nr_hold_enabled",false);
+    obs_data_set_default_double(data,"nr_hold_strength",defaultHoldStrength);
+    obs_data_set_default_double(data,"nr_hold_tolerance",defaultHoldTolerance);
     obs_data_set_default_int(data,"nr_motion_mode",0);
     obs_data_set_default_int(data,"nr_quick_preset",0);
     obs_data_set_default_int(data,"nr_fps_overlay",0);
@@ -101,12 +103,12 @@ static Values read(obs_data_t* data)
     if(passesValid)v.passes=static_cast<uint32_t>(passes);
     if(scaleValid)v.workScale=static_cast<uint32_t>(scale);
     const double temporal=obs_data_has_user_value(data,"nr_temporal_stability") || obs_data_has_default_value(data,"nr_temporal_stability")?
-        obs_data_get_double(data,"nr_temporal_stability"):0.0;
+        obs_data_get_double(data,"nr_temporal_stability"):defaultTemporalStability;
     const bool holdOn=obs_data_get_bool(data,"nr_hold_enabled");
     const double holdStrength=obs_data_has_user_value(data,"nr_hold_strength") || obs_data_has_default_value(data,"nr_hold_strength")?
-        obs_data_get_double(data,"nr_hold_strength"):0.80;
+        obs_data_get_double(data,"nr_hold_strength"):defaultHoldStrength;
     const double holdTolerance=obs_data_has_user_value(data,"nr_hold_tolerance") || obs_data_has_default_value(data,"nr_hold_tolerance")?
-        obs_data_get_double(data,"nr_hold_tolerance"):0.020;
+        obs_data_get_double(data,"nr_hold_tolerance"):defaultHoldTolerance;
     const auto motionMode=obs_data_has_user_value(data,"nr_motion_mode") || obs_data_has_default_value(data,"nr_motion_mode")?
         obs_data_get_int(data,"nr_motion_mode"):0;
     const bool stabValid=within(temporal,0,1) && within(holdStrength,0.1,1) && within(holdTolerance,0.005,0.10) &&
@@ -120,7 +122,8 @@ static Values read(obs_data_t* data)
     else if(!passesValid)v.reason="invalidPasses";
     else if(!scaleValid)v.reason="invalidWorkScale";
     v.perfModel=obs_data_get_bool(data,"nr_perf_model");
-    v.dedupReuse=obs_data_get_bool(data,"nr_dedup_reuse");
+    v.dedupReuse=!(obs_data_has_user_value(data,"nr_dedup_reuse") ||
+        obs_data_has_default_value(data,"nr_dedup_reuse")) || obs_data_get_bool(data,"nr_dedup_reuse");
     return v;
 }
 Values decode(obs_data_t* data,const std::string& admittedText,const std::string& immutableRuntime)
@@ -233,12 +236,12 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
             obs_data_set_double(data,"nr_local_tone",0.0);
             obs_data_set_double(data,"nr_skin_structure",-1.0);
             obs_data_set_bool(data,"nr_auto_mask",true);
-            obs_data_set_double(data,"nr_temporal_stability",0.45);
-            obs_data_set_bool(data,"nr_hold_enabled",true);
-            obs_data_set_double(data,"nr_hold_strength",preset==1?0.80:0.45);
-            obs_data_set_double(data,"nr_hold_tolerance",0.020);
+            obs_data_set_double(data,"nr_temporal_stability",defaultTemporalStability);
+            obs_data_set_bool(data,"nr_hold_enabled",false);
+            obs_data_set_double(data,"nr_hold_strength",defaultHoldStrength);
+            obs_data_set_double(data,"nr_hold_tolerance",defaultHoldTolerance);
             obs_data_set_bool(data,"nr_perf_model",preset==1);
-            obs_data_set_bool(data,"nr_dedup_reuse",preset==1);
+            obs_data_set_bool(data,"nr_dedup_reuse",true);
             if(preset==1) {
                 obs_data_set_int(data,"nr_passes",1);
                 obs_data_set_int(data,"nr_work_scale",100);

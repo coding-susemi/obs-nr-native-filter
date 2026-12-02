@@ -787,9 +787,9 @@ struct Session {
         return true;
     }
 
-    bool run(const Capture& frame)
+    bool run(const Capture& frame, UINT64& heldFrom)
     {
-        if (!wait(transfer.Get(), frame.fence)) {
+        if (frame.fence && !wait(transfer.Get(), frame.fence)) {
             unresolved = true;
             return false;
         }
@@ -803,6 +803,19 @@ struct Session {
         bool reset = frame.epoch != previous.epoch || frame.time <= previous.time ||
                      frame.interval != previous.interval || frame.time - previous.time > cadenceLimit ||
                      frame.flow.reset;
+        if (frame.flow.mode == SrFlowMode::HoldDedup) {
+            if (!reset && previous.flow.displayedTick == frame.flow.previousDisplayedTick &&
+                previous.flow.sourceInstanceId == frame.flow.sourceInstanceId &&
+                previous.flow.resourceGeneration == frame.flow.resourceGeneration) {
+                // Keep both color slots and NGX history untouched. The next
+                // unique frame's shared pair names this duplicate display tick.
+                heldFrom = previous.time;
+                previous.time = frame.time;
+                previous.flow.displayedTick = frame.flow.displayedTick;
+                counters.observe(SrFlowMode::HoldDedup, false);
+            }
+            return true; // No usable history: keep the spatial fallback for this tick.
+        }
         auto& color = colors[nextColor];
         auto& prior = colors[nextColor ^ 1u];
         unresolved = true;
@@ -832,6 +845,7 @@ struct Session {
         bool executedOfa = false;
         switch (mode) {
         case SrFlowMode::UseShared:
+        case SrFlowMode::HoldDedup: // handled before any GPU work above
             break;
         case SrFlowMode::ForbidLocal:
             reset = true;
@@ -888,7 +902,11 @@ struct Session {
         if (!previous.epoch)
             blog(LOG_INFO, "obs-nr-upscale: first NGX SR evaluation completed on GPU");
         previous = {frame.epoch, frame.fence, frame.time, frame.interval};
+        previous.flow.displayedTick = frame.flow.displayedTick;
+        previous.flow.sourceInstanceId = frame.flow.sourceInstanceId;
+        previous.flow.resourceGeneration = frame.flow.resourceGeneration;
         nextColor ^= 1u;
+        counters.ngxResets += reset;
         counters.observe(mode, executedOfa);
         return true;
     }
@@ -988,7 +1006,8 @@ struct ObsUpscaleDlss {
     UINT64 renderTick = 0, renderInterval = 0, acceptedTick = 0;
     bool renderTemporal = false;
     std::atomic<uint64_t> statFrames{0}, statOfaExec{0}, statSharedHits{0}, statSharedFallbacks{0},
-        statSharedMisses{0}, statLocalFallback{0}, statPresentTick{0}, statCapturedTick{0};
+        statSharedMisses{0}, statLocalFallback{0}, statDedupHolds{0}, statNgxResets{0},
+        statPresentTick{0}, statCapturedTick{0};
     std::atomic<bool> statUpscaled{false}, statTemporal{false}, statNgxActive{false};
 
     std::mutex mutex;
@@ -1002,6 +1021,7 @@ struct ObsUpscaleDlss {
     UINT64 sessionId = 0, access = 0;
     Phase phase = Phase::Empty;
     Capture job{};
+    UINT64 jobHeldFrom = 0;
 
 #ifdef OBS_NR_VFG_QA_ACTION
     bool qa_fresh(const Capture& frame, UINT64 now) const noexcept
@@ -1097,15 +1117,17 @@ struct ObsUpscaleDlss {
                 phase = Phase::Running;
                 lock.unlock();
                 bool done = false;
+                UINT64 heldFrom = 0;
                 try {
-                    done = session->run(frame);
+                    done = session->run(frame, heldFrom);
                 } catch (const std::exception& error) {
                     blog(LOG_INFO, "obs-nr-upscale: using spatial upscale: %s", error.what());
                 } catch (...) {
                     blog(LOG_WARNING, "obs-nr-upscale: unexpected NGX SR evaluation failure");
                 }
 #ifdef OBS_NR_VFG_QA_ACTION
-                if (done && qa_pacing_stall() && ++qaEvaluations % 24u == 0) {
+                if (done && frame.flow.mode != SrFlowMode::HoldDedup &&
+                    qa_pacing_stall() && ++qaEvaluations % 24u == 0) {
                     blog(LOG_INFO, "obs-nr-upscale [qa]: delaying SR completion for 110 ms");
                     std::this_thread::sleep_for(std::chrono::milliseconds(110));
                 }
@@ -1119,7 +1141,10 @@ struct ObsUpscaleDlss {
                     statSharedFallbacks.store(stats.sharedFallbacks, std::memory_order_relaxed);
                     statSharedMisses.store(stats.sharedMisses, std::memory_order_relaxed);
                     statLocalFallback.store(stats.localFallback, std::memory_order_relaxed);
-                    phase = Phase::Complete;
+                    statDedupHolds.store(stats.dedupHolds, std::memory_order_relaxed);
+                    statNgxResets.store(stats.ngxResets, std::memory_order_relaxed);
+                    jobHeldFrom = heldFrom;
+                    phase = frame.flow.mode == SrFlowMode::HoldDedup && !heldFrom ? Phase::Ready : Phase::Complete;
                 } else {
                     // A failed evaluation with a known fence can be retired
                     // normally. A rejected graphics Signal uses Poisoned.
@@ -1313,26 +1338,35 @@ gs_texture_t* obs_upscale_dlss_render(ObsUpscaleDlss* backend, gs_texture_t* sdr
                 b.displayed = {};
                 return nullptr;
             }
-            if (use) {
+            // A hold may only retag the predecessor texture that was actually
+            // presented. Never resurrect a completion that missed its tick.
+            if (b.jobHeldFrom && !b.matches(b.displayed, b.jobHeldFrom))
+                use = false;
+            const bool copyOutput = use && !b.jobHeldFrom;
+            if (copyOutput) {
                 auto* target = static_cast<ID3D11Texture2D*>(gs_texture_get_obj(b.presentation));
                 if (!target)
                     return nullptr;
                 b.graphics->CopyResource(target, b.output11.Get());
+            }
+            if (use)
                 b.displayed = b.job;
+            const bool captureInput = !flow || flow->mode != SrFlowMode::HoldDedup;
+            if (captureInput)
+                b.graphics->CopyResource(b.input11.Get(), source);
+            if (copyOutput || captureInput) {
+                // Cover both shared textures, also if retirement is the next
+                // worker action. A metadata-only tick needs no GPU submission.
+                if (FAILED(b.graphics->Signal(b.transfer11.Get(), ++b.access))) {
+                    b.phase = Phase::Poisoned;
+                    b.wake.notify_one();
+                    b.displayed = {};
+                    return nullptr;
+                }
+                b.graphics->Flush();
             }
-            b.graphics->CopyResource(b.input11.Get(), source);
-            // One fence after both the last possible SR output read and the
-            // next input write. The worker may touch either resource only
-            // after this value completes, including during retirement.
-            if (FAILED(b.graphics->Signal(b.transfer11.Get(), ++b.access))) {
-                b.phase = Phase::Poisoned;
-                b.wake.notify_one();
-                b.displayed = {};
-                return nullptr;
-            }
-            b.graphics->Flush();
             b.acceptedTick = now;
-            b.job = {b.epoch.load(std::memory_order_relaxed), b.access, now, interval};
+            b.job = {b.epoch.load(std::memory_order_relaxed), captureInput ? b.access : 0, now, interval};
             b.job.flow = flow ? *flow : ObsUpscaleFlowRequest{};
             b.phase = Phase::Captured;
             b.wake.notify_one();
@@ -1368,6 +1402,8 @@ bool obs_upscale_dlss_stats(const ObsUpscaleDlss* backend, ObsUpscaleDlssStats* 
     out->sharedMvFallbacks = backend->statSharedFallbacks.load(std::memory_order_relaxed);
     out->sharedMvMisses = backend->statSharedMisses.load(std::memory_order_relaxed);
     out->localFallback = backend->statLocalFallback.load(std::memory_order_relaxed);
+    out->dedupHolds = backend->statDedupHolds.load(std::memory_order_relaxed);
+    out->ngxResets = backend->statNgxResets.load(std::memory_order_relaxed);
     out->presentTick = backend->statPresentTick.load(std::memory_order_relaxed);
     out->capturedTick = backend->statCapturedTick.load(std::memory_order_relaxed);
     out->upscaled = backend->statUpscaled.load(std::memory_order_relaxed);

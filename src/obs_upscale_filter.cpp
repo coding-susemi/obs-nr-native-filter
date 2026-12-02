@@ -206,7 +206,8 @@ Filter* create(obs_data_t* settings, obs_source_t* source)
     // same read-only telemetry seam on the source that owns this draw.
     proc_handler_add(obs_source_get_proc_handler(source),
         "void sr_flow_snapshot(out int ofa_exec, out int shared_hits, out int shared_fallbacks, "
-        "out int shared_misses, out int local_fallback, out int present_tick, out int captured_tick, "
+        "out int shared_misses, out int local_fallback, out int dedup_holds, out int ngx_resets, "
+        "out int present_tick, out int captured_tick, "
         "out bool upscaled, out bool temporal, out bool ngx_active)",
         sr_snapshot, f);
     return f;
@@ -467,6 +468,8 @@ static void sr_snapshot(void* data, calldata_t* params)
     calldata_set_int(params, "shared_fallbacks", static_cast<int64_t>(stats.sharedMvFallbacks));
     calldata_set_int(params, "shared_misses", static_cast<int64_t>(stats.sharedMvMisses));
     calldata_set_int(params, "local_fallback", static_cast<int64_t>(stats.localFallback));
+    calldata_set_int(params, "dedup_holds", static_cast<int64_t>(stats.dedupHolds));
+    calldata_set_int(params, "ngx_resets", static_cast<int64_t>(stats.ngxResets));
     calldata_set_int(params, "present_tick", static_cast<int64_t>(stats.presentTick));
     calldata_set_int(params, "captured_tick", static_cast<int64_t>(stats.capturedTick));
     calldata_set_bool(params, "upscaled", stats.upscaled);

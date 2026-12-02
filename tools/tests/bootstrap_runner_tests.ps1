@@ -216,6 +216,7 @@ if($Task14Only -or $Task14BaselineOnly) {
                 if($verifier){$Evidence=Join-Path $Evidence 'verifier'}
                 $HostRoot=Join-Path $Work $(if($verifier){'out/task-14-verifier/host'}else{'out/task-14/host'})
                 $Runtime='C:/Program Files/obs-studio/bin/64bit/nvngx_dlssnr.dll'
+                $PreflightRuntimeCopy=''
                 $LifecycleNative=$false;$LifecycleDiagnosticR4=$false;$CoreInitControl=$false
                 $OutputDigest='';$Size='';$PassCase='';$RetainedEvent=''
                 $Task14CandidateManifest='';$Task14CandidateSha256='';$Task14CandidateBuild=''
@@ -778,7 +779,7 @@ function global:Test-Path {
     Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
 }
 try {
-    & '@RUNNER@' -Scenario @SCENARIO@ -Evidence '@EVIDENCE@' -HostRoot '@ROOT@' -Runtime '@RUNTIME@'
+    & '@RUNNER@' -Scenario @SCENARIO@ -Evidence '@EVIDENCE@' -HostRoot '@ROOT@' -Runtime '@RUNTIME@' -PreflightRuntimeCopy ([string]$env:NR_TEST_QA_RUNTIME_DLL)
     throw 'Build guard reached native host'
 }catch{
     if($_.Exception.Message -ne 'NR_QA_BUILD_MISSING: @MISSING@'){throw}

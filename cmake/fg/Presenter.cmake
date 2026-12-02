@@ -459,6 +459,9 @@ set_tests_properties(vfg_session_controller PROPERTIES TIMEOUT 20)
 add_test(NAME vfg_session_controller_native COMMAND vfg_native_smoke_tests
   $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_session_controller_native" --split-telemetry)
 set_tests_properties(vfg_session_controller_native PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+add_test(NAME vfg_native_nr_auto_dedup COMMAND vfg_native_smoke_tests
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_native_nr_auto_dedup" --nr-auto-dedup)
+set_tests_properties(vfg_native_nr_auto_dedup PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
 
 add_executable(vfg_log_policy_tests tools/tests/vfg_log_policy_tests.cpp)
 target_compile_features(vfg_log_policy_tests PRIVATE cxx_std_20)

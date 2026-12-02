@@ -28,10 +28,13 @@ param(
     [string]$GhostAcceptedCalibrationSha256,
     [string]$GhostAcceptedControlsSha256,
     [string]$ForeignRoot,
-    [int]$ForeignPid = 0
+    [int]$ForeignPid = 0,
+    [string]$PreflightRuntimeCopy = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($PreflightRuntimeCopy -and ($Scenario -notin @('color-alpha','native-model','native-bootstrap','lifecycle') -or
+    $LifecycleNative -or $LifecycleDiagnosticR4 -or $CoreInitControl)) { throw 'NR_QA_PREFLIGHT_SCOPE' }
 if($PassCase -and ($Scenario -ne 'native-model' -or $CoreInitControl -or $Size -or
     ($OutputDigest -and $PassCase -notin @('scale50','odd50','quality1','quality2','align100','align50','hdr50','pair','churn')))){
     throw 'NR_QA_PASS_CASE_SCOPE'
@@ -364,7 +367,15 @@ if ($ForeignPid -or $ForeignRoot) { throw 'NR_QA_FOREIGN_PROCESS' }
 $spec = Get-Content (Join-Path $work 'provenance/inputs.spec.json') -Raw | ConvertFrom-Json
 if (!$spec.runtime.owner_selected) { throw 'NR_QA_RUNTIME_OWNER_REFUSED' }
 if ([IO.Path]::GetFullPath($Runtime) -ne [IO.Path]::GetFullPath($spec.runtime.path)) { throw 'NR_QA_RUNTIME_REFUSED' }
-if ((Get-FileHash -LiteralPath $Runtime -Algorithm SHA256).Hash.ToLowerInvariant() -ne $spec.runtime.sha256) { throw 'NR_QA_RUNTIME_CHANGED' }
+$preflightHashPath = $Runtime
+if ($PreflightRuntimeCopy) {
+    $preflightHashPath = [IO.Path]::GetFullPath($PreflightRuntimeCopy)
+    $liveTree = [IO.Path]::GetFullPath('C:/Program Files/obs-studio') + '\'
+    if ($preflightHashPath.StartsWith($liveTree, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'NR_QA_PREFLIGHT_REQUIRES_ISOLATED_COPY'
+    }
+}
+if ((Get-FileHash -LiteralPath $preflightHashPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $spec.runtime.sha256) { throw 'NR_QA_RUNTIME_CHANGED' }
 Assert-NoUnrelatedProcess
 $installed = 'C:/Program Files/obs-studio'
 $build = Join-Path $work 'out/build/windows-x64-debug/Debug'
@@ -419,6 +430,7 @@ if ($Scenario -in @('native-model','native-bootstrap','ghost-calibration','ghost
         if (!(Test-Path (Join-Path $shaderBuild $shader))) { throw ('NR_QA_BUILD_MISSING: ' + $shader) }
     }
 }
+if ($PreflightRuntimeCopy) { return }
 $sources = [Collections.Generic.List[object]]::new()
 if($CoreInitControl) {
     $coreManifest=Join-Path $task13Evidence 'codex-continuation-20261004/core-control-r6d-cpu/candidate-artifacts.json'

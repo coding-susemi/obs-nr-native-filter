@@ -125,8 +125,10 @@ void policy()
         "Valid without a leased pair must forbid local OFA");
     require(mode(true, true, true, true, owned, nr::FlowProvenance::HeldPrevious, false) == SrFlowMode::ForbidLocal,
         "HeldPrevious must forbid local OFA");
-    require(mode(true, true, true, true, owned, nr::FlowProvenance::DedupReused, false) == SrFlowMode::ForbidLocal,
-        "DedupReused must forbid local OFA");
+    require(mode(true, true, true, true, owned, nr::FlowProvenance::DedupReused, false) == SrFlowMode::HoldDedup,
+        "DedupReused must request a bit-exact SR hold without a flow pair");
+    require(mode(true, true, true, true, owned, nr::FlowProvenance::Valid, true) == SrFlowMode::UseShared,
+        "the unique tick after DedupReused must use the valid explicit pair");
     require(mode(true, true, true, true, owned, nr::FlowProvenance::Reset, false) == SrFlowMode::ForbidLocal,
         "Reset must forbid local OFA");
     require(mode(true, true, true, true, owned, nr::FlowProvenance::Discontinuity, false) == SrFlowMode::ForbidLocal,
@@ -529,7 +531,7 @@ std::string function_body(const std::string& source, const std::string& signatur
 }
 void mutex_discipline()
 {
-    const auto body = function_body(read_source(), "bool run(const Capture& frame)");
+    const auto body = function_body(read_source(), "bool run(const Capture& frame,");
     require(body.find("std::unique_lock lock(ngxMutex)") != std::string::npos,
         "Session::run must hold the NGX context through a releasable lock");
     require(body.find("std::lock_guard lock(ngxMutex)") == std::string::npos,

@@ -416,8 +416,8 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> nrDefaults(
             obs_get_source_defaults("susemi_nr_filter"), obs_data_release);
         expect(nrDefaults && !obs_data_get_bool(nrDefaults.get(), "nr_perf_model") &&
-            !obs_data_get_bool(nrDefaults.get(), "nr_dedup_reuse"),
-            "NR Model B and worker reuse stay opt-in by default");
+            obs_data_get_bool(nrDefaults.get(), "nr_dedup_reuse"),
+            "NR Model B stays opt-in while worker reuse defaults on");
         std::printf("PASS NR defaults: perf_model=%d dedup_reuse=%d (Model B opt-in)\n",
             obs_data_get_bool(nrDefaults.get(), "nr_perf_model") ? 1 : 0,
             obs_data_get_bool(nrDefaults.get(), "nr_dedup_reuse") ? 1 : 0);
