@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28...3.30)
-project(obs-nr-filter VERSION 0.3.3 LANGUAGES C CXX)
+project(obs-nr-filter VERSION 0.3.4 LANGUAGES C CXX)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # D2: the closure gate reads CodeView/COFF sections of every object, so whole-program
 # optimization (/GL IL objects) and /LTCG are forbidden in every configuration, for both
@@ -52,6 +52,21 @@ target_include_directories(upscale_shared_flow_tests PRIVATE src)
 target_link_libraries(upscale_shared_flow_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler)
 add_test(NAME upscale_shared_flow COMMAND upscale_shared_flow_tests)
 set_tests_properties(upscale_shared_flow PROPERTIES TIMEOUT 180)
+set(NR_TEST_DLSS_SR_DLL "" CACHE FILEPATH "Explicit signed DLSS SR runtime for the headless NVIDIA GPU regression")
+if(NR_TEST_DLSS_SR_DLL)
+  add_executable(upscale_dedup_gpu_tests tools/tests/upscale_dedup_gpu_tests.cpp src/obs_upscale_dlss.cpp)
+  target_compile_features(upscale_dedup_gpu_tests PRIVATE cxx_std_20)
+  target_compile_options(upscale_dedup_gpu_tests PRIVATE /W4 /WX /permissive-)
+  target_link_libraries(upscale_dedup_gpu_tests PRIVATE OBS::libobs nr_guides nr_runtime d3d11 d3dcompiler dxgi crypt32 wintrust)
+  add_dependencies(upscale_dedup_gpu_tests obs-nr-filter)
+  add_test(NAME upscale_dedup_gpu COMMAND upscale_dedup_gpu_tests
+    $<TARGET_FILE:obs-nr-filter> "${CMAKE_CURRENT_SOURCE_DIR}/data"
+    "$<TARGET_FILE_DIR:OBS::libobs>/libobs-d3d11.dll" "${CMAKE_CURRENT_BINARY_DIR}/upscale_dedup_gpu"
+    "${NR_TEST_DLSS_SR_DLL}")
+  set_tests_properties(upscale_dedup_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS "gpu"
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:OBS::libobs>"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:OBS::libobs>")
+endif()
 include(cmake/nr/Scheduler.cmake)
 target_link_libraries(nr_scheduler PUBLIC nr_interop)
 include(cmake/nr/Lifecycle.cmake)

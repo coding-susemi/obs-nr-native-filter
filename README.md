@@ -21,6 +21,11 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 > [!NOTE]
 > Community project, not affiliated with NVIDIA or the OBS Project. The full Windows release ZIP bundles the hash-pinned `nvngx_dlssnr.dll` model (310.9.16.0 Model B) so a clean machine can install Native NR offline; `install.bat` verifies it before copying. The optional DLSS 4.5 SR and NVIDIA VFG runtimes are **not** bundled and are downloaded & verified by `install.bat` from NVIDIA's official servers.
 
+## What's new in 0.3.4
+
+- **No DLSS SR resets on duplicate frames (`HoldDedup`):** When **Reuse duplicate frames in the NR worker** (`nr_dedup_reuse`) emits `FlowProvenance::DedupReused`, DLSS SR no longer resets NGX history (`NVSDK_NGX_Parameter_Reset`) or re-evaluates on repeated ticks. Instead it holds the prior SR output byte-identically and preserves cadence continuity into the next unique frame's shared motion vectors, eliminating 30 Hz temporal wobble on 30 fps console captures while letting downstream VFG/XeFG auto-dedup lock onto the true source rate (verified 30.000 fps on 30/60 and 40.000 fps on 40/60).
+- **Optimized default anti-flicker & source-FPS detection:** Updated default Native NR settings and quick presets 1–4 for smoother motion response and automatic duplicate-frame detection out of the box (`nr_temporal_stability = 0.15`, `nr_hold_enabled = false`, `nr_hold_strength = 0.25`, `nr_hold_tolerance = 0.015`, `nr_dedup_reuse = true`, VFG `Auto` dedup unchanged).
+
 ## What's new in 0.3.3
 
 - **Independent Flip promotion on mismatched/high-DPI monitors:** The preview swapchain now matches the target monitor's physical resolution (`EnumDisplaySettingsW`) with `DXGI_SCALING_NONE` and Per-Monitor V2 DPI awareness on both the UI and render worker threads, adding a lightweight GPU scale pass (`vfg_flip_scale`) only when the input resolution differs from the monitor's physical mode. This bypasses DWM composition (`Composed: Flip` → `Hardware: Independent Flip`), eliminating DWM frame drops and cutting display latency on secondary/high-DPI displays. Set `OBS_NR_VFG_FLIP_LEGACY=1` to revert to the previous stretch swapchain.
@@ -102,7 +107,7 @@ Tested on an RTX 4090 with driver 617.14 on Windows 11. Other RTX cards should w
 
 ### The NR model file
 
-The full 0.3.3 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
+The full 0.3.4 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
 
 **Lightweight packages without the bundle**
 
@@ -114,7 +119,7 @@ If the ZIP does not contain `files\bin\64bit\nvngx_dlssnr.dll`, the installer re
 
 ## Install
 
-1. Download `obs-nr-native-filter-0.3.3-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.3 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.3).
+1. Download `obs-nr-native-filter-0.3.4-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.4 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.4).
 2. Close OBS completely (including tray icon).
 3. Extract the entire zip and double-click **`install.bat`**.
 4. Pick your language (`1` Korean, `2` English) and confirm the detected OBS folder.
@@ -128,9 +133,9 @@ Illustrated one-click setup: [docs/INSTALL-ONECLICK.md](docs/INSTALL-ONECLICK.md
 
 | Group | Key Settings | Default | Notes |
 |---|---|---|---|
-| **Basic / Preset** | Quick preset, Composition strength, NR passes (1–2), Working scale (50–100%) | 0.85, 1 pass, 100% | Composition strength is a 0–1 blend; model intensity is a separate 0–2 control. |
+| **Basic / Preset** | Quick preset, Composition strength, NR passes (1–2), Working scale (50–100%), Reuse duplicate frames | 0.85, 1 pass, 100%, Dedup **On** | Composition strength is a 0–1 blend; model intensity is a separate 0–2 control. Duplicate-frame reuse lets downstream FG detect true 30 fps / variable source rates. |
 | **1st / 2nd Pass** | Preset (0–3), Style (Standard/Natural/Cinematic), Intensity, Local structure, Local tone, Skin structure, Auto mask | Local tone **0** | Independent 2nd pass styles supported when passes = 2 and Custom 2nd pass is checked. |
-| **Anti-flicker** | Temporal stability (0–1), Static hold strength, Tolerance, Motion mode | 0.45, 0.45 (on), 0.020, Refined | Lower history weights limit trails while holding stable details. |
+| **Anti-flicker** | Temporal stability (0–1), Static hold strength, Tolerance, Motion mode | 0.15, Off (0.25, 0.015), Refined | Lower temporal weight eliminates pan lag while keeping steady details clean. |
 | **FPS HUD / Status** | Pre/Post FPS overlay (Off / Top-Left / Top-Right), Status & Reason | Off | Shows live `IN -> NR FPS` on output. |
 
 ### XeFG MFG unlock (experimental, off by default)
@@ -188,7 +193,7 @@ OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안
 
 **설치 방법 (원클릭)**
 
-1. [v0.3.3 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.3)에서 `obs-nr-native-filter-0.3.3-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
+1. [v0.3.4 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.4)에서 `obs-nr-native-filter-0.3.4-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
 2. OBS를 완전히 끕니다.
 3. **`install.bat`** 을 더블클릭하고 Enter(한국어) → OBS 폴더 확인을 누릅니다.
 4. `nvngx_dlssnr.dll`(310.9.16.0 Model B)은 ZIP에 동봉되어 있어 SHA-256 검증 후 자동 설치됩니다. 동봉되지 않은 경량 패키지에서만 창에 끌어다 놓고 Enter를 누릅니다. (RenoDX 디스코드: https://discord.gg/F6AUTeWJHM)
