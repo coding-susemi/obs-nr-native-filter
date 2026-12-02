@@ -288,21 +288,13 @@ void UnlockSession::rollback()
     }
 }
 
-UnlockReport xefg_ext::install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n,
-    const wchar_t* xemfgDllPath, FILE* log)
+UnlockReport xefg_ext::install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n)
 {
     UnlockReport refused;
     if (backend != Backend::XeFg) {
-        // A XeMfg session shares libxess_fg.dll with the companion validator but
-        // must never become a second owner of the presentation path.
         refused.reason = "backend_not_xefg";
         return refused;
     }
-    // The XeMfg DLL path is sheet configuration for every backend; an XeFg
-    // preview ignores it. install() is idempotent, so gating on the first
-    // attempt keeps this to one line per session even if the caller retries.
-    if (!session.attempted() && xemfgDllPath != nullptr && xemfgDllPath[0] != L'\0' && log != nullptr)
-        std::fprintf(log, "event=xefg_ext_coexist xemfg_path_ignored=1\n");
     return session.install(fg, n);
 }
 

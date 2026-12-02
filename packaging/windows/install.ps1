@@ -10,16 +10,10 @@ param(
     [string]$VfgRuntimeDir = '',
     [string]$XeSsRuntimeDir = '',
     [string]$XeSsSdkZip = '',
-    [string]$PushFlowRuntimeDir = '',
-    [string]$PushFlowModelsDir = '',
-    [string]$PushFlowModelZipUrl = '',
-    [string]$PushFlowModelZipSha = '',
     [string]$StageCleanupDir = '',
     [switch]$RuntimeDecided,
     [switch]$DownloadOptional,
     [switch]$SkipOptional,
-    [switch]$DownloadPushFlow,
-    [switch]$SkipPushFlow,
     [switch]$InstallXeFg,
     [switch]$Uninstall,
     [switch]$Yes,
@@ -27,7 +21,7 @@ param(
     [string]$StateDir = ''
 )
 $ErrorActionPreference = 'Stop'
-$Version = '0.3.4'
+$Version = '0.3.5'
 $RuntimeRel = 'bin\64bit\nvngx_dlssnr.dll'
 function Get-AllowedRuntimeShas {
     return @{
@@ -288,7 +282,7 @@ function Get-FullPath([string]$Path) {
     return [IO.Path]::GetFullPath(($Path.Trim().Trim('"') -replace '/', '\')).TrimEnd('\')
 }
 function Get-PackagePaths {
-    # Required payload only. Optional runtimes (SR, VFG, PushFlow, XeSS) use
+    # Required payload only. Optional runtimes (SR, VFG, XeSS) use
     # their own allowlists; XeSS receipt paths come from Get-XeFgPaths.
     return @('obs-plugins\64bit\obs-nr-filter.dll', 'bin\64bit\obs-nr-fg-presenter.exe',
         'data\obs-plugins\obs-nr-filter\locale\en-US.ini', 'data\obs-plugins\obs-nr-filter\locale\ko-KR.ini',
@@ -299,18 +293,10 @@ function Get-PackagePaths {
 function Test-PackagePath([string]$Relative) {
     return $Relative -in (Get-PackagePaths) -or $Relative -eq $RuntimeRel
 }
-function Test-PushFlowModelName([string]$Name) {
-    return $Name -match '\A[A-Za-z0-9._-]+\.onnx(?:\.txt)?\z' -and -not $Name.Contains('..') -and
-        $Name -notmatch '\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.'
-}
 function Assert-ReceiptFile([string]$Relative, [string]$Backup) {
-    $modelsPrefix = 'bin\64bit\pushflow\models\'
     $allowed = (Test-PackagePath $Relative) -or $Relative -in @($RuntimeRel, $SrRel) -or
         $Relative -in (Get-XeFgPaths) -or
-        $Relative -in @($VfgDlls | ForEach-Object { "$VfgDirRel\$_" }) -or
-        $Relative -in 'bin\64bit\pushflow\onnxruntime.dll', 'bin\64bit\pushflow\DirectML.dll' -or
-        ($Relative.StartsWith($modelsPrefix, [StringComparison]::OrdinalIgnoreCase) -and
-         (Test-PushFlowModelName $Relative.Substring($modelsPrefix.Length)))
+        $Relative -in @($VfgDlls | ForEach-Object { "$VfgDirRel\$_" })
     if (-not $allowed) { throw 'Invalid installer receipt path' }
     if ($Backup) {
         $root = [regex]::Escape((Get-FullPath $StateDir))
@@ -327,9 +313,6 @@ function Assert-NoReparsePath([string]$Root, [string]$Relative, [string]$Failure
         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $Failure }
     }
-}
-function Assert-PushFlowPath([string]$Root, [string]$Relative) {
-    Assert-NoReparsePath $Root $Relative 'PushFlow path must not contain a reparse point'
 }
 function Assert-XeFgPath([string]$Root, [string]$Relative) {
     Assert-NoReparsePath $Root $Relative 'XeSS runtime path must not contain a reparse point'
@@ -648,8 +631,6 @@ function Invoke-Elevated([string]$Dir, [string]$RuntimeSource, $Optional, [strin
     if ($Optional.sr) { $argv += @('-SrRuntime', (& $quote $Optional.sr)) }
     if ($Optional.vfg) { $argv += @('-VfgRuntimeDir', (& $quote $Optional.vfg)) }
     if ($Optional.xefg) { $argv += @('-XeSsRuntimeDir', (& $quote $Optional.xefg)) }
-    if ($Optional.pushflow.runtime) { $argv += @('-PushFlowRuntimeDir', (& $quote $Optional.pushflow.runtime)) }
-    if ($Optional.pushflow.models) { $argv += @('-PushFlowModelsDir', (& $quote $Optional.pushflow.models)) }
     if ($StageDir) { $argv += @('-StageCleanupDir', (& $quote $StageDir)) }
     if ($InstallXeFg) { $argv += '-InstallXeFg' }
     if ($Uninstall) { $argv += '-Uninstall' }
@@ -879,137 +860,7 @@ function Assert-ArchivePath([string]$Name) {
     return $path
 }
 
-function Expand-PushFlowZip([string]$Archive, [string]$Destination, [string]$Member = '') {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
-    try {
-        $selected = @{}
-        foreach ($entry in $zip.Entries) {
-            $name = Assert-ArchivePath $entry.FullName
-            if (-not $entry.Name) { continue }
-            $leaf = [IO.Path]::GetFileName($name)
-            if ($Member) {
-                if ($name -cne $Member) { continue }
-            } elseif ($name -ne $leaf -and $name -ne "models/$leaf") {
-                continue
-            } elseif (-not (Test-PushFlowModelName $leaf)) {
-                continue
-            }
-            if ($selected.ContainsKey($leaf)) { throw 'Duplicate PushFlow archive member' }
-            $selected[$leaf] = $entry
-        }
-        if (-not $selected.Count -or (-not $Member -and -not @($selected.Keys -like '*.onnx').Count)) {
-            throw 'PushFlow archive is missing required files'
-        }
-        New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-        foreach ($leaf in $selected.Keys) {
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($selected[$leaf], (Join-Path $Destination $leaf))
-        }
-    } finally { $zip.Dispose() }
-}
-
-function Expand-PinnedRifeModel([string]$Archive, [string]$Destination, $Model) {
-    $member = 'rife_v2/' + $Model.name + '.onnx'
-    $tar = Join-Path ([Environment]::SystemDirectory) 'tar.exe'
-    $names = @()
-    if (Test-Path -LiteralPath $tar -PathType Leaf) {
-        $listing = & $tar -tf $Archive 2>$null
-        if ($LASTEXITCODE -eq 0) { $names = @($listing) }
-    }
-    $seven = $null
-    if (-not $names.Count) {
-        $seven = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-        if (-not $seven -and $env:ProgramFiles) {
-            $candidate = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $seven = $candidate }
-        }
-        if (-not $seven) { throw 'Reading pinned RIFE archives requires Windows tar or 7-Zip' }
-        $listing = & $seven l -slt -ba -- $Archive
-        if ($LASTEXITCODE -ne 0) { throw 'Could not list the pinned RIFE archive' }
-        $names = @($listing | Where-Object { $_.StartsWith('Path = ') } | ForEach-Object { $_.Substring(7) })
-    }
-    $matches = @($names | ForEach-Object { Assert-ArchivePath $_ } | Where-Object { $_ -ceq $member })
-    if ($matches.Count -ne 1) { throw 'Pinned RIFE archive is missing its unique model member' }
-    $scratch = Join-Path (Split-Path -Parent $Archive) $Model.name
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    if ($seven) { & $seven x -y "-o$scratch" -- $Archive $member | Out-Null }
-    else { & $tar -xf $Archive -C $scratch -- $member }
-    if ($LASTEXITCODE -ne 0) { throw 'Could not extract the pinned RIFE model' }
-    $relative = $member.Replace('/', '\')
-    Assert-PushFlowPath $scratch $relative
-    $file = Join-Path $scratch $relative
-    if ((Get-Sha $file) -ne $Model.hash) { throw 'RIFE model SHA-256 mismatch' }
-    Copy-WithDir $file (Join-Path $Destination $Model.output)
-}
-
-function Get-VerifiedPushFlowFile([string]$Url, [string]$Destination, [string]$Sha) {
-    if ($Url -notmatch '\Ahttps://' -or $Sha -notmatch '\A[0-9a-f]{64}\z') {
-        throw 'PushFlow downloads require an HTTPS URL and a SHA-256 pin'
-    }
-    Get-HttpFile $Url $Destination
-    if ((Get-Sha $Destination) -ne $Sha) { throw 'PushFlow download SHA-256 mismatch' }
-}
-
-function Resolve-PushFlow([string]$StageDir) {
-    $out = @{ runtime = ''; models = '' }
-    if ($SkipPushFlow) { return $out }
-    if ($PushFlowRuntimeDir) { $out.runtime = Get-FullPath $PushFlowRuntimeDir }
-    if ($PushFlowModelsDir) { $out.models = Get-FullPath $PushFlowModelsDir }
-    if ($RuntimeDecided) { return $out }
-    if (($PushFlowModelZipUrl -and -not $PushFlowModelZipSha) -or
-        ($PushFlowModelZipSha -and -not $PushFlowModelZipUrl) -or ($out.models -and $PushFlowModelZipUrl)) {
-        throw 'Specify either a PushFlow models directory or a model ZIP URL and SHA-256 pair'
-    }
-    $download = $DownloadPushFlow
-    if (-not ($download -or $SkipOptional -or $Yes -or $out.runtime)) {
-        $prompt = if ($script:L -eq 'ko') { 'PushFlow 런타임과 RIFE 모델을 다운로드할까요? (y/N)' }
-                  else { 'Download the PushFlow runtime and RIFE models? (y/N)' }
-        $download = (Read-Host (Format-Console $prompt)).Trim() -match '^(y|yes|ㅛ|예|네)$'
-    }
-    if ($download -and -not $out.runtime) {
-        $out.runtime = Join-Path $StageDir 'pushflow'
-        $nuget = 'https://api.nuget.org/v3-flatcontainer'
-        $packages = @(
-            @{ id = 'microsoft.ml.onnxruntime.directml'; version = '1.20.1'; member = 'runtimes/win-x64/native/onnxruntime.dll'
-               hash = '6763468507b7cfc777b1334b3e174c11a540ddacb7bd4354bc2e0ec89e56eec2' }
-            @{ id = 'microsoft.ai.directml'; version = '1.15.4'; member = 'bin/x64-win/DirectML.dll'
-               hash = '4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9' }
-        )
-        foreach ($package in $packages) {
-            $name = "$($package.id).$($package.version).nupkg"
-            $file = Join-Path $StageDir $name
-            Get-VerifiedPushFlowFile "$nuget/$($package.id)/$($package.version)/$name" $file $package.hash
-            Expand-PushFlowZip $file $out.runtime $package.member
-            if (-not (Test-MicrosoftSigned (Join-Path $out.runtime ([IO.Path]::GetFileName($package.member))))) {
-                throw 'PushFlow runtime Microsoft signature verification failed'
-            }
-        }
-    }
-    if ($PushFlowModelZipUrl) {
-        $out.models = Join-Path $StageDir 'models'
-        $file = Join-Path $StageDir 'pushflow-models.zip'
-        Get-VerifiedPushFlowFile $PushFlowModelZipUrl $file $PushFlowModelZipSha
-        Expand-PushFlowZip $file $out.models
-    } elseif ($download -and -not $out.models) {
-        $out.models = Join-Path $StageDir 'models'
-        $rife = 'https://github.com/AmusementClub/vs-mlrt/releases/download/external-models'
-        $models = @(
-            @{ name = 'rife_v4.25_lite'; output = 'pushflow-fast.onnx'; archive = '7d53e29fff5e67345b19f4ce97dfd1e34b490eedc752df2236904fda1a13842c'
-               hash = '610b5de57cdcfbcce9914c23e60a1cd357779a6f9582a1bcfcb035f8eb38509b' }
-            @{ name = 'rife_v4.26'; output = 'pushflow-quality.onnx'; archive = 'dfdabd84a2a3db773f87604b8cc255e94a6a72f13550d910ccd3b4ee2606cd4f'
-               hash = 'af25762dfec02a4bbb949decea63988b01fa56c46c0ff9dc66ac8e2f12cbb661' }
-        )
-        foreach ($model in $models) {
-            $name = $model.name + '.7z'
-            $file = Join-Path $StageDir $name
-            Get-VerifiedPushFlowFile "$rife/$name" $file $model.archive
-            Expand-PinnedRifeModel $file $out.models $model
-        }
-    }
-    return $out
-}
-
-function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, [string]$VfgSourceDir, $Manifest, $PushFlow, [string]$XeFgSourceDir = '') {
+function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, [string]$VfgSourceDir, $Manifest, [string]$XeFgSourceDir = '') {
     $backupDir = Join-Path $StateDir ('backup-' + [guid]::NewGuid().ToString('N'))
     $rollbackDir = Join-Path $StateDir ('rollback-' + [guid]::NewGuid().ToString('N'))
     $rels = @($Manifest.Keys)
@@ -1019,12 +870,14 @@ function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, 
     $legacyFiles = @{}
     if ($previous -and $previous.PSObject.Properties['ownedFiles']) {
         foreach ($entry in @($previous.ownedFiles)) {
+            # PushFlow is no longer installed; leave any 0.3.4 receipt entries untouched.
+            if ($entry.relative -like 'bin\64bit\pushflow\*') { continue }
             Assert-ReceiptFile $entry.relative $entry.backup
             $owned[$entry.relative] = $entry
         }
     } elseif ($previous) {
         foreach ($rel in @($previous.files)) {
-            if (-not $rel) { continue }
+            if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
             $backup = ''
             if (@($previous.backedUp) -contains $rel) { $backup = Join-Path $previous.backupDir $rel }
             Assert-ReceiptFile $rel $backup
@@ -1058,28 +911,9 @@ function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, 
         }
         $sources["$($xefgSpec.DirRel)\$($xefgSpec.License)"] = Join-Path $XeFgSourceDir $xefgSpec.License
     }
-    if ($PushFlow.runtime) {
-        foreach ($dll in 'onnxruntime.dll', 'DirectML.dll') {
-            $source = Join-Path $PushFlow.runtime $dll
-            if (-not (Test-MicrosoftSigned $source)) { throw 'PushFlow runtime Microsoft signature verification failed' }
-            $sources["bin\64bit\pushflow\$dll"] = $source
-        }
-    }
-    if ($PushFlow.models) {
-        $models = @(Get-ChildItem -LiteralPath $PushFlow.models -File -Force |
-            Where-Object { $_.Name -match '\.onnx(?:\.txt)?\z' })
-        if (-not @($models.Name -like '*.onnx').Count) { throw 'PushFlow models directory has no ONNX model' }
-        foreach ($model in $models) {
-            $rel = "bin\64bit\pushflow\models\$($model.Name)"
-            Assert-ReceiptFile $rel ''
-            if ($model.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'PushFlow model must not be a reparse point' }
-            $sources[$rel] = $model.FullName
-        }
-    }
     $xefg = Get-XeFgSpec
     foreach ($rel in @($sources.Keys) + @($owned.Keys)) {
-        if ($rel -like 'bin\64bit\pushflow\*') { Assert-PushFlowPath $Dir $rel }
-        elseif ($rel -like "$($xefg.DirRel)\*") { Assert-XeFgPath $Dir $rel }
+        if ($rel -like "$($xefg.DirRel)\*") { Assert-XeFgPath $Dir $rel }
     }
     $touched = @()
     $rollbackSafe = $true
@@ -1170,11 +1004,8 @@ function Read-State {
 function Remove-EmptyPluginDirs([string]$Dir) {
     $xefg = Get-XeFgSpec
     foreach ($sub in 'data\obs-plugins\obs-nr-filter\locale', 'data\obs-plugins\obs-nr-filter', $VfgDirRel, 'bin\64bit\dlss',
-            'bin\64bit\pushflow\models', 'bin\64bit\pushflow', $xefg.DirRel) {
+            $xefg.DirRel) {
         $path = Join-Path $Dir $sub
-        if ($sub -like 'bin\64bit\pushflow*') {
-            try { Assert-PushFlowPath $Dir $sub } catch { continue }
-        }
         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         if ($item -and $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
                 -not (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1)) {
@@ -1188,14 +1019,10 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
     $useState = [bool]($State -and $State.obsDir -and (Test-SamePath ([string]$State.obsDir) $Dir))
     if ($useState -and $State.PSObject.Properties['ownedFiles']) {
         foreach ($entry in @($State.ownedFiles)) {
+            # PushFlow receipts from 0.3.4 are not owned by this installer; leave those files.
+            if ($entry.relative -like 'bin\64bit\pushflow\*') { continue }
             Assert-ReceiptFile $entry.relative $entry.backup
-            if ($entry.relative -like 'bin\64bit\pushflow\*') {
-                Assert-PushFlowPath $Dir $entry.relative
-                if ($entry.backup) {
-                    $backupRelative = (Get-FullPath $entry.backup).Substring((Get-FullPath $StateDir).Length + 1)
-                    Assert-PushFlowPath $StateDir $backupRelative
-                }
-            } elseif ($entry.relative -like "$($xefg.DirRel)\*") {
+            if ($entry.relative -like "$($xefg.DirRel)\*") {
                 Assert-XeFgPath $Dir $entry.relative
                 if ($entry.backup) {
                     $backupRelative = (Get-FullPath $entry.backup).Substring((Get-FullPath $StateDir).Length + 1)
@@ -1205,6 +1032,7 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
         }
         foreach ($entry in @($State.ownedFiles)) {
             $rel = [string]$entry.relative
+            if ($rel -like 'bin\64bit\pushflow\*') { continue }
             $dst = Join-Path $Dir $rel
             if (Test-Path -LiteralPath $dst -PathType Leaf) {
                 if ((Get-Sha $dst) -eq $entry.hash) {
@@ -1225,13 +1053,13 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
     }
     if ($useState) {
         foreach ($rel in @($State.backedUp)) {
-            if ($rel) { Assert-ReceiptFile $rel (Join-Path $State.backupDir $rel) }
+            if ($rel -and $rel -notlike 'bin\64bit\pushflow\*') { Assert-ReceiptFile $rel (Join-Path $State.backupDir $rel) }
         }
         if ($State.runtimeBackedUp) { Assert-ReceiptFile $RuntimeRel (Join-Path $State.backupDir $RuntimeRel) }
     }
     if (-not $useState) { Say 'uNoState' @() 'Yellow'; return }
     foreach ($rel in @($State.files)) {
-        if (-not $rel -or -not $Manifest.Contains($rel)) { continue }
+        if (-not $rel -or $rel -like 'bin\64bit\pushflow\*' -or -not $Manifest.Contains($rel)) { continue }
         $dst = Join-Path $Dir $rel
         if (Test-Path -LiteralPath $dst -PathType Leaf) {
             if ((Get-Sha $dst) -eq $Manifest[$rel]) { Remove-Item -LiteralPath $dst -Force; Say 'uRemoved' @($rel) 'Gray' }
@@ -1240,7 +1068,7 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
     }
     if ($useState) {
         foreach ($rel in @($State.backedUp)) {
-            if (-not $rel) { continue }
+            if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
             $from = Join-Path $State.backupDir $rel
             $dst = Join-Path $Dir $rel
             if ((Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $dst)) {
@@ -1280,13 +1108,11 @@ function Invoke-Install {
     Write-Step 4 5 (T 'sOpt')
     $stageDir = Join-Path $env:TEMP ('obs-nr-stage-' + [guid]::NewGuid().ToString('N'))
     try {
-        $pushflow = Resolve-PushFlow $stageDir
         $opt = Resolve-OptionalRuntimes $dir $stageDir
-        $opt.pushflow = $pushflow
         if (-not (Test-Writable $dir)) { return (Invoke-Elevated $dir $runtimeSource $opt $stageDir) }
         Show-Screen ''
         Write-Step 5 5 (T 'sCopy')
-        Install-Files $dir $runtimeSource $opt.sr $opt.vfg $manifest $pushflow $opt.xefg
+        Install-Files $dir $runtimeSource $opt.sr $opt.vfg $manifest $opt.xefg
     } finally {
         if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
         if ($StageCleanupDir -and (Test-Path -LiteralPath $StageCleanupDir) -and ([IO.Path]::GetFileName($StageCleanupDir) -like 'obs-nr-stage-*')) {
@@ -1304,7 +1130,8 @@ function Invoke-Install {
         Write-Host 'Next: Start OBS > right-click source > Filters > Effect Filters [+]'
         Write-Host 'Filter guide: INSTALL-ONECLICK.md / Remove: uninstall.bat'
     }
-    Write-Host 'ANR frame generation setup: docs/pushfps-ab-guide.md'
+    if ($script:L -eq 'ko') { Write-Host '프레임 생성: 필터 속성에서 NVIDIA VFG 또는 Intel XeFG를 선택하세요.' }
+    else { Write-Host 'Frame generation: choose NVIDIA VFG or Intel XeFG in the filter properties.' }
     return 0
 }
 

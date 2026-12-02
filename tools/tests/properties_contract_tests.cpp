@@ -413,8 +413,8 @@ void vfg_ui_contract()
     using namespace nr::fg::vfg::ui;
     const auto& uiDefaults=nr::fg::vfg::ui::defaults;
     expect(uiDefaults.backend==backend_native_vfg && uiDefaults.multiplier==2 && uiDefaults.low_latency &&
-        !uiDefaults.xemfg_opt_in && uiDefaults.shared_nvof,"VFG UI defaults");
-    const auto xefg4=policy(Selection{backend_xefg,4,false,false,true,true});
+        uiDefaults.shared_nvof,"VFG UI defaults");
+    const auto xefg4=policy(Selection{backend_xefg,4,true,true});
     expect(xefg4.multiplier_limit==2 && xefg4.effective_multiplier==2 && xefg4.can_launch,
         "XeFG caps a requested 4x to 2x");
     expect(!xefg4.split_compare_enabled && xefg4.split_reason_key &&
@@ -422,43 +422,32 @@ void vfg_ui_contract()
     expect(xefg4.low_latency_reason_key && xefg4.reported_low_latency==1,
         "XeFG discloses forced low latency");
     expect(xefg4.multiplier_reason_key,"XeFG explains the 2x cap");
-    const auto xefgOff=policy(Selection{backend_xefg,1,false,false,true,true});
+    const auto xefgOff=policy(Selection{backend_xefg,1,true,true});
     expect(xefgOff.effective_multiplier==1 && xefgOff.reported_low_latency==0,
         "XeFG 1x preview never reports low_latency=1");
-    const auto xefgMissing=policy(Selection{backend_xefg,2,false,false,false,true});
+    const auto xefgMissing=policy(Selection{backend_xefg,2,false,true});
     expect(xefgMissing.reported_low_latency==0 && xefgMissing.low_latency_reason_key,
         "XeFG without the runtime reports no running low latency");
-    const auto xemfgOptOut=policy(Selection{backend_xemfg,4,false,false,true,true});
-    expect(!xemfgOptOut.can_launch && xemfgOptOut.refusal==Refusal::xemfg_opt_in && xemfgOptOut.refusal_key &&
-        xemfgOptOut.reported_low_latency==0,"XeMFG refuses without opt-in and never reports running low latency");
-    expect(xemfgOptOut.multiplier_limit==4,"XeMFG keeps the 3x/4x ceiling");
-    const auto xemfgNoPath=policy(Selection{backend_xemfg,4,true,false,true,true});
-    expect(!xemfgNoPath.can_launch && xemfgNoPath.refusal==Refusal::xemfg_path && xemfgNoPath.refusal_key,
-        "XeMFG refuses an empty DLL path");
-    const auto xemfgReady=policy(Selection{backend_xemfg,4,true,true,true,false});
-    expect(xemfgReady.can_launch && xemfgReady.effective_multiplier==4 && xemfgReady.split_compare_enabled &&
-        xemfgReady.hud_lock_enabled && xemfgReady.reported_low_latency==0,
-        "XeMFG 4x keeps split compare, HUD lock, and the UI low-latency value");
-    const auto native=policy(Selection{backend_native_vfg,3,false,false,false,true});
+    const auto native=policy(Selection{backend_native_vfg,3,false,true});
     expect(native.multiplier_limit==4 && native.effective_multiplier==3 && native.can_launch &&
         native.split_compare_enabled && native.hud_lock_enabled && native.reported_low_latency==1 &&
         !native.low_latency_reason_key,"NativeVfg controls remain unchanged");
-    const auto xefgUnlocked=policy(Selection{backend_xefg,6,false,false,true,true,true,true});
+    const auto xefgUnlocked=policy(Selection{backend_xefg,6,true,true,true,true});
     expect(xefgUnlocked.multiplier_limit==6 && xefgUnlocked.effective_multiplier==6 &&
         !xefgUnlocked.multiplier_reason_key && xefgUnlocked.keep_saved_request &&
         xefgUnlocked.proven_multiplier==2 && xefgUnlocked.xefg_toggles_visible,
         "both XeFG switches plus the runtime offer 2x..6x without claiming proof");
-    const auto xefgPacingOff=policy(Selection{backend_xefg,6,false,false,true,true,true,false});
+    const auto xefgPacingOff=policy(Selection{backend_xefg,6,true,true,true,false});
     expect(xefgPacingOff.multiplier_limit==2 && !xefgPacingOff.keep_saved_request &&
         std::string_view(xefgPacingOff.multiplier_reason_key?xefgPacingOff.multiplier_reason_key:"")==
             "VFG.Status.XeFg.PacingOff","unlock on with pacing off stays at 2x and names pacing");
-    const auto xefgNonXefg=policy(Selection{backend_native_vfg,4,false,false,true,true,true,true});
+    const auto xefgNonXefg=policy(Selection{backend_native_vfg,4,true,true,true,true});
     expect(xefgNonXefg.multiplier_limit==4 && xefgNonXefg.effective_multiplier==4 &&
         !xefgNonXefg.xefg_toggles_visible,"the XeFG unlock leaves other backends unchanged");
-    const auto xefgProven4=policy(Selection{backend_xefg,4,false,false,true,true,true,true,Telemetry{4,4,4,0}});
+    const auto xefgProven4=policy(Selection{backend_xefg,4,true,true,true,true,Telemetry{4,4,4,0}});
     expect(xefgProven4.multiplier_limit==6 && xefgProven4.proven_multiplier==4,
         "a 4x run keeps 6x selectable but unproven");
-    const auto xefgFailed6=policy(Selection{backend_xefg,6,false,false,true,true,true,true,
+    const auto xefgFailed6=policy(Selection{backend_xefg,6,true,true,true,true,
         Telemetry{6,2,2,1}});
     expect(xefgFailed6.requested_multiplier==6 && xefgFailed6.proven_multiplier==2 &&
         xefgFailed6.keep_saved_request &&
@@ -469,7 +458,6 @@ void vfg_ui_contract()
     expect(triple=="VFG.Status.Requested 6x | VFG.Status.Configured 6x | VFG.Status.ProviderReported 2x",
         "the telemetry triple renders requested, configured and observed as separate counts");
     expect(std::string(backend_key(backend_xefg))=="VFG.Backend.XeFg" &&
-        std::string(backend_key(backend_xemfg))=="VFG.Backend.XeMfg" &&
         std::string(status_state_key(false,true))=="VFG.Status.Refused","VFG backend/status keys");
     expect(shared_nvof_state({false,true,true,true,1,1})==SharedNvofState::unavailable &&
         shared_nvof_state({true,false,true,true,1,1})==SharedNvofState::local_fallback &&
@@ -477,7 +465,7 @@ void vfg_ui_contract()
         shared_nvof_state({true,true,true,true,4,4})==SharedNvofState::shared_from_nr &&
         shared_nvof_state({true,true,true,true,4,0})==SharedNvofState::nr_owned_waiting,
         "Shared NVOF ownership state table");
-    std::puts("vfg_ui_contract: defaults, XeFG 2x/clamp/split/HUD/forced low latency, XeMFG opt-in/path refusal/4x, Shared NVOF states");
+    std::puts("vfg_ui_contract: defaults, XeFG 2x/clamp/split/HUD/forced low latency, NativeVfg passthrough, Shared NVOF states");
 }
 void vfg_locale_parity()
 {
@@ -505,16 +493,13 @@ void vfg_locale_parity()
     expect(!en.empty() && en.size()==ko.size(),"VFG locale key count parity");
     for(const auto& [key,value]:en) expect(ko.contains(key) && !value.empty() && !ko.at(key).empty(),key.c_str());
     for(const auto& [key,value]:ko) expect(en.contains(key) && !value.empty(),key.c_str());
-    for(const char* key:{"VFG.Backend.XeFg","VFG.Backend.XeMfg","VFG.XeMfg.OptIn","VFG.XeMfg.DllPath",
-            "VFG.XeMfg.Warning","VFG.SharedNvof","VFG.SharedNvof.Status","VFG.SharedNvof.FromNr",
+    for(const char* key:{"VFG.Backend.XeFg","VFG.SharedNvof","VFG.SharedNvof.Status","VFG.SharedNvof.FromNr",
             "VFG.SharedNvof.LocalFallback","VFG.SharedNvof.Unavailable","VFG.SharedNvof.Pending",
             "VFG.XessRuntimeInfo","VFG.Status.XeFg.Ready","VFG.Status.XeFg.RuntimeMissing",
-            "VFG.Status.XeMfg.OptInRequired","VFG.Status.XeMfg.Select","VFG.Status.XeMfg.Missing",
-            "VFG.Status.XeMfg.InvalidPath",
-            "VFG.Status.XeMfg.Ready","VFG.Status.SplitCompareXeFg","VFG.Status.HudLockXeFg",
+            "VFG.Status.SplitCompareXeFg","VFG.Status.HudLockXeFg",
             "VFG.Status.MultiplierCapped","VFG.Status.LowLatencyForced","VFG.Status.NextOpen",
             "VFG.Status.PreviewOpen","VFG.Status.Refused","VFG.Status.Requested","VFG.Status.FallbackNote",
-            "VFG.Status.NoPresenterAbove1x","VFG.Hint.MultiplierXeFg","VFG.Hint.LowLatencyXeFg",
+            "VFG.Hint.MultiplierXeFg","VFG.Hint.LowLatencyXeFg",
             "VFG.Status.XeFg.UnlockOff","VFG.Status.XeFg.PacingOff","VFG.Status.XeFg.ExtFailed",
             "VFG.Hint.MultiplierXeFgUnlocked","VFG.Hint.MultiplierXeFgPacingOff",
             "VFG.Hint.MultiplierXeFgRuntimeMissing","VFG.Status.Configured","VFG.Status.ProviderReported",
@@ -524,9 +509,8 @@ void vfg_locale_parity()
     // VFG.Backend.XeFg's rendered wording is reviewed prose; only its presence
     // is a contract here. The strings below are machine-consumed values.
     expect(en.at("VFG.SharedNvof.FromNr")=="\"Shared from NR (OFA 0 local)\"" &&
-        en.at("VFG.SharedNvof.LocalFallback")=="\"Local NVOF fallback\"" &&
-        en.at("VFG.Backend.XeMfg")=="\"XeMFG (3x/4x Opt-in)\"","VFG English status strings are exact");
-    std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, exact XeFG/XeMFG/Shared NVOF strings");
+        en.at("VFG.SharedNvof.LocalFallback")=="\"Local NVOF fallback\"","VFG English status strings are exact");
+    std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, exact XeFG/Shared NVOF strings");
 }
 int main(int argc,char** argv)
 {

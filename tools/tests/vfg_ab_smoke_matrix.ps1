@@ -5,20 +5,16 @@
 param(
     [Parameter(Mandatory = $true)][string]$ModifiedRoot,
     [Parameter(Mandatory = $true)][string]$BaselineRoot,
-    [Parameter(Mandatory = $true)][string]$PushFlowRuntimeDir,
     [Parameter(Mandatory = $true)][string]$LogDir,
     [ValidateSet('Parity', 'BDirection')][string]$MatrixProfile = 'Parity',
     [string]$XeSsRuntimeDir = '',
-    [string]$XeMfgDllPath = '',
     [string]$LibObsDir = 'C:\Program Files\obs-studio\bin\64bit',
     [string]$Config = 'Release'
 )
 $ErrorActionPreference = 'Stop'
-if (-not $XeMfgDllPath -and $env:OBS_NR_TEST_XEMFG_DLL) { $XeMfgDllPath = $env:OBS_NR_TEST_XEMFG_DLL }
 
 $ModifiedRoot = (Resolve-Path -LiteralPath $ModifiedRoot).Path
 $BaselineRoot = (Resolve-Path -LiteralPath $BaselineRoot).Path
-$PushFlowRuntimeDir = (Resolve-Path -LiteralPath $PushFlowRuntimeDir).Path
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogDir = (Resolve-Path -LiteralPath $LogDir).Path
 
@@ -30,14 +26,11 @@ $modSmoke = Join-Path $modBin 'vfg_native_smoke_tests.exe'
 $baseSmoke = Join-Path $baseBin 'vfg_native_smoke_tests.exe'
 $abRunner = Join-Path $modBin 'vfg_ab_smoke_runner.exe'
 $hudGpu = Join-Path $modBin 'vfg_hud_lock_gpu_tests.exe'
-$anrTests = Join-Path $modBin 'anr_mock_dll_tests.exe'
-$anrMockDll = Join-Path $modBin 'anr_mock_dll.dll'
-$guidesShader = Join-Path $ModifiedRoot 'out\build\windows-x64-release\nr_guides.cso'
 $filterTests = Join-Path $modBin 'vfg_filter_output_tests.exe'
 $pluginDll = Join-Path $modBin 'obs-nr-filter.dll'
 $pluginData = Join-Path $ModifiedRoot 'data'
 
-foreach ($p in @($modPresenter, $basePresenter, $modSmoke, $baseSmoke, $abRunner, $hudGpu, $anrTests, $anrMockDll, $guidesShader, $filterTests, $pluginDll)) {
+foreach ($p in @($modPresenter, $basePresenter, $modSmoke, $baseSmoke, $abRunner, $hudGpu, $filterTests, $pluginDll)) {
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing required binary: $p" }
 }
 
@@ -252,60 +245,14 @@ foreach ($segIdx in @(1, 2, 3)) {
     }
 }
 
-# (e, e1, e2, f1) PushFlow E2E matrix + crash/Esc lifecycle + empty runtime fallback
-$env:OBS_NR_PUSHFLOW_RUNTIME = $PushFlowRuntimeDir
-try {
-    $pushflowSmokeOut = Invoke-Checked 'ab-pushflow-smoke' { & $abRunner $modPresenter $LogDir pushflow-smoke }
-    $pushflowSmokeOut | ForEach-Object { Write-Host $_ }
-    Invoke-Checked 'ab-pushflow-stalled-esc' { & $abRunner $modPresenter $LogDir pushflow-stalled-esc }
-    Invoke-Checked 'ab-pushflow-userstop-stalled' { & $abRunner $modPresenter $LogDir pushflow-userstop-stalled }
-    Invoke-Checked 'ab-stalled-log-esc' { & $abRunner $modPresenter $LogDir stalled-log-esc }
-    Invoke-Checked 'ab-watchdog-stalled-pipe-log' { & $abRunner $modPresenter $LogDir watchdog-stalled-pipe-log }
-    Invoke-Checked 'ab-pushflow-esc-stalled-pipe-log' { & $abRunner $modPresenter $LogDir pushflow-esc-stalled-pipe-log }
-    Invoke-Checked 'ab-pushflow-userstop-stalled-pipe-log' { & $abRunner $modPresenter $LogDir pushflow-userstop-stalled-pipe-log }
-    Invoke-Checked 'ab-pushflow-overlapping-markers' { & $abRunner $modPresenter $LogDir pushflow-overlapping-markers }
-    Invoke-Checked 'ab-pushflow-cross-process-markers' { & $abRunner $modPresenter $LogDir pushflow-cross-process-markers }
-    Invoke-Checked 'ab-pushflow-midrun-crash' { & $abRunner $modPresenter $LogDir pushflow-midrun-crash }
-} finally {
-    Remove-Item Env:OBS_NR_PUSHFLOW_RUNTIME -ErrorAction SilentlyContinue
-}
-$skippedChecks = @()
-$discoveredPushflow = @(
-    (Join-Path $modBin 'pushflow')
-) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'models/pushflow-fast.onnx') -PathType Leaf }
-if ($discoveredPushflow) {
-    $skippedChecks += 'ab-pushflow-empty: a PushFlow runtime sits next to the build (Release/pushflow), so the controller discovery fallback initializes PushFlow and the missing-runtime premise is not reproducible'
-    Write-Host "SKIP ab-pushflow-empty: $($skippedChecks[-1])"
-} else {
-    Invoke-Checked 'ab-pushflow-empty' { & $abRunner $modPresenter $LogDir pushflow-empty }
-}
-
 # (f2) Real libobs vfg_filter_output_tests (all 17 close/recovery scenarios + immediate Esc reopen + render tick < 5 ms)
 Invoke-Checked 'libobs-vfg-filter-output' {
     Push-Location $LibObsDir
-    $env:OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME = $PushFlowRuntimeDir
     try {
         & $filterTests $pluginDll $pluginData $modPresenter (Join-Path $LibObsDir 'libobs-d3d11.dll') (Join-Path $LogDir 'libobs-vfg-output')
     } finally {
-        Remove-Item Env:OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME -ErrorAction SilentlyContinue
         Pop-Location
     }
-}
-
-# (g) ANR contract + live A/B HUD toggle & reopen ShotChange + optional real B15 check
-$env:OBS_NR_GUIDES_SHADER = $guidesShader
-$env:OBS_NR_TEST_ANR_MOCK_DLL = $anrMockDll
-try {
-    Invoke-Checked 'anr-mock-dll' { & $anrTests }
-    Invoke-Checked 'ab-anr-mock-ab' { & $abRunner $modPresenter $LogDir anr-ab }
-} finally {
-    Remove-Item Env:OBS_NR_GUIDES_SHADER -ErrorAction SilentlyContinue
-    Remove-Item Env:OBS_NR_TEST_ANR_MOCK_DLL -ErrorAction SilentlyContinue
-}
-if ($env:OBS_NR_TEST_ANR_B15_DLL) {
-    Invoke-Checked 'anr-real-b15' { & $anrTests --real-b15-dll $env:OBS_NR_TEST_ANR_B15_DLL }
-} else {
-    Write-Host 'IS-3 real B15 interpolation: UNVERIFIED (complete user-supplied B15 addon not provided)'
 }
 
 # ---------------------------------------------------------------------------
@@ -423,20 +370,12 @@ $xessPins = @{
 }
 $xessStage = Stage-Runtime $xessTarget @('libxess_fg.dll', 'libxell.dll') $xessPins @(
     (Join-Path $env:TEMP 'xess-sdk/bin'), 'C:/Program Files/obs-studio/bin/64bit/xess-fg', $XeSsRuntimeDir) 'xess-runtime'
-$pushflowTarget = $PushFlowRuntimeDir
-if ($pushflowTarget -like 'C:/Program Files*' -or $pushflowTarget -like 'C:\Program Files*') {
-    $pushflowTarget = Join-Path $LogDir 'stage/pushflow'
-}
-$pushflowStage = Stage-Runtime $pushflowTarget @('onnxruntime.dll', 'DirectML.dll', 'models/pushflow-fast.onnx') @{} @(
-    'C:/Program Files/obs-studio/bin/64bit/pushflow', $PushFlowRuntimeDir) 'pushflow-runtime'
-$xemfgAvailable = [bool]($XeMfgDllPath -and (Test-Path -LiteralPath $XeMfgDllPath -PathType Leaf))
-
 $pins = [ordered]@{
     modified = [ordered]@{ commit = ((& git -C $ModifiedRoot rev-parse --short=7 HEAD) | Select-Object -First 1); presenter = (Get-Sha256 $modPresenter); runner = (Get-Sha256 $abRunner); plugin = (Get-Sha256 $pluginDll) }
     baseline = [ordered]@{ commit = $baselineHead; presenter = (Get-Sha256 $basePresenter) }
     gpu = [ordered]@{ adapter = ((Get-CimInstance Win32_VideoController | Select-Object -First 1).Name); driver = ((Get-CimInstance Win32_VideoController | Select-Object -First 1).DriverVersion) }
     clip = [ordered]@{ bar = '160x120'; stepPx = @(8.0, 10.666667); frames = 136; window = 'b=17..136'; fps = 60 }
-    runtimes = [ordered]@{ xess = $xessStage.Source; pushflow = $pushflowStage.Source; xemfg = $(if ($xemfgAvailable) { $XeMfgDllPath } else { $null }) }
+    runtimes = [ordered]@{ xess = $xessStage.Source }
 }
 
 # Oracle: the moving-bar clip through the real SR counter contract and the real
@@ -502,17 +441,12 @@ $nr1080Max = ($nr1080Perf.Out -split "`n" | Where-Object { $_ -match '^NR_PERF_T
     if ($_ -match '"admitMaxMs":([0-9.]+)') { [double]$Matches[1] }
 } | Measure-Object -Maximum).Maximum
 
-# Arms: 1x control, 2x group (NativeVfg, PushFlow, official XeFG) and the 3x/4x
-# group (NativeVfg vs opt-in XeMFG), at both upstream extents, interleaved.
 $armDefs = @(
     [pscustomobject]@{ id = '1x-control'; arm = 'control'; mult = 1; hud = 'n/a' },
     [pscustomobject]@{ id = 'native-vfg-2x'; arm = 'native'; mult = 2; hud = 'retained' },
-    [pscustomobject]@{ id = 'pushflow-2x'; arm = 'pushflow'; mult = 2; hud = 'retained' },
     [pscustomobject]@{ id = 'xefg-2x'; arm = 'xefg'; mult = 2; hud = 'unsupported' },
     [pscustomobject]@{ id = 'native-vfg-3x'; arm = 'native'; mult = 3; hud = 'retained' },
-    [pscustomobject]@{ id = 'native-vfg-4x'; arm = 'native'; mult = 4; hud = 'retained' },
-    [pscustomobject]@{ id = 'xemfg-3x'; arm = 'xemfg'; mult = 3; hud = 'blocked' },
-    [pscustomobject]@{ id = 'xemfg-4x'; arm = 'xemfg'; mult = 4; hud = 'blocked' }
+    [pscustomobject]@{ id = 'native-vfg-4x'; arm = 'native'; mult = 4; hud = 'retained' }
 )
 $extents = @(
     [pscustomobject]@{ id = 'native1440p'; upstream = 'NR+FG'; step = 8.0 },
@@ -569,8 +503,6 @@ function Parse-ArmLog([string]$Path, [int]$Mult) {
 }
 
 $env:OBS_NR_XESS_RUNTIME = $(if ($xessStage.Ok) { $xessStage.Dir } else { $null })
-$env:OBS_NR_PUSHFLOW_RUNTIME = $(if ($pushflowStage.Ok) { $pushflowStage.Dir } else { $null })
-if ($xemfgAvailable) { $env:OBS_NR_TEST_XEMFG_DLL = $XeMfgDllPath } else { Remove-Item Env:OBS_NR_TEST_XEMFG_DLL -ErrorAction SilentlyContinue }
 
 $allRows = @()
 if ($MatrixProfile -eq 'BDirection') {
@@ -656,16 +588,12 @@ try {
     }
 } finally {
     Remove-Item Env:OBS_NR_XESS_RUNTIME -ErrorAction SilentlyContinue
-    Remove-Item Env:OBS_NR_PUSHFLOW_RUNTIME -ErrorAction SilentlyContinue
-    Remove-Item Env:OBS_NR_TEST_XEMFG_DLL -ErrorAction SilentlyContinue
 }
 }
 
 $vramBaseline = Get-VramBytes
 $hudLockCuts = 0
 foreach ($line in @($hudLockOut)) { if ("$line" -match 'cuts=(\d+)') { $hudLockCuts = [int]$Matches[1] } }
-$pushflowCuts = 0
-foreach ($line in @($pushflowSmokeOut)) { if ("$line" -match '^PASS ab_pushflow mult=2x .*cuts=(\d+)') { $pushflowCuts = [int]$Matches[1]; break } }
 $trackedList = @(& git -C $ModifiedRoot ls-files)
 $trackedBinaryMatches = @($trackedList | Where-Object { $_ -match '\.(dll|lib|exe|zip|7z|pdb)$' })
 $manifestText = ($trackedList -join "`n")
@@ -688,7 +616,6 @@ $summary = [ordered]@{
     generatedUtc = (Get-Date).ToUniversalTime().ToString('o')
     pins = $pins
     trackedBinaries = $trackedBinaries
-    skipped = $skippedChecks
     oracle = $oracleSummary
     sharedFlow = [ordered]@{
         source = 'mv_sign_oracle_tests: real Shared NVOF scale/sanitize pass + SR single-owner counters'
@@ -707,12 +634,8 @@ $summary = [ordered]@{
     cadenceNotes = 'Each arm interval is measured from present_original/present_vfg_subframe in the presenter log over b=17..136. The XeFG arm is originals-only: XeFG''s proxy swapchain presents interpolated frames internally and logs one Present per input frame, so its p50 tracks the 60 Hz input cadence and not the 2x display cadence; PresentMon/ETW is unavailable here. Interval targets are therefore reported, not gated.'
     hudLockEvidence = [ordered]@{
         nativeVfg = [ordered]@{ retention = 'retained-across-cut'; evidence = "ab-hud-lock PASS cuts=$hudLockCuts" }
-        pushflow = [ordered]@{ retention = 'retained-across-cut'; evidence = "ab-pushflow-smoke PASS 2x cuts=$pushflowCuts" }
         xefg = [ordered]@{ retention = 'unsupported'; evidence = 'event=xefg_hud_lock_unsupported requested=1' }
-        xemfg = [ordered]@{ retention = 'BLOCKED'; evidence = 'no user-supplied MFGUnlocker.dll' }
     }
-    xemfg_live_status = $(if ($xemfgAvailable) { 'UNVERIFIED_NOT_RUN' } else { 'BLOCKED' })
-    xemfg_reason = $(if ($xemfgAvailable) { 'external DLL supplied but no live MFGUnlocker contract run in this unit' } else { 'no user-supplied MFGUnlocker.dll (-XeMfgDllPath / OBS_NR_TEST_XEMFG_DLL)' })
     blocked = @(@($allRows | Where-Object { $_.status -eq 'BLOCKED' } | ForEach-Object { "$($_.arm) [$($_.extent)]: $($_.reason)" }) + @('etw-presentmon: PresentMon not installed; ETW kernel providers require elevation and this session is not administrator'))
     peakVramDeltaBytes = $(if (@($allRows | Where-Object { $null -ne $_.peakVramDeltaBytes }).Count) { (@($allRows | ForEach-Object { $_.peakVramDeltaBytes } | Where-Object { $null -ne $_ }) | Measure-Object -Maximum).Maximum } else { $null })
     peakVramNote = 'per-arm peak sampled through Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory during trial 1; system-wide dedicated usage'

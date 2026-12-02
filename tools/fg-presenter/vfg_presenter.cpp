@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "native_vfg.h"
-#include "anr_fg_backend.h"
-#include "pushflow_backend.h"
 #include "vfg_adaptive_fg.h"
 #include "vfg_cadence.h"
 #include "vfg_generation_scope.h"
@@ -12,7 +10,6 @@
 #include "vfg_trace.h"
 #include "xefg_presenter.h"
 #include "xefg_runtime.h"
-#include "xemfg_backend.h"
 #include <mmsystem.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -110,9 +107,7 @@ struct Feed {
     std::atomic_uint64_t heartbeat{clock_ns()};
     std::atomic_int result{-1};
     std::atomic_bool initializing{true};
-    std::atomic_bool pushflowActive{false};
     std::atomic<LONG> pendingAffinityLog{-1};
-    pushflow::PreviewMultiplier previewMultiplier;
     TraceSink trace;
     bool stopped() { return state(view) < 0 || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT; }
     bool active() { return state(view) == 1 && !stopped(); }
@@ -246,16 +241,42 @@ struct PendingPair {
 
 struct HalfRate {
     std::optional<uint64_t> lastNew, first;
-    bool skip(DedupMode mode, uint64_t serial, bool same) {
+    std::optional<uint64_t> duplicatePass, inversePair;
+    bool rephaseOnNextNew{};
+    bool skip(DedupMode mode, uint64_t serial, bool same, bool nrDedupReused) {
         if (mode != DedupMode::Adaptive60To30 && mode != DedupMode::Fixed60To30) {
             first.reset();
+            duplicatePass.reset();
+            inversePair.reset();
             if (!same) lastNew = serial;
             return same;
         }
+        if (mode == DedupMode::Fixed60To30) same |= nrDedupReused;
         if (!first && same && lastNew && serial - *lastNew == 1) first = lastNew;
         const bool second = first && (serial - *first) % 2 == 1;
         if (mode == DedupMode::Adaptive60To30 && second && !same) first.reset();
-        if (mode == DedupMode::Fixed60To30 && first) return second;
+        if (mode == DedupMode::Fixed60To30 && first) {
+            if (!second) {
+                duplicatePass = same ? std::optional{serial} : std::nullopt;
+                // An original on the pass slot, followed by two repeats, is
+                // the three-tick hold where 59.94 Hz slips one 60 Hz tick.
+                rephaseOnNextNew = nrDedupReused || (lastNew && serial - *lastNew == 2);
+            } else {
+                const bool inverted = !same && duplicatePass && serial - *duplicatePass == 1;
+                const bool confirmed = inverted && (rephaseOnNextNew || (inversePair && serial - *inversePair == 2));
+                duplicatePass.reset();
+                if (confirmed) {
+                    first = serial;
+                    lastNew = serial;
+                    inversePair.reset();
+                    return false;
+                }
+                inversePair = inverted ? std::optional{serial} : std::nullopt;
+            }
+            if (!same) lastNew = serial;
+            // Trusted repeats carry no usable NR flow even on the old pass slot.
+            return second || nrDedupReused;
+        }
         if (!same) lastNew = serial;
         return same;
     }
@@ -306,7 +327,7 @@ void frames(Feed& f)
     const uint32_t previewLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
     const auto requested = f.cliMultiplier <= 1 ? 1u :
         std::clamp<uint32_t>(f.view.multiplier ? f.view.multiplier : f.cliMultiplier, 2, previewLimit);
-    auto mult = f.previewMultiplier.effective(requested);
+    auto mult = requested;
     // XeFG may carry five generated frames (6x); every other backend keeps 4.
     const uint32_t cadenceLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
     // Official XeFG is the 2x path. The runtime is admitted before any GPU
@@ -334,6 +355,9 @@ void frames(Feed& f)
     const bool split = splitRequested && f.view.backend != Backend::XeFg;
     if (splitRequested && !split) fprintf(f.log, "event=xefg_split_compare_unsupported requested=1\n");
     f.split.reset(split);
+    // DXGI can hold driver interfaces until the swapchain and its GPU
+    // resources are released. Keep NVAPI initialized through their teardown.
+    std::optional<ReflexContext> reflexOwner;
     Gpu gpu(f.view, f.window, mult, !xeFgOwnsPresent);
     if (auto* swap = gpu.swapchain()) {
         DXGI_SWAP_CHAIN_DESC1 descriptor{};
@@ -346,8 +370,12 @@ void frames(Feed& f)
                 static_cast<unsigned>(descriptor.Scaling), descriptor.BufferCount, descriptor.Flags);
         }
     }
-    ReflexContext reflex(f.view.backend == Backend::NativeVfg ? gpu.d3d_device() : nullptr,
+    auto& reflex = reflexOwner.emplace(f.view.backend == Backend::NativeVfg ? gpu.d3d_device() : nullptr,
         f.view.backend == Backend::NativeVfg ? gpu.drawQueue.Get() : nullptr, f.log);
+    struct ReflexDetach {
+        ReflexContext& reflex;
+        ~ReflexDetach() { reflex.detach_gpu(); }
+    } reflexDetach{reflex};
     LONG lastReflex = -1;
     auto sync_reflex = [&]() {
         const LONG want = InterlockedCompareExchange(&f.view.lowLatency, 0, 0) ? 1 : 0;
@@ -371,18 +399,12 @@ void frames(Feed& f)
     ipc::Consumer consumer(gpu.ipcQueue.Get(), {f.view.mapping, f.view.generation}, ipc::identity(f.parent));
     FaultGuard innerFault{f.view};
     std::unique_ptr<IFgBackend> backend;
-    PushFlowBackend* pushflowBackend{};
-    AnrFgBackend* anrBackend{};
-    XeMfgBackend* xeMfgBackend{};
     IFgBackend* vfg{};
-    const auto userClosing = [&f] { return read_exit_reason(f.view) == ExitReason::UserClosed; };
     const auto drain_failure = [&] {
         stamp_exit_reason(f.view, ExitReason::Fault);
         InterlockedExchange(&f.view.drainFailed, 1);
-        const bool userClosed = f.view.backend == Backend::PushFlow &&
-            read_exit_reason(f.view) == ExitReason::UserClosed;
         ShowWindowAsync(f.window, SW_HIDE);
-        TerminateProcess(GetCurrentProcess(), userClosed ? 0u : 5u);
+        TerminateProcess(GetCurrentProcess(), 5u);
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
     };
     uint64_t flowUnavailable = 0;
@@ -429,37 +451,6 @@ void frames(Feed& f)
             backend = std::make_unique<NativeVfg>(f.runtime, gpu, f.view, f.view.gpuShotChange != 0, [&f] { f.beat(); });
             vfg = backend.get();
             break;
-        case Backend::PushFlow: {
-            if (!f.view.pushflowRuntimeDir[0]) {
-                fprintf(f.log, "event=pushflow_runtime_missing_fallback_1x\n");
-                break;
-            }
-            auto owner = std::make_unique<PushFlowBackend>();
-            pushflowBackend = owner.get();
-            backend = std::move(owner);
-            f.pushflowActive.store(true);
-            InterlockedExchange(&f.view.pushflowActive, 1);
-            if (pushflowBackend->open({f.view, f.log, [&f] { f.beat(); }, userClosing, 0, &f.previewMultiplier}, &gpu))
-                vfg = pushflowBackend;
-            else if (pushflowBackend->runtime_fault())
-                check(E_FAIL, "PushFlow initialization fault");
-            else {
-                f.pushflowActive.store(false);
-                InterlockedExchange(&f.view.pushflowActive, 0);
-            }
-            break;
-        }
-        case Backend::AnrExperimental: {
-            auto owner = std::make_unique<AnrFgBackend>();
-            anrBackend = owner.get();
-            backend = std::move(owner);
-            if (anrBackend->open({gpu.d3d_device(), gpu.drawQueue.Get(), {f.view.width, f.view.height},
-                    f.view.generation, f.view.anrDllPath, f.view.experimentalAnrOptIn == 1, f.log, &gpu,
-                    nullptr, f.view.transportIntervalNs}))
-                vfg = anrBackend;
-            mult = std::min(mult, anrBackend->multiplier_limit());
-            break;
-        }
         case Backend::XeFg: {
             if (!xeFgOwnsPresent || !xefgRuntime) {
                 fprintf(f.log, "event=xefg_unavailable_fallback_1x\n");
@@ -478,21 +469,6 @@ void frames(Feed& f)
             if (configured >= 2 && configured <= 6) mult = configured;
             backend = std::move(owner);
             vfg = backend.get();
-            break;
-        }
-        case Backend::XeMfg: {
-            auto owner = std::make_unique<XeMfgBackend>();
-            xeMfgBackend = owner.get();
-            backend = std::move(owner);
-            if (xeMfgBackend->open({gpu.d3d_device(), gpu.drawQueue.Get(), {f.view.width, f.view.height},
-                    f.view.generation, std::wstring(f.view.xemfgDllPath), std::wstring(f.view.xessRuntimeDir),
-                    f.view.experimentalXeMfgOptIn == 1, mult, f.log, &gpu, nullptr,
-                    f.view.transportIntervalNs})) {
-                vfg = xeMfgBackend;
-                mult = std::min(mult, xeMfgBackend->multiplier_limit());
-            } else {
-                fprintf(f.log, "event=xemfg_unavailable_fallback_1x\n");
-            }
             break;
         }
         }
@@ -539,7 +515,8 @@ void frames(Feed& f)
     bool shown = false;
     bool validSharedChain = false;
     ContentHistory history;
-    UniqueCadence cadence;
+    PresenterCadence cadence;
+    OriginalLateness originalLateness;
     uint64_t lastOriginalTarget{};
     uint64_t lastPeriod{}, lastLockedPeriod{};
     bool sawRepeat = false;
@@ -580,6 +557,11 @@ void frames(Feed& f)
     DedupMode lastMode = DedupMode::OffExact;
     bool wasLive = false;
     uint64_t dedupSamples = 0, repeats = 0, decimated = 0;
+    struct FrameSummary {
+        uint64_t originals{}, repeats{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropOrigLate{}, dropFlow{}, resets{};
+    } summary;
+    const bool summarizeFrames = vfg && !vfg->owns_presentation();
+    uint64_t summaryStart = clock_ns();
     uint64_t hudWindowStart = clock_ns();
     uint64_t hudOrigFrames = 0, hudPresentedFrames = 0;
     uint32_t lastHudPos = UINT32_MAX;
@@ -618,6 +600,7 @@ void frames(Feed& f)
         DedupMode mode;
         bool live;
         bool sharedPair{};
+        std::optional<unsigned> previousTransport;
         uint64_t compareStart{};
     };
     std::optional<Incoming> incoming;
@@ -638,6 +621,7 @@ void frames(Feed& f)
         while (!queue.empty()) { retire(reason); queue.pop_front(); }
     };
     const auto reset = [&](const char* reason) {
+        ++summary.resets;
         drain(reason);
         history.invalidate();
         gpu.discard_compare();
@@ -648,6 +632,21 @@ void frames(Feed& f)
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
         sawRepeat = staticHold = false;
         validSharedChain = false;
+    };
+    const auto recover_late = [&](uint64_t overdueNs) {
+        if (originalLateness.requires_reset(overdueNs)) {
+            reset("late");
+            return;
+        }
+        // The missed pair is not a presentation anchor. A lookahead compare
+        // against it must also be discarded, but input continuity remains valid.
+        drain("late_pair");
+        history.invalidate();
+        gpu.discard_compare();
+        if (incoming) incoming->compareStart = 0;
+        hudReset = true;
+        validSharedChain = false;
+        lastOriginalTarget = 0;
     };
     const auto ingest = [&] {
         std::array<unsigned, 2 * batch_capacity> pins{};
@@ -699,13 +698,14 @@ void frames(Feed& f)
         const PairTelemetry telemetry{1, 0, hudEnabled, false,
             InterlockedCompareExchange(&f.view.pacingRepair, 0, 0) != 0, InterlockedCompareExchange(&f.view.adaptiveFg, 0, 0) != 0,
             InterlockedCompareExchange(&f.view.adaptiveTargetFps, 0, 0)};
+        const auto previousTransport = history.latest_admitted();
         const auto step = history.observe(index, b, next.previous.has_value());
         if (step.stale) {
             record(f, "input", b, nullptr, 0, telemetry, 0, receivedNs);
             record(f, "drop_original_stale", b, nullptr, 0, telemetry);
             return;
         }
-        if (!step.continuous) reset("discontinuity");
+        if (!step.continuous) { reset("discontinuity"); originalLateness = {}; }
         const auto tick = b.obsTick ? b.obsTick : b.timestampNs;
         if (tick <= INT64_MAX) transportNs = transport.observe(static_cast<int64_t>(tick));
         const auto mode = static_cast<DedupMode>(InterlockedCompareExchange(&f.view.dedupMode, 0, 0));
@@ -713,7 +713,7 @@ void frames(Feed& f)
         if (lastMode != mode) { halfRate = {}; rate.reset(); lastMode = mode; }
         if (wasLive != live) { liveClock.reset(); lastOriginalTarget = 0; wasLive = live; }
         incoming.emplace(Incoming{*next.current, telemetry, receivedNs, index, step.continuous, vfg && !backendFault, mode, live,
-            next.hasValidSharedMv});
+            next.hasValidSharedMv, step.continuous && previousTransport ? std::optional{previousTransport->index} : std::nullopt});
     };
     const auto advance = [&](uint64_t& wake) {
         auto& p = queue.front();
@@ -722,8 +722,9 @@ void frames(Feed& f)
         const auto& a = p.prevFrame.frame;
         const auto index = p.currFrame.index;
         if (now > p.deadlineNs) {
+            ++summary.dropOrigLate;
             record(f, "drop_original_late", b, nullptr, 0, p.telemetry);
-            reset("late");
+            recover_late(now - p.deadlineNs);
             return true;
         }
         const auto due = p.due();
@@ -739,17 +740,8 @@ void frames(Feed& f)
             const auto& ticket = *p.ticket;
             const unsigned sub = p.nextSub;
             const auto cutoff = std::min(p.plan.target(sub + 1), p.plan.synthetic_cutoff(sub) + p.extraNs);
-            bool ready = false, suppressed = false;
-            if (now < cutoff) {
-                if (anrBackend) {
-                    switch (anrBackend->output(ticket, sub)) {
-                    case AnrFgBackend::Output::Ready: ready = true; break;
-                    case AnrFgBackend::Output::Suppressed: suppressed = true; break;
-                    case AnrFgBackend::Output::Pending: break;
-                    }
-                } else ready = vfg->subframe_ready(ticket, sub);
-                if (!ready && !suppressed) { wake = std::min(wake, cutoff); return retry(); }
-            }
+            const bool ready = now < cutoff && vfg->subframe_ready(ticket, sub);
+            if (now < cutoff && !ready) { wake = std::min(wake, cutoff); return retry(); }
             if (ready) {
                 refresh_hud(false);
                 reflex.oob_marker(ReflexMarker::OutOfBandRenderSubmitStart, p.fid, sub);
@@ -761,9 +753,14 @@ void frames(Feed& f)
                 }, ticket.prevIndex, ticket.currIndex, f.view.gpuShotChange != 0, p.shotParity, compose, sub - 1, ticket.slotParity};
                 const auto id = gpu.try_present_synthetic(synthetic, cutoff, split ? static_cast<int>(index) : -1,
                     split ? f.split.current() : 50, split && f.split.swapped());
+                if (id) ++summary.subOk;
+                else ++summary.subBusy;
                 reflex.oob_marker(ReflexMarker::OutOfBandPresentEnd, p.fid, sub);
                 record(f, id ? "present_vfg_subframe" : "drop_vfg_present_busy", b, &a, id.value_or(0), p.telemetry, now - due);
-            } else record(f, suppressed ? "drop_vfg_provider_disabled" : "drop_vfg_subframe_late", b, &a, 0, p.telemetry);
+            } else {
+                ++summary.subLate;
+                record(f, "drop_vfg_subframe_late", b, &a, 0, p.telemetry);
+            }
             ++p.nextSub;
             return true;
         }
@@ -797,7 +794,12 @@ void frames(Feed& f)
         }
         if (!p.repeat) reflex.marker(ReflexMarker::PresentEnd, p.fid);
         record(f, p.repeat ? split ? "present_repeat_split" : "present_repeat_original" : "present_original", b, nullptr, pid, p.telemetry);
-        if (!p.repeat) { history.retain(index, b); gpu.enter_steady_state(); }
+        if (!p.repeat) {
+            ++summary.originals;
+            history.retain(index, b);
+            gpu.enter_steady_state();
+            originalLateness.presented();
+        }
         retire("present");
         if (!p.repeat) lastOriginalTarget = p.plan.originalNs;
         queue.pop_front();
@@ -809,7 +811,7 @@ void frames(Feed& f)
             static_cast<unsigned>(lastMode), dedupSamples, repeats, decimated, contentFps, int(halfRate.first.has_value()),
             flowUnavailable);
     };
-    const auto admit = [&] {
+    const auto admit = [&](bool canQueue) {
         const auto b = incoming->copy.frame;
         const auto index = incoming->index;
         const auto continuous = incoming->continuous;
@@ -826,10 +828,12 @@ void frames(Feed& f)
             if (comparedNs) record(f, comparison, b, &anchor->frame, 0, telemetry, compareWorkNs, comparedNs);
             incoming.reset();
         };
-        if (clock_ns() > b.arrivalNs + 50 * ms) {
+        const auto now = clock_ns();
+        if (const auto deadline = b.arrivalNs + 50 * ms; now > deadline) {
             record_input();
+            ++summary.dropOrigLate;
             record(f, "drop_original_late", b, nullptr, 0, telemetry);
-            reset("late");
+            recover_late(now - deadline);
             return true;
         }
         // Avoid ever entering a blocking Present behind an uncompleted IPC dependency.
@@ -839,31 +843,44 @@ void frames(Feed& f)
         const bool nrDedupReused = imported[index].owner == ipc::FlowOwner::NrOwned &&
             imported[index].provenance == ipc::FlowProvenance::DedupReused;
         const bool rawValidFlow = flow_routing(imported[index]) == FlowRouting::Shared;
+        const auto tick = b.obsTick ? b.obsTick : b.timestampNs;
+        const auto interval = f.view.transportIntervalNs ? f.view.transportIntervalNs :
+            previousObsTick && tick > previousObsTick ? tick - previousObsTick : 0;
+        const bool transport60 = interval >= 16'393'443 && interval <= 16'949'152;
+        const bool fixed = transport60 && mode == DedupMode::Fixed60To30;
         bool same = false;
         if ((interpolate || telemetry.hudLock) && anchor) {
             if (!incoming->compareStart) {
+                // At 30/24 Hz 4x, the previous original still owns the only
+                // synthesis batch slot. Run the next comparison while it
+                // waits to present, without starting a second CUDA batch.
                 while (std::any_of(queue.begin(), queue.end(), [&](const auto& p) {
                     return p.ticket && p.shotParity == shotParity;
                 })) ++shotParity;
-                if (!gpu.begin_compare(anchor->index, index, compareReady.h, static_cast<uint32_t>(mode), shotParity)) return false;
+                // Fixed phase follows adjacent transport images, including frames
+                // it skipped. The shot detector still follows the output pair.
+                const auto compareIndex = fixed ? incoming->previousTransport.value_or(anchor->index) : anchor->index;
+                if (!gpu.begin_compare(compareIndex, index, compareReady.h, static_cast<uint32_t>(mode),
+                    shotParity, anchor->index)) return false;
                 incoming->compareStart = clock_ns();
             }
+            if (!canQueue) return false;
             const auto compared = gpu.compare_result();
             if (!compared) return false;
             comparedNs = clock_ns(); compareWorkNs = comparedNs - incoming->compareStart;
             telemetry.shotSlot = shotParity = compared->parity; telemetry.shotCut = compared->cut;
             same = compared->same || (mode != DedupMode::OffExact && nrDedupReused);
-        } else if (incoming->compareStart) gpu.discard_compare();
-        const auto tick = b.obsTick ? b.obsTick : b.timestampNs;
-        const auto interval = f.view.transportIntervalNs ? f.view.transportIntervalNs :
-            previousObsTick && tick > previousObsTick ? tick - previousObsTick : 0;
+        } else {
+            if (!canQueue) return false;
+            if (incoming->compareStart) gpu.discard_compare();
+        }
         previousObsTick = tick;
-        const bool transport60 = interval >= 16'393'443 && interval <= 16'949'152;
-        const bool skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same);
+        if (fixed) same |= nrDedupReused;
+        const bool skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
         ++dedupSamples;
-        if (skip && same) ++repeats;
-        if (skip && !same) ++decimated;
         if (skip && anchor) {
+            if (same) { ++repeats; ++summary.repeats; }
+            else { ++decimated; ++summary.decimated; }
             if (lastChangedNs && b.timestampNs >= lastChangedNs && b.timestampNs - lastChangedNs >= 500 * ms) staticHold = true;
             contentFps = rate.observe(b.timestampNs, uniqueOrdinal, staticHold);
             sawRepeat = true;
@@ -926,7 +943,8 @@ void frames(Feed& f)
         // transport ticks; liveAnchor=0 keeps the pre-v5 gate so a 17/50 ms
         // dedup burst is a discontinuity, not a 30 Hz cadence lock.
         const auto lockedPeriod = interpolate ? cadence.observe(timestamp,
-            live ? cadence_max_interval_live_ns : cadence_max_interval_legacy_ns) : 0;
+            live ? cadence_max_interval_live_ns : cadence_max_interval_legacy_ns,
+            continuous && !repairing && mode != DedupMode::OffExact && !telemetry.shotCut) : 0;
         if (lockedPeriod && lockedPeriod != lastLockedPeriod) {
             trace(f, "event=cadence_locked period_ns=%llu repairing=%d\n",
                 static_cast<unsigned long long>(lockedPeriod), repairing ? 1 : 0);
@@ -1005,8 +1023,10 @@ void frames(Feed& f)
         reflex.marker(ReflexMarker::SimulationEnd, fid);
         reflex.marker(ReflexMarker::RenderSubmitStart, fid);
         if (routing == FlowRouting::NrUnavailable) {
-            if (vfg && anchor && plan.originalNs)
+            if (vfg && anchor && plan.originalNs) {
+                ++summary.dropFlow;
                 record(f, "drop_vfg_flow_unavailable", b, &anchor->frame, 0, telemetry);
+            }
         } else if (interpolate && anchor && plan.originalNs) {
             const auto& a = anchor->frame;
             const auto stageStart = clock_ns();
@@ -1014,14 +1034,13 @@ void frames(Feed& f)
             const FgPairDesc pair{gpu.input[anchor->index].Get(), gpu.input[index].Get(), a.serial, b.serial, activeMult,
                 !continuous, telemetry.shotCut, imported[index],
                 [&] { record(f, "stage_queued", b, &a, 0, telemetry, clock_ns() - stageStart); },
-                [&](uint64_t workNs) { record(f, pushflowBackend ? "pushflow_enqueued" : "cuda_enqueued", b, &a, 0, telemetry, workNs); }};
+                [&](uint64_t workNs) { record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs); }};
             if (const auto ticket = pairLate ? std::nullopt : vfg->try_submit_pair(pair, anchor->index, index)) {
                 pending.ticket.emplace(*ticket);
                 retired[ticket->slotParity].reset(); // The backend proved both GPU timelines complete.
                 trace(f, "event=pair_admitted b=%llu bank=%u shot_slot=%u depth=%zu prior_fence=%llu completed=%llu\n",
                     b.serial, ticket->slotParity, shotParity, queue.size(), lastRetire[ticket->slotParity], pairRetireFence->GetCompletedValue());
             } else {
-                if (anrBackend && anrBackend->faulted()) pending.telemetry.multiplier = 1;
                 const bool waiting = std::any_of(retired.begin(), retired.end(), [](const auto& bank) { return bank.has_value(); });
                 record(f, pairLate ? "drop_vfg_pair_late" : waiting ? "drop_vfg_gpu_busy" : "drop_vfg_stage_busy", b, &a, 0, pending.telemetry);
             }
@@ -1036,22 +1055,31 @@ void frames(Feed& f)
                 b.serial, timing.locked, timing.clockDriftPpm, timing.callbackMinusAnchorMs, timing.callbackJitterMs,
                 timing.phaseMs, timing.deadlineExtraMs, timing.snaps, timing.fgHeld, pending.plan.originalNs ? pending.plan.originalNs : b.arrivalNs);
         }
-        pending.deadlineNs = pending.plan.originalNs ? pending.plan.originalNs + 5 * ms + pending.extraNs : b.arrivalNs + 50 * ms;
+        pending.deadlineNs = pending.plan.originalNs ?
+            pending.plan.originalNs + OriginalLateness::grace(pending.plan.periodNs) + pending.extraNs : b.arrivalNs + 50 * ms;
         return true;
     };
-    while (f.active() && !(pushflowBackend && pushflowBackend->runtime_fault())) {
+    while (f.active()) {
         if (faultArm.h && WaitForSingleObject(faultArm.h, 0) == WAIT_OBJECT_0) throw std::runtime_error("test_live_consumer_fault");
         if (const LONG aff = f.pendingAffinityLog.exchange(-1, std::memory_order_acq_rel); aff >= 0)
             fprintf(f.log, "event=display_affinity affinity=0x%lX\n", static_cast<DWORD>(aff));
         sync_reflex(); sync_affinity(); sync_hud_lock();
         const auto now = clock_ns();
+        if (summarizeFrames && now - summaryStart >= 5000 * ms) {
+            fprintf(f.log, "event=vfg_frame_summary window_ms=%llu backend=%s originals=%llu repeats=%llu decimated=%llu "
+                "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f\n",
+                (now - summaryStart) / ms, vfg->name(), summary.originals, summary.repeats, summary.decimated,
+                summary.subOk, summary.subLate, summary.subBusy, summary.dropOrigLate, summary.dropFlow, summary.resets, contentFps);
+            summary = {};
+            summaryStart = now;
+        }
         auto wake = now + 4 * ms;
         bool stalled = false;
         for (auto& bank : retired) if (bank) {
             const auto completed = pairRetireFence->GetCompletedValue();
             if (completed == UINT64_MAX) check(DXGI_ERROR_DEVICE_REMOVED, "pair retirement device lost");
-            if (completed >= bank->value && (backendFault || (anrBackend ? anrBackend->pair_complete(bank->ticket) :
-                    vfg->subframe_ready(bank->ticket, bank->ticket.lastSubmittedSub)))) {
+            if (completed >= bank->value && (backendFault ||
+                    vfg->subframe_ready(bank->ticket, bank->ticket.lastSubmittedSub))) {
                 bank.reset();
             } else if (now - bank->since >= 1500 * ms) {
                 if (!recoverySince) {
@@ -1072,7 +1100,10 @@ void frames(Feed& f)
             if (!incoming) ingest();
             if (!f.active()) break;
             const bool advanced = !queue.empty() && advance(wake);
-            const bool admitted = incoming && queue.size() < batchCapacity && admit();
+            const bool canQueue = queue.size() < batchCapacity;
+            const bool canCompareAhead = incoming && !canQueue && vfg && !vfg->owns_presentation() &&
+                lastPeriod >= period_30hz && mult == max_multiplier && !incoming->compareStart;
+            const bool admitted = incoming && (canQueue || canCompareAhead) && admit(canQueue);
             if (advanced || admitted) { f.beat(); continue; }
             if (incoming && queue.size() < batchCapacity) wake = std::min(wake, clock_ns() + 350'000);
         }
@@ -1083,9 +1114,8 @@ void frames(Feed& f)
     if (incoming) record(f, "input", incoming->copy.frame, nullptr, 0, incoming->telemetry, 0, incoming->receivedNs);
     if (dedupSamples) log_dedup();
     };
-    const auto shutdown = [&](bool threw) {
+    const auto shutdown = [&](bool) {
     gpu.discard_compare();
-    if (threw && pushflowBackend) pushflowBackend->generation_fault();
     PostMessageW(f.window, WM_CANCELMODE, 0, 0);
     // Both queues must be idle before releasing their resources or acknowledging
     // a resize. In particular, a successful Present only submits draw work.
@@ -1105,13 +1135,11 @@ void frames(Feed& f)
             drain_failure();
     };
     try {
-        if (pushflowBackend) pushflowBackend->synchronize();
         drain(gpu.ipcQueue.Get(), 1);
         drain(gpu.drawQueue.Get(), 2);
-        if (vfg && !pushflowBackend && !anrBackend) vfg->synchronize(); // Do not acknowledge a failed CUDA drain.
+        if (vfg) vfg->synchronize(); // Do not acknowledge a failed CUDA drain.
     } catch (const std::exception& error) {
-        if (f.view.backend != Backend::PushFlow)
-            fprintf(f.log, "event=error message=%s\n", error.what());
+        fprintf(f.log, "event=error message=%s\n", error.what());
         drain_failure();
     } catch (...) {
         drain_failure();
@@ -1120,37 +1148,15 @@ void frames(Feed& f)
         fprintf(f.log, "event=test_teardown_stalled delay_ms=%lu\n", stall);
         Sleep(stall);
     }
-    const bool pushflowFault = pushflowBackend && pushflowBackend->runtime_fault();
     try {
-        if (anrBackend || xeMfgBackend) {
-            const auto shared = anrBackend ? anrBackend->guide_stats() : xeMfgBackend->guide_stats();
-            const auto unavailable = shared.sharedUnavailable + flowUnavailable;
-            const auto pairs = shared.sharedHits + unavailable;
-            fprintf(f.log, "event=shared_flow_summary fg_ofa_exec_count=%llu shared_mv_hits=%llu "
-                "shared_mv_resets=%llu shared_mv_unavailable=%llu shared_mv_pairs=%llu shared_mv_hit_rate=%.4f\n",
-                static_cast<unsigned long long>(shared.ofaExecutions),
-                static_cast<unsigned long long>(shared.sharedHits),
-                static_cast<unsigned long long>(shared.sharedResets),
-                static_cast<unsigned long long>(unavailable),
-                static_cast<unsigned long long>(pairs),
-                pairs ? static_cast<double>(shared.sharedHits) / static_cast<double>(pairs) : 0.0);
-        }
         if (backend && !backend->close()) drain_failure();
     } catch (...) {
         drain_failure();
     }
     backend.reset();
-    f.pushflowActive.store(false);
-    InterlockedExchange(&f.view.pushflowActive, 0);
-    if (consumer.close() != ipc::Status::Closed) {
-        if (f.view.backend == Backend::PushFlow) drain_failure();
-        check(E_FAIL, "IPC drain incomplete");
-    }
+    if (consumer.close() != ipc::Status::Closed) check(E_FAIL, "IPC drain incomplete");
     f.split.reset(false);
-    const bool closed = userClosing();
-    if (pushflowFault && !threw && !closed)
-        check(E_FAIL, "PushFlow inference fault");
-    return closed && f.view.backend == Backend::PushFlow;
+    return false;
     };
     run_generation(work, shutdown, f.view.backend != Backend::NativeVfg);
 }

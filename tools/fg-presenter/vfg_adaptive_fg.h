@@ -11,21 +11,17 @@
 #include <windows.h>
 
 namespace nr::fg::vfg {
-enum class AdaptiveBackend : uint8_t { NativeVfg, PushFlow, AnrExperimental, XeFg = 3, XeMfg = 4 };
+enum class AdaptiveBackend : uint8_t { NativeVfg = 0, XeFg = 3 };
 
 [[nodiscard]] constexpr bool selectable_multiplier(AdaptiveBackend backend, uint32_t multiplier) noexcept
 {
     switch (backend) {
     case AdaptiveBackend::NativeVfg:
-    case AdaptiveBackend::PushFlow:
-    case AdaptiveBackend::AnrExperimental:
         return multiplier >= 2 && multiplier <= 4;
-    // The official XeSS 2D presenter owns the proxy swapchain and only exposes the
-    // documented 2x mode; extended 3x/4x cadence stays on the opt-in XeMFG backend.
+    // This selector models stock XeFG; the presenter uses its measured
+    // provider count directly when extended pacing is enabled.
     case AdaptiveBackend::XeFg:
         return multiplier == 2;
-    case AdaptiveBackend::XeMfg:
-        return multiplier >= 2 && multiplier <= 4;
     }
     return false;
 }

@@ -51,8 +51,7 @@ function Invoke-XeFgReparse {
  $script:L='en';$Version='test';$RuntimeRel='bin\64bit\nvngx_dlssnr.dll';$SrRel='bin\64bit\dlss\nvngx_dlss.dll'
  $VfgDirRel='bin\64bit\nvidia-vfg';$VfgDlls=@()
  $Yes=$true;$SkipOptional=$true;$RuntimeDecided=$false;$InstallXeFg=$false;$XeSsRuntimeDir='';$XeSsSdkZip=''
- $DownloadOptional=$false;$DownloadPushFlow=$false;$SkipPushFlow=$true
- $PushFlowRuntimeDir='';$PushFlowModelsDir='';$PushFlowModelZipUrl='';$PushFlowModelZipSha=''
+ $DownloadOptional=$false
  $StageCleanupDir='';$ObsDir='';$Lang='en';$SrRuntime='';$VfgRuntimeDir='';$Runtime=''
  function Say{}
  function Show-Screen{}
@@ -72,7 +71,7 @@ function Invoke-XeFgReparse {
  $manifest=[ordered]@{}
  $manifest['obs-plugins\64bit\obs-nr-filter.dll']='unused'
  $installRefusal=$null
- try{Install-Files $root '' '' '' $manifest @{runtime='';models=''} $source}catch{$installRefusal=$_.Exception.Message}
+ try{Install-Files $root '' '' '' $manifest $source}catch{$installRefusal=$_.Exception.Message}
  Assert ($installRefusal -and $installRefusal.Contains('XeSS runtime path must not contain a reparse point')) 'Install-Files must refuse the junction before hashing or copying'
  Assert (!(Test-Path -LiteralPath (Join-Path $root 'obs-plugins\64bit\obs-nr-filter.dll'))) 'junction refusal must write no payload'
  $state=[pscustomobject]@{obsDir=$root;ownedFiles=@([pscustomobject]@{relative='bin\64bit\xess-fg\libxess_fg.dll';hash='unused';backup=''})}

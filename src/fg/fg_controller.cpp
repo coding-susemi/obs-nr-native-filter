@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
-#include "anr_dll_validator.h"
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -67,57 +65,13 @@ void require(bool ok, const char* op)
 }
 // Exhaustive backend policy helpers: a new Backend enumerator is a compile error
 // here instead of silently inheriting a negated check somewhere else.
-constexpr bool backend_is_pushflow(Backend backend) noexcept
-{
-    switch (backend) {
-    case Backend::NativeVfg:
-    case Backend::AnrExperimental:
-    case Backend::XeFg:
-    case Backend::XeMfg:
-        return false;
-    case Backend::PushFlow:
-        return true;
-    }
-    return false;
-}
-constexpr bool backend_is_anr(Backend backend) noexcept
-{
-    switch (backend) {
-    case Backend::NativeVfg:
-    case Backend::PushFlow:
-    case Backend::XeFg:
-    case Backend::XeMfg:
-        return false;
-    case Backend::AnrExperimental:
-        return true;
-    }
-    return false;
-}
 constexpr bool backend_uses_native_vfg(Backend backend) noexcept
 {
-    switch (backend) {
-    case Backend::NativeVfg:
-        return true;
-    case Backend::PushFlow:
-    case Backend::AnrExperimental:
-    case Backend::XeFg:
-    case Backend::XeMfg:
-        return false;
-    }
-    return false;
+    return backend == Backend::NativeVfg;
 }
 constexpr bool backend_supports_auto_fallback(Backend backend) noexcept
 {
-    switch (backend) {
-    case Backend::NativeVfg:
-        return false;
-    case Backend::PushFlow:
-    case Backend::AnrExperimental:
-    case Backend::XeFg:
-    case Backend::XeMfg:
-        return true;
-    }
-    return false;
+    return backend == Backend::XeFg;
 }
 // Preview multiplier ceiling per backend. max_multiplier stays the local limit;
 // only the opt-in XeFG session may ask its provider for five generated frames
@@ -129,29 +83,11 @@ constexpr uint32_t backend_multiplier_limit(Backend backend) noexcept
 // xefg_swapchain_result_t::XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT. src/fg
 // does not include the vendored SDK; the value is fixed by the published ABI.
 constexpr LONG xefg_invalid_argument = -4;
-// A degraded 1x session must not carry the failed backend's runtime selection
-// into the recovery child: multiplier 1 is accepted with those fields cleared.
+// A degraded 1x session must not carry the failed XeGF runtime selection into
+// the recovery child: multiplier 1 is accepted with that field cleared.
 void clear_backend_fields(LaunchOptions& options) noexcept
 {
-    switch (options.backend) {
-    case Backend::NativeVfg:
-        break;
-    case Backend::PushFlow:
-        options.pushflowRuntimeDir.clear();
-        break;
-    case Backend::AnrExperimental:
-        options.anrDllPath.clear();
-        options.experimentalAnrOptIn = 0;
-        break;
-    case Backend::XeFg:
-        options.xessRuntimeDir.clear();
-        break;
-    case Backend::XeMfg:
-        options.xessRuntimeDir.clear();
-        options.xemfgDllPath.clear();
-        options.experimentalXeMfgOptIn = 0;
-        break;
-    }
+    if (options.backend == Backend::XeFg) options.xessRuntimeDir.clear();
 }
 std::wstring env_path(const wchar_t* key)
 {
@@ -186,13 +122,6 @@ bool has_vfg_dlls(const fs::path& dir)
            fs::is_regular_file(dir / L"nvVFXVideoFrameGeneration.dll", ec) &&
            fs::is_regular_file(dir / L"nvngxruntime.dll", ec) &&
            fs::is_regular_file(dir / L"cudart64_12.dll", ec);
-}
-bool has_pushflow_runtime(const fs::path& dir, PushFlowTier tier)
-{
-    const auto model = tier == PushFlowTier::Quality ? L"pushflow-quality.onnx" : L"pushflow-fast.onnx";
-    std::error_code ec;
-    return dir.is_absolute() && fs::is_regular_file(dir / L"onnxruntime.dll", ec) &&
-        fs::is_regular_file(dir / L"DirectML.dll", ec) && fs::is_regular_file(dir / L"models" / model, ec);
 }
 using VersionTriple = std::array<uint32_t, 3>;
 std::optional<VersionTriple> parse_version_dir(std::wstring_view name) noexcept
@@ -259,85 +188,6 @@ std::wstring default_log_path_candidate()
     const auto n = GetTempPathW(ARRAYSIZE(tmp), tmp);
     if (!n || n >= ARRAYSIZE(tmp)) throw ipc::Error(ipc::Status::ProtocolError, E_FAIL, "temp dir");
     return (fs::path(tmp) / L"obs-nr-vfg-presenter.log").lexically_normal().wstring();
-}
-fs::path marker_dir()
-{
-    const auto local = env_path(L"LOCALAPPDATA");
-    return local.empty() ? fs::path{} : fs::path(local) / L"obs-nr-native-filter";
-}
-constexpr char kUserClosedFallbackPayload[] = "reason=user_closed_marker_cleanup_failed\n";
-
-std::string format_marker_token_a(uint64_t token)
-{
-    char buf[24]{};
-    snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(token));
-    return buf;
-}
-std::optional<uint64_t> parse_token_from_filename(std::wstring_view name) noexcept
-{
-    constexpr std::wstring_view prefix = L"pushflow-starting-";
-    constexpr std::wstring_view suffix = L".txt";
-    if (name.size() != prefix.size() + 16 + suffix.size() ||
-        !name.starts_with(prefix) || !name.ends_with(suffix)) return std::nullopt;
-    const auto hex = name.substr(prefix.size(), 16);
-    uint64_t out = 0;
-    for (wchar_t ch : hex) {
-        out <<= 4;
-        if (ch >= L'0' && ch <= L'9') out |= static_cast<uint64_t>(ch - L'0');
-        else if (ch >= L'a' && ch <= L'f') out |= static_cast<uint64_t>(ch - L'a' + 10);
-        else if (ch >= L'A' && ch <= L'F') out |= static_cast<uint64_t>(ch - L'A' + 10);
-        else return std::nullopt;
-    }
-    return out ? std::optional<uint64_t>(out) : std::nullopt;
-}
-std::atomic<detail::MarkerMutexCreateFn> g_markerMutexCreateForTest{nullptr};
-HANDLE create_marker_mutex_checked(LPCWSTR name) noexcept
-{
-    if (const auto fn = g_markerMutexCreateForTest.load(std::memory_order_acquire)) {
-        return fn(nullptr, FALSE, name);
-    }
-    wchar_t failMode[8]{};
-    const auto len = GetEnvironmentVariableW(L"OBS_NR_TEST_MARKER_MUTEX_FAIL", failMode, ARRAYSIZE(failMode));
-    if (len == 1 && failMode[0] == L'1') {
-        SetLastError(ERROR_NO_SYSTEM_RESOURCES);
-        return nullptr;
-    }
-    if (len == 1 && failMode[0] == L'2') {
-        SetLastError(ERROR_ALREADY_EXISTS);
-        return CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    }
-    return CreateMutexW(nullptr, FALSE, name);
-}
-uint64_t allocate_marker_token(Handle& outLock)
-{
-    constexpr int maxCollisionAttempts = 64;
-    static std::atomic_uint64_t seq{1};
-    const uint64_t pidMix = static_cast<uint64_t>(GetCurrentProcessId()) << 32;
-    for (int attempt = 0; attempt < maxCollisionAttempts; ++attempt) {
-        const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t tok = pidMix ^ n ^ (clock_ns() & 0xFFFFFFFFULL);
-        if (tok == 0) continue;
-        const auto name = marker_mutex_name(tok);
-        Handle h{create_marker_mutex_checked(name.c_str())};
-        if (!h.value) break; // Non-collision creation failure must not spin or retry.
-        if (GetLastError() == ERROR_ALREADY_EXISTS) continue; // Bounded retry ONLY on confirmed name collision.
-        outLock = std::move(h);
-        return tok;
-    }
-    return 0;
-}
-bool is_marker_token_active(uint64_t token) noexcept
-{
-    if (!token) return false;
-    try {
-        const auto name = marker_mutex_name(token);
-        Handle h{OpenMutexW(SYNCHRONIZE, FALSE, name.c_str())};
-        if (h.value) return true;
-        // Only treat confirmed absence as dead; preserve other hosts' markers fail-closed on lookup errors.
-        return GetLastError() != ERROR_FILE_NOT_FOUND;
-    } catch (...) {
-        return true;
-    }
 }
 
 struct PendingIoWrite {
@@ -494,61 +344,6 @@ void write_event(const char* event) noexcept
     } catch (...) {
     }
 }
-bool clear_starting_marker(const fs::path& marks, uint64_t ownerToken, std::error_code& ec) noexcept
-{
-    ec.clear();
-    if (marks.empty()) {
-        ec = std::make_error_code(std::errc::no_such_file_or_directory);
-        return false;
-    }
-    try {
-        fs::remove(marks / starting_marker_filename(ownerToken), ec);
-        return !ec;
-    } catch (...) {
-        ec = std::make_error_code(std::errc::not_enough_memory);
-        return false;
-    }
-}
-bool read_bounded_marker_text(const fs::path& file, std::string& out) noexcept
-{
-    try {
-        std::ifstream in(file, std::ios::binary);
-        if (!in) return false;
-        char buf[129]{};
-        in.read(buf, 128);
-        const auto got = in.gcount();
-        if (in.bad() || (!in.eof() && in.peek() != std::char_traits<char>::eof())) return false;
-        out.assign(buf, static_cast<size_t>(got));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-struct ParsedUserClosedFallback {
-    bool valid{};
-    bool hasToken{};
-    uint64_t token{};
-};
-ParsedUserClosedFallback parse_user_closed_fallback(const fs::path& userClosedMark) noexcept
-{
-    std::string content;
-    if (!read_bounded_marker_text(userClosedMark, content)) return {};
-    if (content == kUserClosedFallbackPayload || content == "reason=user_closed_marker_cleanup_failed\r\n") {
-        return {true, false, 0};
-    }
-    constexpr std::string_view prefix = "token=";
-    if (!content.starts_with(prefix)) return {};
-    std::string_view sv(content);
-    sv.remove_prefix(prefix.size());
-    if (sv.ends_with("\r\n")) sv.remove_suffix(2);
-    else if (sv.ends_with("\n")) sv.remove_suffix(1);
-    if (sv.empty() || sv.size() > 16) return {};
-    uint64_t tok = 0;
-    const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), tok, 16);
-    if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || tok == 0) return {};
-    return {true, true, tok};
-}
-enum class MarkerCleanupStatus { NotNeeded, Pending, Succeeded, Failed };
 } // namespace
 
 namespace detail {
@@ -637,10 +432,6 @@ std::wstring resolve_log_path()
     });
     return path.wstring();
 }
-void set_marker_mutex_create_fn_for_test(MarkerMutexCreateFn fn) noexcept
-{
-    g_markerMutexCreateForTest.store(fn, std::memory_order_release);
-}
 } // namespace detail
 
 struct Controller::ChildSession {
@@ -648,9 +439,6 @@ struct Controller::ChildSession {
     Session* view{};
     HANDLE exitSettledEvent{};
     std::wstring logPath;
-    uint64_t markerOwnerToken{};
-    Handle markerTokenLock;
-    std::atomic<MarkerCleanupStatus> markerCleanupStatus{MarkerCleanupStatus::NotNeeded};
     std::jthread observer;
 
     ~ChildSession()
@@ -661,7 +449,6 @@ struct Controller::ChildSession {
             job = nullptr;
         }
         if (observer.joinable()) observer.join();
-        markerTokenLock.reset();
         if (exitSettledEvent) CloseHandle(exitSettledEvent);
         if (child) CloseHandle(child);
         if (view) UnmapViewOfFile(view);
@@ -699,78 +486,25 @@ std::wstring Controller::find_runtime_dir()
     return {};
 }
 
-std::wstring Controller::find_pushflow_dir(PushFlowTier tier)
-{
-    const std::array<fs::path, 4> candidates{env_path(L"OBS_NR_PUSHFLOW_RUNTIME"),
-        host_exe_dir() / L"pushflow", own_module_dir() / L"pushflow",
-        own_module_dir() / L".." / L".." / L"bin" / L"64bit" / L"pushflow"};
-    for (const auto& candidate : candidates) {
-        const auto dir = candidate.lexically_normal();
-        if (has_pushflow_runtime(dir, tier)) return dir.wstring();
-    }
-    return {};
-}
-
 Controller::Controller(const LaunchOptions& options) : Controller(options, false) {}
 
 Controller::Controller(const LaunchOptions& options, bool fallback) : options_(options)
 {
     Session header{};
     header.backend = options.backend;
-    header.pushflowTier = options.pushflowTier;
     header.gpuShotChange = options.gpuShotChange != 0;
-    header.experimentalAnrOptIn = options.experimentalAnrOptIn;
     header.dedupMode = static_cast<LONG>(options.dedupMode);
     header.liveAnchor = static_cast<LONG>(options.liveAnchor);
     header.transportIntervalNs = options.transportIntervalNs;
     header.launchEpoch = fallback ? 2 : 1;
-    header.experimentalXeMfgOptIn = options.experimentalXeMfgOptIn;
     header.xefgStabilityMask = xefg_stability_mask_for(options.backend, options.xefgStabilityMask);
     header.sharedNvofEnabled = options.sharedNvofEnabled;
-    require(options.pushflowRuntimeDir.size() < ARRAYSIZE(header.pushflowRuntimeDir) &&
-        options.anrDllPath.size() < ARRAYSIZE(header.anrDllPath) &&
-        options.xessRuntimeDir.size() < ARRAYSIZE(header.xessRuntimeDir) &&
-        options.xemfgDllPath.size() < ARRAYSIZE(header.xemfgDllPath), "VFG runtime path too long");
-    std::copy(options.anrDllPath.begin(), options.anrDllPath.end(), header.anrDllPath);
+    require(options.xessRuntimeDir.size() < ARRAYSIZE(header.xessRuntimeDir), "VFG runtime path too long");
     std::copy(options.xessRuntimeDir.begin(), options.xessRuntimeDir.end(), header.xessRuntimeDir);
-    std::copy(options.xemfgDllPath.begin(), options.xemfgDllPath.end(), header.xemfgDllPath);
     // Stamp the requested multiplier before admission so a 1x recovery header is
     // validated under its real mode rather than the zero-initialised default.
     header.multiplier = std::clamp<uint32_t>(options.multiplier, 1, backend_multiplier_limit(options.backend));
     require(validate_session_header(header), "VFG invalid session header");
-    std::unique_ptr<anr::PinnedAddon> anrPin;
-    if (backend_is_anr(options.backend) && !fallback) {
-        auto result = anr::validate_addon(options.anrDllPath, options.experimentalAnrOptIn == 1);
-        std::string reason = anr::status_name(result.status);
-        switch (result.status) {
-        case anr::ValidationStatus::Accepted:
-            anrPin = std::move(result.addon);
-            require(anrPin->canonicalPath.size() < ARRAYSIZE(header.anrDllPath), "VFG canonical ANR path too long");
-            std::ranges::fill(header.anrDllPath, L'\0');
-            std::ranges::copy(anrPin->canonicalPath, header.anrDllPath);
-            options_.anrDllPath = anrPin->canonicalPath;
-            write_event((std::string("event=anr_validated sha256=") + anrPin->sha256 +
-                (anrPin->sha256 == anr::b15Sha256 ? "\n" : " warning=b15_sha256_mismatch\n")).c_str());
-            break;
-        case anr::ValidationStatus::IncompleteAddonMissingCompanions:
-            options_.multiplier = 1;
-            write_event(("event=anr_validation_fallback reason=" + reason + " missing=" +
-                std::string(result.relativePath) + "\n").c_str());
-            break;
-        case anr::ValidationStatus::ReparseOrRootEscape:
-        case anr::ValidationStatus::IoFailure:
-            if (!result.relativePath.empty()) reason += " path=" + std::string(result.relativePath);
-            [[fallthrough]];
-        case anr::ValidationStatus::OptInRequired:
-        case anr::ValidationStatus::InvalidPath:
-        case anr::ValidationStatus::InvalidSize:
-        case anr::ValidationStatus::InvalidPe:
-        case anr::ValidationStatus::MissingExport:
-        case anr::ValidationStatus::InvalidExport:
-        case anr::ValidationStatus::HashFailure:
-            throw ipc::Error(ipc::Status::ProtocolError, E_ACCESSDENIED, reason.c_str());
-        }
-    }
     const auto exe = resolve_presenter_exe();
     const auto log = detail::resolve_log_path();
     const auto exeDir = fs::path(exe).parent_path().wstring();
@@ -778,99 +512,6 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     const auto runtime = nativeFg ? find_runtime_dir() : exeDir;
     if (nativeFg && runtime.empty())
         throw ipc::Error(ipc::Status::ProtocolError, ERROR_FILE_NOT_FOUND, "NVIDIA VFG runtime DLLs not found");
-    if (backend_is_pushflow(options.backend) && options.multiplier > 1 && !fallback) {
-        const auto marks = marker_dir();
-        const auto legacyStarting = marks / L"pushflow-starting.txt";
-        const auto quarantine = marks / L"pushflow-crash-quarantine.txt";
-        const auto userClosedMark = marks / L"pushflow-user-closed.txt";
-        std::error_code ec;
-        bool fallbackFailed = false;
-        const bool userClosedExists = !marks.empty() && fs::exists(userClosedMark, ec);
-        if (ec) {
-            fallbackFailed = true;
-            write_event("event=pushflow_fallback_probe_failed\n");
-        } else if (userClosedExists) {
-            const auto parsed = parse_user_closed_fallback(userClosedMark);
-            std::error_code qEc;
-            const bool hasQuarantine = fs::exists(quarantine, qEc);
-            if (qEc || !parsed.valid) {
-                fallbackFailed = true;
-                write_event(!parsed.valid ? "event=pushflow_fallback_corrupt\n" : "event=pushflow_quarantine_probe_failed\n");
-                std::error_code rmEc;
-                fs::remove(userClosedMark, rmEc);
-            } else if (!hasQuarantine) {
-                std::error_code clearEc;
-                if (clear_starting_marker(marks, parsed.hasToken ? parsed.token : 0, clearEc)) {
-                    std::error_code rmEc;
-                    if (!fs::remove(userClosedMark, rmEc) && rmEc) {
-                        fallbackFailed = true;
-                        write_event("event=pushflow_fallback_remove_failed\n");
-                    }
-                } else {
-                    fallbackFailed = true;
-                    write_event("event=pushflow_marker_cleanup_failed\n");
-                }
-            } else {
-                std::error_code rmEc;
-                if (!fs::remove(userClosedMark, rmEc) && rmEc) {
-                    fallbackFailed = true;
-                    write_event("event=pushflow_fallback_remove_failed\n");
-                }
-            }
-        }
-        std::error_code scanEc, qCheckEc;
-        bool deadStartingFound = false;
-        std::vector<fs::path> deadMarkers;
-        if (!marks.empty()) {
-            std::error_code dirEc;
-            const bool marksDirExists = fs::exists(marks, dirEc);
-            if (dirEc) {
-                scanEc = dirEc;
-            } else if (marksDirExists) {
-                if (fs::exists(legacyStarting, scanEc)) {
-                    deadStartingFound = true;
-                    deadMarkers.push_back(legacyStarting);
-                }
-                if (!scanEc) {
-                    for (fs::directory_iterator it(marks, scanEc), end; !scanEc && it != end; it.increment(scanEc)) {
-                        const auto fname = it->path().filename().wstring();
-                        if (const auto tok = parse_token_from_filename(fname)) {
-                            if (!is_marker_token_active(*tok)) {
-                                deadStartingFound = true;
-                                deadMarkers.push_back(it->path());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        const bool qExists = !marks.empty() && fs::exists(quarantine, qCheckEc);
-        if (fallbackFailed || scanEc || qCheckEc || deadStartingFound || qExists) {
-            write_event("event=pushflow_previous_crash_detected\n");
-            if (!marks.empty()) {
-                std::error_code rmEc;
-                for (const auto& m : deadMarkers) fs::remove(m, rmEc);
-                fs::remove(quarantine, rmEc);
-            }
-            options_.multiplier = 1;
-        } else {
-            const auto dir = has_pushflow_runtime(options.pushflowRuntimeDir, options.pushflowTier)
-                ? options.pushflowRuntimeDir : find_pushflow_dir(options.pushflowTier);
-            require(dir.size() < ARRAYSIZE(header.pushflowRuntimeDir), "PushFlow runtime path too long");
-            std::copy(dir.begin(), dir.end(), header.pushflowRuntimeDir);
-        }
-    }
-    Handle markerLock;
-    if (backend_is_pushflow(options_.backend) && options_.multiplier > 1) {
-        header.markerOwnerToken = allocate_marker_token(markerLock);
-        if (header.markerOwnerToken == 0) {
-            write_event("event=pushflow_marker_lock_failed_fallback_1x\n");
-            options_.multiplier = 1;
-            options_.pushflowRuntimeDir.clear();
-            std::fill(std::begin(header.pushflowRuntimeDir), std::end(header.pushflowRuntimeDir), L'\0');
-        }
-    }
-    require(validate_session_header(header), "VFG invalid session header");
     Handle job{CreateJobObjectW(nullptr, nullptr)}, parent;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Session), nullptr)};
@@ -937,45 +578,13 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     session->job = job.release();
     session->exitSettledEvent = exitSettled.release();
     session->logPath = log;
-    session->markerOwnerToken = header.markerOwnerToken;
-    session->markerTokenLock = std::move(markerLock);
-    session->markerCleanupStatus.store(
-        session->markerOwnerToken != 0 ? MarkerCleanupStatus::Pending : MarkerCleanupStatus::NotNeeded,
-        std::memory_order_release);
-    session->observer = std::jthread([s = session.get(), backend = options_.backend, marks = marker_dir()] {
+    session->observer = std::jthread([s = session.get()] {
         WaitForSingleObject(s->child, INFINITE);
         const auto reason = read_exit_reason(*s->view);
         const auto wdMs = InterlockedCompareExchange64(&s->view->watchdogElapsedMs, 0, 0);
         const auto wdInit = InterlockedCompareExchange(&s->view->watchdogInitializing, 0, 0) != 0;
         const auto forced = InterlockedCompareExchange(&s->view->forceTerminated, 0, 0) != 0;
         const auto drainFailed = InterlockedCompareExchange(&s->view->drainFailed, 0, 0) != 0;
-        bool cleanupFailed = false;
-        bool fallbackRecorded = false;
-        bool fallbackWriteFailed = false;
-        const uint64_t ownerTok = s->markerOwnerToken;
-        const bool needsUserCloseCleanup =
-            s->markerCleanupStatus.load(std::memory_order_acquire) == MarkerCleanupStatus::Pending && ownerTok != 0;
-        if (reason == ExitReason::UserClosed && backend_is_pushflow(backend) && needsUserCloseCleanup) {
-            std::error_code ec;
-            if (clear_starting_marker(marks, ownerTok, ec)) {
-                s->markerCleanupStatus.store(MarkerCleanupStatus::Succeeded, std::memory_order_release);
-            } else {
-                cleanupFailed = true;
-                s->markerCleanupStatus.store(MarkerCleanupStatus::Failed, std::memory_order_release);
-                std::error_code dirEc;
-                if (!marks.empty() && (fs::create_directories(marks, dirEc) || !dirEc)) {
-                    std::ofstream fallbackFile(marks / L"pushflow-user-closed.txt", std::ios::binary | std::ios::trunc);
-                    fallbackFile << "token=" << format_marker_token_a(ownerTok) << '\n';
-                    fallbackFile.flush();
-                    const bool wrote = fallbackFile.good();
-                    fallbackFile.close();
-                    if (wrote && !fallbackFile.fail()) fallbackRecorded = true;
-                    else fallbackWriteFailed = true;
-                } else {
-                    fallbackWriteFailed = true;
-                }
-            }
-        }
         std::string diag;
         if (drainFailed) diag += "event=error message=presenter_drain_failed\n";
         if (wdMs > 0) {
@@ -992,10 +601,6 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
                 reason == ExitReason::Watchdog, static_cast<LONG>(reason));
             if (n > 0) diag.append(line, static_cast<size_t>(n));
         }
-        if (cleanupFailed) diag += "event=pushflow_marker_cleanup_failed\n";
-        if (fallbackRecorded) diag += "event=pushflow_user_closed_fallback_recorded\n";
-        if (fallbackWriteFailed) diag += "event=pushflow_fallback_write_failed\n";
-        s->markerTokenLock.reset();
         if (!diag.empty()) detail::write_event_bounded(s->logPath, diag, 150);
         SetEvent(s->exitSettledEvent);
     });
@@ -1025,12 +630,6 @@ bool Controller::await_exit_cleanup(DWORD timeoutMs) const noexcept
 {
     return session_ && session_->exitSettledEvent &&
         WaitForSingleObject(session_->exitSettledEvent, timeoutMs) == WAIT_OBJECT_0;
-}
-bool Controller::user_close_marker_cleaned() const noexcept
-{
-    if (!session_) return false;
-    const auto status = session_->markerCleanupStatus.load(std::memory_order_acquire);
-    return status == MarkerCleanupStatus::Succeeded || status == MarkerCleanupStatus::NotNeeded;
 }
 bool Controller::log_write_in_flight() const noexcept
 {
@@ -1068,10 +667,6 @@ void Controller::stop(bool userStop) noexcept
     replacement_.reset();
     relaunchState_.store(RelaunchState::Idle);
     if (relaunchSettledEvent_) SetEvent(relaunchSettledEvent_);
-    if (userStop && session_ && backend_is_pushflow(options_.backend)) {
-        if (session_->child && WaitForSingleObject(session_->child, 0) == WAIT_OBJECT_0)
-            await_exit_cleanup(250);
-    }
 }
 
 bool Controller::is_fault_or_watchdog_exit() const noexcept
@@ -1108,17 +703,6 @@ void Controller::run_fallback(LaunchOptions recovery)
         require(WaitForSingleObject(session_->child, 1000) == WAIT_OBJECT_0, "VFG faulted child reap");
         await_exit_cleanup(200);
         if (stopRequested_.load() || exit_reason() == ExitReason::UserClosed) return;
-        if (backend_is_pushflow(recovery.backend)) {
-            const auto marks = marker_dir();
-            if (!marks.empty()) {
-                std::error_code ec;
-                fs::create_directories(marks, ec);
-                std::ofstream marker(marks / L"pushflow-crash-quarantine.txt", std::ios::binary | std::ios::trunc);
-                marker << "reason=controller_unexpected_exit\n";
-                marker.close();
-                if (!marker) write_event("event=controller_quarantine_write_failed\n");
-            }
-        }
         if (stopRequested_.load()) return;
         const LONG refusal = session_ && session_->view
             ? InterlockedCompareExchange(&session_->view->xefgRefusalCode, 0, 0) : 0;
@@ -1239,7 +823,6 @@ LiveSettings Controller::live_settings() const noexcept
     if (view) {
         result.dedupMode = static_cast<uint32_t>(InterlockedCompareExchange(&view->dedupMode, 0, 0));
         result.liveAnchor = static_cast<uint32_t>(InterlockedCompareExchange(&view->liveAnchor, 0, 0));
-        result.experimentalXeMfgOptIn = static_cast<uint32_t>(InterlockedCompareExchange(&view->experimentalXeMfgOptIn, 0, 0));
         result.xefgStabilityMask = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgStabilityMask, 0, 0));
         result.sharedNvofEnabled = static_cast<uint32_t>(InterlockedCompareExchange(&view->sharedNvofEnabled, 0, 0));
         result.xefgRequested = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequested, 0, 0));
@@ -1249,17 +832,14 @@ LiveSettings Controller::live_settings() const noexcept
             static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequestMultiplier, 0, 0));
         result.xefgRefusalCode = InterlockedCompareExchange(&view->xefgRefusalCode, 0, 0);
         std::copy_n(std::begin(view->xessRuntimeDir), ARRAYSIZE(result.xessRuntimeDir), result.xessRuntimeDir);
-        std::copy_n(std::begin(view->xemfgDllPath), ARRAYSIZE(result.xemfgDllPath), result.xemfgDllPath);
     } else {
         result.dedupMode = options_.dedupMode;
         result.liveAnchor = options_.liveAnchor;
-        result.experimentalXeMfgOptIn = options_.experimentalXeMfgOptIn;
         result.xefgStabilityMask = xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask);
         result.sharedNvofEnabled = options_.sharedNvofEnabled;
         result.xefgRequestMultiplier = options_.backend == Backend::XeFg && !options_.xefgStockCount
             ? std::clamp<uint32_t>(options_.multiplier, 1u, backend_multiplier_limit(options_.backend)) : 0u;
         std::copy(options_.xessRuntimeDir.begin(), options_.xessRuntimeDir.end(), result.xessRuntimeDir);
-        std::copy(options_.xemfgDllPath.begin(), options_.xemfgDllPath.end(), result.xemfgDllPath);
     }
     return result;
 }
@@ -1303,7 +883,6 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     InterlockedExchange(&view->hideFromCapture, static_cast<LONG>(options_.hideFromCapture ? 1u : 0u));
     InterlockedExchange(&view->dedupMode, static_cast<LONG>(options_.dedupMode));
     InterlockedExchange(&view->liveAnchor, static_cast<LONG>(options_.liveAnchor));
-    InterlockedExchange(&view->experimentalXeMfgOptIn, static_cast<LONG>(options_.experimentalXeMfgOptIn));
     InterlockedExchange(&view->xefgStabilityMask,
         static_cast<LONG>(xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask)));
     InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg

@@ -25,32 +25,16 @@ inline constexpr bool is_valid_live_anchor(uint32_t anchor) noexcept
 {
     return anchor <= 1;
 }
-inline std::wstring format_marker_token_w(uint64_t token)
-{
-    wchar_t buf[24]{};
-    swprintf_s(buf, L"%016llx", static_cast<unsigned long long>(token));
-    return buf;
-}
-inline std::wstring starting_marker_filename(uint64_t ownerToken)
-{
-    if (ownerToken == 0) return L"pushflow-starting.txt";
-    return L"pushflow-starting-" + format_marker_token_w(ownerToken) + L".txt";
-}
-inline std::wstring marker_mutex_name(uint64_t ownerToken)
-{
-    return L"Local\\obs-nr-pf-tok-" + format_marker_token_w(ownerToken);
-}
-enum class Backend : uint32_t { NativeVfg = 0, PushFlow = 1, AnrExperimental = 2, XeFg = 3, XeMfg = 4 };
-enum class PushFlowTier : uint32_t { Fast = 0, Quality = 1 };
-enum class ExitReason : LONG { None = 0, UserClosed = 1, Fault = 2, Watchdog = 3 };
+// Only the two shipping backends are addressable. NativeVfg keeps its persisted
+// value 0 and XeFg keeps 3 so an existing PS5 MFG scene (vfg_backend=3) keeps
+// reading as XeFG. The retired PushFlow (1), ANR (2) and XeMFG (4) values never
+// reach this header: the OBS settings boundary normalizes them to NativeVfg.
+enum class Backend : uint32_t { NativeVfg = 0, XeFg = 3 };
 inline constexpr bool is_valid_backend(Backend backend) noexcept
 {
     switch (backend) {
     case Backend::NativeVfg:
-    case Backend::PushFlow:
-    case Backend::AnrExperimental:
     case Backend::XeFg:
-    case Backend::XeMfg:
         return true;
     }
     return false;
@@ -69,36 +53,40 @@ inline constexpr const char* backend_name(Backend backend) noexcept
 {
     switch (backend) {
     case Backend::NativeVfg: return "nvidia-vfg-native";
-    case Backend::PushFlow: return "pushflow";
-    case Backend::AnrExperimental: return "anr-experimental";
     case Backend::XeFg: return "xefg";
-    case Backend::XeMfg: return "xemfg";
     }
     return "invalid";
 }
+// ABI kept byte-for-byte: the presenter and the controller both read this word.
+enum class ExitReason : LONG { None = 0, UserClosed = 1, Fault = 2, Watchdog = 3 };
 enum class Quality : uint32_t { Low = 0, Medium = 1, High = 2 };
 inline constexpr Quality decode_quality(long long mode) noexcept
 {
     return mode == 0 ? Quality::Low : mode == 2 ? Quality::High : Quality::Medium;
 }
 
+// Fixed shared-memory layout between the plugin and obs-nr-fg-presenter. Fields
+// that belonged to the retired PushFlow/ANR/XeMFG backends stay in place, renamed
+// reserved*, so the byte offsets of every live field are unchanged. The reserved
+// words must be zero and validate_session_header enforces that on both the
+// producer setup and the mapped header.
 struct Session {
     uint32_t sessionVersion = session_version;
     uint32_t sessionBytes = sizeof(Session);
     Backend backend{};
-    PushFlowTier pushflowTier{};
-    uint32_t gpuShotChange{}, experimentalAnrOptIn{};
+    uint32_t reservedTier{};                 // was PushFlowTier
+    uint32_t gpuShotChange{}, reservedAnrOptIn{};
     uint64_t launchEpoch = 1; // A recovery child must not replay first-launch fixtures.
-    uint64_t markerOwnerToken{}; // Non-zero for PushFlow multiplier > 1 sessions to isolate starting markers.
-    wchar_t pushflowRuntimeDir[520]{}, anrDllPath[520]{}, xessRuntimeDir[520]{}, xemfgDllPath[520]{};
-    alignas(4) volatile LONG experimentalXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
+    uint64_t reservedMarkerToken{}; // was the PushFlow starting-marker token
+    wchar_t reservedRuntimeDir[520]{}, reservedAnrDllPath[520]{}, xessRuntimeDir[520]{}, reservedProviderPath[520]{};
+    alignas(4) volatile LONG reservedXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
     alignas(4) volatile LONG hudLock{}, pacingRepair{}, adaptiveFg{}, adaptiveTargetFps{}, exitReason{};
-    alignas(4) volatile LONG forceTerminated{}, watchdogInitializing{}, pushflowActive{}, drainFailed{}, logWriteInFlight{};
+    alignas(4) volatile LONG forceTerminated{}, watchdogInitializing{}, reservedPushflowActive{}, drainFailed{}, logWriteInFlight{};
     alignas(8) volatile LONG64 watchdogElapsedMs{};
     alignas(8) volatile LONG64 state; // 0 initializing, 1 offered, 2 drain for resize, 3 drained, -1 stop
     uint64_t generation;
     uint32_t width, height;
-    uint32_t multiplier; // 1 = original preview, 2..4 = VFG interpolated preview
+    uint32_t multiplier; // 1 = original preview, 2..6 = VFG interpolated preview
     uint32_t quality;    // NVIDIA VFG Mode (Quality)
     LUID adapter;
     wchar_t mapping[112];
@@ -117,38 +105,34 @@ struct Session {
     alignas(4) volatile LONG xefgRequested{}, xefgConfigured{}, xefgObserved{};
     alignas(4) volatile LONG xefgRequestMultiplier{}, xefgRefusalCode{};
 };
+inline bool reserved_session_words_zero(const Session& s) noexcept
+{
+    return s.reservedTier == 0 && s.reservedAnrOptIn == 0 && s.reservedMarkerToken == 0 &&
+        s.reservedXeMfgOptIn == 0 && s.reservedPushflowActive == 0 &&
+        s.reservedRuntimeDir[0] == L'\0' && s.reservedAnrDllPath[0] == L'\0' &&
+        s.reservedProviderPath[0] == L'\0';
+}
 inline bool validate_session_header(const Session& s) noexcept
 {
     if (s.sessionVersion != session_version || s.sessionBytes != sizeof(Session) ||
-        !is_valid_backend(s.backend) ||
-        (s.pushflowTier != PushFlowTier::Fast && s.pushflowTier != PushFlowTier::Quality) ||
+        !is_valid_backend(s.backend) || !reserved_session_words_zero(s) ||
         !is_valid_dedup_mode(static_cast<uint32_t>(s.dedupMode)) ||
         !is_valid_live_anchor(static_cast<uint32_t>(s.liveAnchor)) ||
-        !is_valid_switch(static_cast<uint32_t>(s.experimentalAnrOptIn)) ||
-        !is_valid_switch(static_cast<uint32_t>(s.experimentalXeMfgOptIn)) ||
         !is_valid_switch(static_cast<uint32_t>(s.sharedNvofEnabled)) ||
         (static_cast<uint32_t>(s.xefgStabilityMask) & ~xefg_stability_mask_bits) ||
         static_cast<uint32_t>(s.xefgRequested) > 6 ||
         static_cast<uint32_t>(s.xefgConfigured) > 6 ||
         static_cast<uint32_t>(s.xefgObserved) > 6 ||
         static_cast<uint32_t>(s.xefgRequestMultiplier) > 6 ||
-        !wmemchr(s.pushflowRuntimeDir, L'\0', ARRAYSIZE(s.pushflowRuntimeDir)) ||
-        !wmemchr(s.anrDllPath, L'\0', ARRAYSIZE(s.anrDllPath)) ||
-        !wmemchr(s.xessRuntimeDir, L'\0', ARRAYSIZE(s.xessRuntimeDir)) ||
-        !wmemchr(s.xemfgDllPath, L'\0', ARRAYSIZE(s.xemfgDllPath))) return false;
+        !wmemchr(s.xessRuntimeDir, L'\0', ARRAYSIZE(s.xessRuntimeDir))) return false;
     // A multiplier-1 recovery header is always legal: run_fallback clears the
-    // experimental runtime paths and opt-in when it degrades to the original frame.
+    // XeFG runtime path when it degrades to the original frame.
     if (s.multiplier == 1) return true;
     switch (s.backend) {
     case Backend::NativeVfg:
-    case Backend::PushFlow:
         return true;
-    case Backend::AnrExperimental:
-        return s.experimentalAnrOptIn == 1 && s.anrDllPath[0];
     case Backend::XeFg:
         return s.xessRuntimeDir[0] != L'\0';
-    case Backend::XeMfg:
-        return s.experimentalXeMfgOptIn == 1 && s.xemfgDllPath[0] && s.xessRuntimeDir[0];
     }
     return false;
 }

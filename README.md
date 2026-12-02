@@ -4,7 +4,7 @@
 
 <br />
 
-**NVIDIA DLSS Neural Rendering, 2-Pass Combo, Anti-Flicker, DLSS 4.5 SR + CAS Upscaling, and NVIDIA VFG Preview for OBS Studio.**<br />
+**NVIDIA DLSS Neural Rendering, 2-Pass Combo, Anti-Flicker, DLSS 4.5 SR + CAS Upscaling, and NVIDIA VFG / Intel XeFG Preview for OBS Studio.**<br />
 Put it on a capture card, game capture, window or media source. No ReShade, no injector, nothing added to the game.
 
 <br />
@@ -19,7 +19,13 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 </div>
 
 > [!NOTE]
-> Community project, not affiliated with NVIDIA or the OBS Project. The full Windows release ZIP bundles the hash-pinned `nvngx_dlssnr.dll` model (310.9.16.0 Model B) so a clean machine can install Native NR offline; `install.bat` verifies it before copying. The optional DLSS 4.5 SR and NVIDIA VFG runtimes are **not** bundled and are downloaded & verified by `install.bat` from NVIDIA's official servers.
+> Community project, not affiliated with NVIDIA or the OBS Project. The full Windows release ZIP bundles the hash-pinned `nvngx_dlssnr.dll` model (310.9.16.0 Model B) so a clean machine can install Native NR offline; `install.bat` verifies it before copying. The optional DLSS 4.5 SR, NVIDIA VFG, and Intel XeSS 3.0.2 runtimes are **not** bundled and are downloaded & verified by `install.bat` from NVIDIA's and Intel's official servers.
+
+## What's new in 0.3.5
+
+- **Only two frame-generation backends:** The unused PushFlow (ONNX Runtime/DirectML RIFE), experimental ANR (`nvngx_dlssg.dll`), and XeMFG (`MFGUnlocker.dll`) paths are gone. **NVIDIA VFG** and **Intel XeFG** remain; saved scenes that still name a removed backend load as NVIDIA VFG.
+- **NVIDIA VFG 4x at 30/24 Hz:** The first synthetic slot now gets the same 5 ms lead as 60 Hz, and 3x/4x slots wait until just before the next original frame instead of cutting off 3 ms after the due time, so 1440p 30 fps captures stop dropping generated frames as `sub_late`.
+- **Fixed 60-to-30 cadence:** A 59.94 Hz source drifting against OBS 60 Hz now resynchronizes on the next unique frame instead of decimating repeatedly.
 
 ## What's new in 0.3.4
 
@@ -48,7 +54,6 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 
 ## What's new in 0.2.12
 
-- **PushFlow RIFE (DirectML 2×–4×) & A/B comparison:** Added a vendor-neutral DirectML RIFE preview backend (`Fast` / `Quality`) alongside NVIDIA VFG and experimental opt-in local ANR B15 (`nvngx_dlssg.dll` + companion files). `install.bat` can automatically download and verify ONNX Runtime, DirectML, and the PushFlow RIFE models separately from the release zip. See [docs/pushfps-ab-guide.md](docs/pushfps-ab-guide.md).
 - **Quality & pacing controls:** Added **HUD lock**, **GPU shot change detection**, **Pacing repair**, and **Adaptive frame generation** (`2×–4×` target FPS tracking) with automatic off-thread `1×` recovery when an optional backend fails.
 
 ## What's new in 0.2.11
@@ -101,13 +106,13 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 | OBS Studio | 32.x / 33.x, Direct3D 11 renderer (the default). Built against 32.2.2 ABI and verified on OBS 32.2.2 and 33.0.3 |
 | GPU | NVIDIA RTX 20, 30, 40 or 50 series (NVIDIA VFG preview requires RTX 40/50) |
 | NR model file | `nvngx_dlssnr.dll` 310.9.16.0 Model B — **bundled in the full ZIP** and SHA-256 verified on install; 310.8.0.0 also accepted ([details](#the-nr-model-file)) |
-| Optional runtimes | `nvngx_dlss.dll` (DLSS 4.5 SR) & NVIDIA VFG 1.3.0 DLLs — **auto-installed from official NVIDIA sources by `install.bat`** |
+| Optional runtimes | `nvngx_dlss.dll` (DLSS 4.5 SR), NVIDIA VFG 1.3.0 DLLs, and Intel XeSS 3.0.2 (`libxess_fg.dll` + `libxell.dll`) — **auto-installed and signature-verified by `install.bat` from NVIDIA/Intel official sources** |
 
 Tested on an RTX 4090 with driver 617.14 on Windows 11. Other RTX cards should work with the same NR model file.
 
 ### The NR model file
 
-The full 0.3.4 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
+The full 0.3.5 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
 
 **Lightweight packages without the bundle**
 
@@ -119,12 +124,12 @@ If the ZIP does not contain `files\bin\64bit\nvngx_dlssnr.dll`, the installer re
 
 ## Install
 
-1. Download `obs-nr-native-filter-0.3.4-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.4 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.4).
+1. Download `obs-nr-native-filter-0.3.5-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.5 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.5).
 2. Close OBS completely (including tray icon).
 3. Extract the entire zip and double-click **`install.bat`**.
 4. Pick your language (`1` Korean, `2` English) and confirm the detected OBS folder.
 5. The bundled `nvngx_dlssnr.dll` (310.9.16.0 Model B) is SHA-256 verified and installed automatically; lightweight packages ask for the file instead.
-6. Choose **Y** when prompted to automatically download and verify **DLSS 4.5 SR** (`nvngx_dlss.dll`, ~56 MB) and **NVIDIA VFG** (5 official signed DLLs, RTX 40/50), then approve the Windows Admin prompt.
+6. Choose **Y** when prompted to automatically download and verify **DLSS 4.5 SR** (`nvngx_dlss.dll`, ~56 MB), **NVIDIA VFG** (5 official signed DLLs, RTX 40/50), and **Intel XeSS 3.0.2** (`libxess_fg.dll` + `libxell.dll`), then approve the Windows Admin prompt.
 7. Start OBS, right-click your source > **Filters** > **Effect Filters** > **+**. Choose **Video Upscale & Frame Generation** for SDR scaling or frame generation, or **Native NR** for denoising.
 
 Illustrated one-click setup: [docs/INSTALL-ONECLICK.md](docs/INSTALL-ONECLICK.md). Requirements and uninstall: [docs/INSTALL.md](docs/INSTALL.md).
@@ -151,7 +156,7 @@ The multiplier row reports three numbers: what you **requested**, what the provi
 
 ## Uninstall
 
-Close OBS and run **`uninstall.bat`** from the extracted release folder. It removes plugin files, restores any backed-up files, and removes `nvngx_dlssnr.dll`, `dlss/nvngx_dlss.dll`, and `nvidia-vfg/*.dll` only if the installer copied them.
+Close OBS and run **`uninstall.bat`** from the extracted release folder. It removes plugin files, restores any backed-up files, and removes `nvngx_dlssnr.dll`, `dlss/nvngx_dlss.dll`, `nvidia-vfg/*.dll`, and `xess-fg/*` only if the installer copied them.
 
 ## Troubleshooting
 
@@ -185,7 +190,7 @@ Related: [OptiScaler-Susemi](https://github.com/coding-susemi/OptiScaler-Susemi)
 
 ## 한국어 요약
 
-OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안티플리커, DLSS 4.5 업스케일(1440p/4K/DLAA) + CAS 선명도, 그리고 RTX 40/50용 NVIDIA VFG(2배~4배 미리보기 프레임 생성)를 한 번에 제공하는 OBS 플러그인입니다.
+OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안티플리커, DLSS 4.5 업스케일(1440p/4K/DLAA) + CAS 선명도, 그리고 NVIDIA VFG(RTX 40/50)와 Intel XeFG(Intel Arc) 미리보기 프레임 생성을 한 번에 제공하는 OBS 플러그인입니다.
 
 **Native NR**은 노이즈 제거를 담당합니다. 새 확대·선명화 설정은 **영상 업스케일 및 프레임 생성**에서 추가합니다. 기존 장면의 독립 효과는 계속 작동합니다.
 
@@ -193,11 +198,11 @@ OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안
 
 **설치 방법 (원클릭)**
 
-1. [v0.3.4 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.4)에서 `obs-nr-native-filter-0.3.4-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
+1. [v0.3.5 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.5)에서 `obs-nr-native-filter-0.3.5-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
 2. OBS를 완전히 끕니다.
 3. **`install.bat`** 을 더블클릭하고 Enter(한국어) → OBS 폴더 확인을 누릅니다.
 4. `nvngx_dlssnr.dll`(310.9.16.0 Model B)은 ZIP에 동봉되어 있어 SHA-256 검증 후 자동 설치됩니다. 동봉되지 않은 경량 패키지에서만 창에 끌어다 놓고 Enter를 누릅니다. (RenoDX 디스코드: https://discord.gg/F6AUTeWJHM)
-5. **DLSS 4.5 SR(`nvngx_dlss.dll`)** 과 **NVIDIA VFG(5개 DLL)** 자동 다운로드 안내가 나오면 Enter(Y)를 누르세요. 설치기가 NVIDIA 공식 서버에서 직접 받아 서명·SHA-256 검증까지 끝내고 OBS에 배치합니다.
+5. **DLSS 4.5 SR(`nvngx_dlss.dll`)**, **NVIDIA VFG(5개 DLL)**, **Intel XeSS 3.0.2(`libxess_fg.dll` + `libxell.dll`)** 자동 다운로드 안내가 나오면 Enter(Y)를 누르세요. 설치기가 NVIDIA 공식 서버에서 직접 받아 서명·SHA-256 검증까지 끝내고 OBS에 배치합니다.
 6. 관리자 권한 창에서 **예**를 누르면 설치가 끝납니다.
 7. OBS를 켜고 소스 우클릭 > **필터** > **효과 필터 [+]**에서 **영상 업스케일 및 프레임 생성** 또는 **Native NR**을 선택합니다. 이중선형 확대와 CAS만 쓰려면 모델과 선택 런타임 설치를 건너뛰어도 됩니다.
 

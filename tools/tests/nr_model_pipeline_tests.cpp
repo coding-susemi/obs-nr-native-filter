@@ -155,6 +155,52 @@ void prime(Pipeline& p) {
     const auto ordinary=p.current();
     expect(ordinary->evaluated && ordinary->referenceValid && ordinary->eligible,"real Feature18 + NVOF priming");
 }
+void dedup_recovers_inflight_gpu_result(Pipeline& p) {
+    expect(_putenv_s("OBS_NR_TEST_DEDUP_SYNC","")==0 &&
+        _putenv_s("OBS_NR_TEST_DEDUP_UNSIGNALLED","")==0,"run normal NR compare polling");
+    prime(p);
+    const auto ctx=p.output.context();
+    bool recovered=false;
+    // Bracket the actual poll after the worker's parallel color preparation,
+    // rather than assuming a fixed host scheduling or resource allocation time.
+    for(auto delay=1100us;delay<=9500us;delay+=600us) {
+        ComPtr<ID3D12Fence> gate;
+        check(ctx->device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)));
+        check(ctx->queue()->Wait(gate.Get(),1));
+        (void)model::take_job_trace();
+        HRESULT signal=E_FAIL;
+        std::jthread release([&] {
+            const auto until=Clock::now()+delay;
+            while(Clock::now()<until) YieldProcessor();
+            signal=gate->Signal(1);
+        });
+        p.arrive();release.join();check(signal);p.ready();
+        const auto job=p.current();
+        const auto waited=model::qpc_ms(job->dedupWaitQpc);
+        const auto trace=model::take_job_trace();
+        std::printf("dedup_gate_us=%lld wait_ms=%.3f reused=%d evaluated=%d\n",
+            static_cast<long long>(delay.count()),waited,job->reused,job->evaluated);
+        if(job->reused && waited>=0.15) {
+            expect(waited<4.5 && !job->evaluated && trace.find("dedupSkippedNotReady 0")!=std::string::npos,
+                "bounded non-QA wait must recover the in-flight compare, not evaluate full NR");
+            recovered=true;
+            break;
+        }
+    }
+    expect(recovered,"normal dedup did not recover a pending real GPU comparison");
+    expect(_putenv_s("OBS_NR_TEST_DEDUP_UNSIGNALLED","1")==0,"inject readback silence outside QA-sync");
+    p.arrive();p.ready();
+    {
+        const auto skipped=p.current();
+        const auto trace=model::take_job_trace();
+        expect(skipped->evaluated && !skipped->reused && skipped->dedupWaitQpc>=0 &&
+            model::qpc_ms(skipped->dedupWaitQpc)<0.2 && trace.find("dedupSkippedNotReady 1")!=std::string::npos,
+            "unsignalled comparison must not wait even with normal polling");
+        std::printf("unsignalled_wait_ms=%.3f dedup_skipped=1\n",model::qpc_ms(skipped->dedupWaitQpc));
+    } // Do not hold the frame lease across pipeline shutdown.
+    expect(_putenv_s("OBS_NR_TEST_DEDUP_UNSIGNALLED","")==0,"restore silence fixture");
+    p.close();
+}
 void reuse_and_refusal(Pipeline& p) {
     expect(_putenv_s("OBS_NR_TEST_DEDUP_SYNC","1")==0,"deterministic dedup fixture");
     prime(p);
@@ -598,6 +644,13 @@ int main(int argc,char** argv) try {
     const auto assets=fs::path(exe.data()).parent_path().parent_path();
     const bool mode1080p=argc>1 && std::string(argv[1])=="--1080p";
     const std::string mode=argc>1?std::string(argv[1]):std::string{};
+    if(mode=="--dedup-bounded-wait") {
+        Host host;const auto c=config(host,assets,frame60Ns);
+        Pipeline p(c,assets,true);
+        dedup_recovers_inflight_gpu_result(p);
+        std::puts("PASS nr_model_pipeline dedup bounded wait");
+        return 0;
+    }
     const bool mode1440p=mode=="--1440p" || mode=="--1440p-baseline";
     const bool modeAudit=mode=="--1440p-audit";
     if(mode1440p || modeAudit) {

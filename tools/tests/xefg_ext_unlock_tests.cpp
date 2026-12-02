@@ -9,7 +9,7 @@
 // ceiling, the derived capability report, confirm() rolling back when the
 // provider report stays unchanged, a corrupted U4, a duplicated U2
 // signature, the fg95 stamp, the N=1 refusal, the XeFg-only process owner
-// (wrong backend, ignored XeMfg path, rollback), and destruction without
+// (wrong backend, rollback), and destruction without
 // calling rollback (restoring the mapped image and releasing the claim). The
 // rollback, corrupted, repeated, and destruction-path cases also prove the
 // image is byte-identical to its pre-install snapshot.
@@ -272,47 +272,6 @@ void print_report(const char* name, const UnlockReport& report)
 
 // A scratch log the unlock writes to; text() reads it back through the same
 // handle so the assertion sees every line the install emitted.
-struct TempLog {
-    std::wstring path;
-    FILE* file{};
-    TempLog()
-    {
-        wchar_t directory[MAX_PATH]{};
-        wchar_t name[MAX_PATH]{};
-        if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"xfl", 0, name))
-            throw std::runtime_error("temp log name");
-        path = name;
-        if (_wfopen_s(&file, path.c_str(), L"wb+") != 0 || file == nullptr)
-            throw std::runtime_error("open temp log");
-    }
-    ~TempLog()
-    {
-        if (file != nullptr) std::fclose(file);
-        if (!path.empty()) DeleteFileW(path.c_str());
-    }
-    TempLog(const TempLog&) = delete;
-    TempLog& operator=(const TempLog&) = delete;
-    std::string text()
-    {
-        std::fflush(file);
-        _fseeki64(file, 0, SEEK_SET);
-        std::string out;
-        char buffer[512];
-        size_t got = 0;
-        while ((got = std::fread(buffer, 1, sizeof buffer, file)) > 0) out.append(buffer, got);
-        return out;
-    }
-};
-
-size_t count_occurrences(const std::string& text, const char* needle)
-{
-    const size_t length = std::strlen(needle);
-    size_t count = 0;
-    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + length))
-        ++count;
-    return count;
-}
-
 // ---------------------------------------------------------------------------
 // Acceptance cases.
 
@@ -482,10 +441,6 @@ void case_count_is_two()
     std::printf("  n=1 reason=count_is_two n=0 clamped=count_is_two writes=0\n");
 }
 
-// Ownership is process-local and XeFg-only: a XeMfg session is refused before
-// a byte resolves, an empty XeMfg path records nothing, a configured one
-// records the ignored slot exactly once per session even on a retry, and a
-// rolled-back install clears installed().
 void case_owner_scope()
 {
     {
@@ -494,41 +449,21 @@ void case_owner_scope()
         expect(!xefg_ext::installed(), "no owner before an install");
         UnlockSession session;
         const UnlockReport report =
-            xefg_ext::install(session, Backend::XeMfg, fixture.module, 4, nullptr, nullptr);
+            xefg_ext::install(session, Backend::NativeVfg, fixture.module, 4);
         print_report("backend-not-xefg", report);
-        expect(!report.applied && report.sites == 0, "a XeMfg session installs nothing");
+        expect(!report.applied && report.sites == 0, "a NativeVfg session installs nothing");
         expect(std::strcmp(report.reason, "backend_not_xefg") == 0, "reason names the wrong backend");
         expect(image_identical(fixture.module, before), "the wrong backend touches no byte");
         expect(!xefg_ext::installed(), "a refused install owns nothing");
-        std::printf("  backend=xemfg applied=0 sites=0 reason=backend_not_xefg writes=0\n");
+        std::printf("  backend=native applied=0 sites=0 reason=backend_not_xefg writes=0\n");
     }
     {
         FixtureModule fixture = load_fresh();
-        TempLog log;
         UnlockSession session;
-        const UnlockReport report =
-            xefg_ext::install(session, Backend::XeFg, fixture.module, 4, L"", log.file);
-        expect(report.applied, "an empty XeMfg path still installs");
-        expect(log.text().find("event=xefg_ext_coexist") == std::string::npos,
-            "an empty XeMfg path records nothing");
-        session.rollback();
-        expect(!xefg_ext::installed(), "rollback clears the owner after an empty path");
-        std::printf("  xemfg_path=empty coexist_lines=0\n");
-    }
-    {
-        FixtureModule fixture = load_fresh();
-        TempLog log;
-        UnlockSession session;
-        const UnlockReport first = xefg_ext::install(session, Backend::XeFg, fixture.module, 4,
-            L"C:\\MFGUnlocker.dll", log.file);
-        expect(first.applied, "an XeFg session with an ignored XeMfg path installs");
-        expect(xefg_ext::installed(), "an applied install owns the process");
-        const UnlockReport again = xefg_ext::install(session, Backend::XeFg, fixture.module, 4,
-            L"C:\\MFGUnlocker.dll", log.file);
+        const UnlockReport first = xefg_ext::install(session, Backend::XeFg, fixture.module, 4);
+        expect(first.applied && xefg_ext::installed(), "an applied install owns the process");
+        const UnlockReport again = xefg_ext::install(session, Backend::XeFg, fixture.module, 4);
         expect(again.applied && again.sites == first.sites, "a retry reports the cached install");
-        const size_t lines = count_occurrences(log.text(), "event=xefg_ext_coexist xemfg_path_ignored=1\n");
-        expect(lines == 1, "the ignored XeMfg slot is recorded exactly once");
-        std::printf("  xemfg_path=set coexist_lines=%zu installed=1\n", lines);
         session.rollback();
         expect(!xefg_ext::installed(), "a rolled-back install reports false");
     }

@@ -8,7 +8,7 @@
 
 namespace nr::fg::vfg {
 struct LaunchOptions {
-    uint32_t multiplier = 2; // 1 = off (original), 2..4 = VFG
+    uint32_t multiplier = 2; // 1 = off (original), 2..6 = VFG
     Quality quality = Quality::Medium;
     std::wstring monitorId;  // empty = auto
     uint32_t fpsOverlay = 1;  // 0 = off, 1 = top-left, 2 = top-right
@@ -16,10 +16,9 @@ struct LaunchOptions {
     uint32_t gpuPriority = 1; // 0 = normal, 1 = high
     uint32_t hideFromCapture = 0; // 0 = capturable (WDA_NONE), 1 = hide from capture (0x11)
     Backend backend{};
-    PushFlowTier pushflowTier{};
-    uint32_t gpuShotChange{}, experimentalAnrOptIn{};
-    std::wstring pushflowRuntimeDir, anrDllPath, xessRuntimeDir, xemfgDllPath;
-    uint32_t experimentalXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
+    uint32_t gpuShotChange{};
+    std::wstring xessRuntimeDir;
+    uint32_t xefgStabilityMask{}, sharedNvofEnabled{};
     uint32_t hudLock{}, pacingRepair{}, adaptiveFg{}, adaptiveTargetFps{};
     uint32_t dedupMode = 0; // DedupMode: 0 = off/exact, 1 = auto, 5 = 60->30 adaptive, 6 = 60->30 fixed
     uint32_t liveAnchor = 0; // 0 = off, 1 = live clock phase-lock
@@ -32,11 +31,11 @@ struct LaunchOptions {
 struct LiveSettings {
     uint32_t dedupMode{};
     uint32_t liveAnchor{};
-    uint32_t experimentalXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
+    uint32_t xefgStabilityMask{}, sharedNvofEnabled{};
     // XeFG telemetry copied from the session; 0 = no sample yet.
     uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
     LONG xefgRefusalCode{};
-    wchar_t xessRuntimeDir[520]{}, xemfgDllPath[520]{};
+    wchar_t xessRuntimeDir[520]{};
 };
 enum class RelaunchState { Idle, InFlight, Ready, Failed };
 class Controller final {
@@ -62,7 +61,6 @@ public:
     bool alive() const noexcept;
     bool exited() const noexcept;
     bool await_exit_cleanup(DWORD timeoutMs = 300) const noexcept;
-    bool user_close_marker_cleaned() const noexcept;
     bool log_write_in_flight() const noexcept;
     bool offer(const ipc::Offer&, const ipc::Shape&, LUID) noexcept;
     bool request_resize() noexcept;
@@ -91,7 +89,6 @@ public:
     void set_multiplier(uint32_t mult) noexcept;
     LiveSettings live_settings() const noexcept;
     static std::wstring find_runtime_dir();
-    static std::wstring find_pushflow_dir(PushFlowTier tier);
 };
 namespace detail {
 struct WriteEventStatus {
@@ -114,7 +111,5 @@ WriteEventStatus write_event_bounded(const std::wstring& path, const std::string
 // a stale unbounded log never survives into a new session; an explicit
 // OBS_NR_VFG_LOG path is returned untouched.
 std::wstring resolve_log_path();
-using MarkerMutexCreateFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
-void set_marker_mutex_create_fn_for_test(MarkerMutexCreateFn fn) noexcept;
 }
 } // namespace nr::fg::vfg

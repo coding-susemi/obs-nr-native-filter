@@ -130,9 +130,15 @@ public:
     }
 
     ~ReflexContext() {
-        if (initialized_ && enabled_) set_sleep_mode(false);
+        detach_gpu();
         if (initialized_ && unload_) (void)unload_();
         if (nvapi_) FreeLibrary(nvapi_);
+    }
+
+    void detach_gpu() noexcept {
+        if (enabled_) set_sleep_mode(false);
+        device_ = nullptr;
+        oobQueue_ = nullptr;
     }
 
     ReflexContext(const ReflexContext&) = delete;

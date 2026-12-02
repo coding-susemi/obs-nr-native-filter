@@ -7,7 +7,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
     [string]$OutDir = '',
-    [string]$Version = '0.3.4',
+    [string]$Version = '0.3.5',
     [string]$Configuration = 'Release',
     [string]$BundleNrDll = '',
     [switch]$NoBundleNrDll
@@ -68,6 +68,9 @@ function Assert-ReleaseArtifacts([string[]]$Entries, [string]$PluginPath, [strin
     foreach ($entry in $Entries) {
         # ZipFile may emit Windows separators; compare the full normalized path.
         $path = $entry.Replace('\', '/')
+        if ($path -match '(?:^|/)pushflow(?:/|$)' -or $path -match '/pushfps-ab-guide\.md$') {
+            throw "$Surface contains forbidden release artifact: $entry"
+        }
         if ($path -match '\.(onnx|nrx|7z|nupkg|lib)$') {
             throw "$Surface contains forbidden release artifact: $entry"
         }
@@ -151,7 +154,6 @@ $extra = [ordered]@{
     'oneclick\dlss-prompt.png' = Join-Path $repo 'docs\oneclick\dlss-prompt.png'
     'oneclick\obs-filters.png' = Join-Path $repo 'docs\oneclick\obs-filters.png'
     'standalone-upscale.md' = Join-Path $repo 'docs\standalone-upscale.md'
-    'pushfps-ab-guide.md'  = Join-Path $repo 'docs\pushfps-ab-guide.md'
     'LICENSE.txt'          = Join-Path $repo 'LICENSE'
     'notices\CREDITS.md'   = Join-Path $repo 'provenance\source-notices\CREDITS.md'
     'notices\README.md'    = Join-Path $repo 'provenance\source-notices\README.md'

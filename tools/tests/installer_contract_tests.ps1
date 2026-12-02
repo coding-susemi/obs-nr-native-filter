@@ -22,8 +22,7 @@ function Invoke-XeFgContract {
  $VfgDirRel='bin\64bit\nvidia-vfg';$VfgDlls=@('one.dll','two.dll')
  $Yes=$true;$NoPause=$true;$Uninstall=$false;$SkipOptional=$true;$RuntimeDecided=$false
  $InstallXeFg=$false;$XeSsRuntimeDir='';$XeSsSdkZip=''
- $DownloadOptional=$false;$DownloadPushFlow=$false;$SkipPushFlow=$true
- $PushFlowRuntimeDir='';$PushFlowModelsDir='';$PushFlowModelZipUrl='';$PushFlowModelZipSha=''
+ $DownloadOptional=$false
  $StageCleanupDir='';$ObsDir='';$Lang='en';$SrRuntime='';$VfgRuntimeDir='';$Runtime=''
  function Say{}
  function Show-Screen{}
@@ -59,7 +58,7 @@ function Invoke-XeFgContract {
   if($m.Success){$forwarded['dir']=$m.Groups[1].Value}
   return @{ExitCode=31}
  }
- $optional=@{sr='';vfg='';xefg=$XeSsRuntimeDir;pushflow=@{runtime='';models=''}}
+ $optional=@{sr='';vfg='';xefg=$XeSsRuntimeDir}
  $code=Invoke-Elevated $obs '' $optional ''
  Assert ($code -eq 31) 'mocked elevated child exit code'
  Assert $forwarded['install'] 'InstallXeFg must be forwarded'

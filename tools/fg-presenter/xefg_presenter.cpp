@@ -553,8 +553,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     const auto extBegin = clock_ns();
     UnlockReport unlockReport{};
     if (unlockWanted && fgModule)
-        unlockReport = xefg_ext::install(s.unlock, s.session.backend, fgModule, s.requested,
-            s.session.xemfgDllPath, s.log);
+        unlockReport = xefg_ext::install(s.unlock, s.session.backend, fgModule, s.requested);
     auto result = a.d3d12_create_context(s.gpu.d3d_device(), &s.swapchain);
     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) return fail("d3d12_create_context", result);
     xefg_swapchain_properties_t properties{};

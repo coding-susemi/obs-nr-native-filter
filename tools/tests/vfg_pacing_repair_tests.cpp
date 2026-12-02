@@ -259,6 +259,40 @@ void late_guard_and_repeatability()
         t2 += (i % 2 ? 3 : 1) * t60;
     }
 }
+void presenter_locks_through_one_spike()
+{
+    for (const auto maxInterval : {cadence_max_interval_live_ns, cadence_max_interval_legacy_ns}) {
+        for (const auto [spike, next, allow, kept, nextLock] : std::array{
+            std::array<uint64_t, 5>{50'100'000, period_30hz, 1, period_30hz, period_30hz},
+            std::array<uint64_t, 5>{90'000'000, 50'100'000, 1, period_30hz, 0},
+            std::array<uint64_t, 5>{90'000'001, period_30hz, 1, 0, 0},
+            std::array<uint64_t, 5>{50'100'000, period_30hz, 0, 0, 0}}) {
+            PresenterCadence cadence;
+            uint64_t now = period_30hz, locked = 0;
+            for (unsigned i = 0; i < 8; ++i, now += period_30hz)
+                locked = cadence.observe(now, maxInterval, true);
+            expect(locked == period_30hz, "spike fixture starts with a real 30Hz lock");
+            now += spike - period_30hz;
+            expect(cadence.observe(now, maxInterval, allow != 0) == kept, "only one bounded spike preserves the lock");
+            expect(cadence.observe(now + next, maxInterval, true) == nextLock, "normal next tick stays locked; a second spike relocks");
+        }
+    }
+}
+
+void presenter_resets_only_on_sustained_or_severe_lateness()
+{
+    expect(OriginalLateness::grace(0) == 5'000'000 &&
+        OriginalLateness::grace(period_60hz) == 5'555'555 &&
+        OriginalLateness::grace(period_30hz) == 11'111'111 &&
+        OriginalLateness::grace(period_24hz) == 12'000'000, "original deadline follows the cadence within bounds");
+    OriginalLateness late;
+    expect(!late.requires_reset(8'000'000), "first mild late original does not reset the live pipeline");
+    expect(late.requires_reset(8'000'000), "two consecutive late originals reset the pipeline");
+    late.presented();
+    expect(!late.requires_reset(8'000'000), "an on-time original clears the late streak");
+    late.presented();
+    expect(late.requires_reset(30'000'000), "one severe late original resets the pipeline");
+}
 } // namespace
 
 int main()
@@ -271,6 +305,8 @@ int main()
         anchor_tracks_drift_through_jitter();
         edge_inputs();
         late_guard_and_repeatability();
+        presenter_locks_through_one_spike();
+        presenter_resets_only_on_sustained_or_severe_lateness();
         std::printf("PASS vfg_pacing_repair: %u assertions\n", checks);
         return 0;
     } catch (const std::exception& error) {

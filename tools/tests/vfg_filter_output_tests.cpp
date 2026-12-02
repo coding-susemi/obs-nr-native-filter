@@ -24,9 +24,6 @@
 #include <tuple>
 #include <vector>
 
-std::filesystem::path vfg_stage_anr_addon(const std::filesystem::path& fixture,
-    const std::filesystem::path& addon, bool stageCompanions);
-
 namespace {
 constexpr uint32_t width = 320, height = 180;
 std::atomic_uint32_t fixtureWidth{width};
@@ -226,11 +223,11 @@ void canvas_contract(const std::filesystem::path& log)
     expect(active && std::string_view(obs_property_description(active)).find("next open") != std::string_view::npos,
         "active preview is distinguished from selected next-open readiness");
     auto nextOpen = settings();
-    obs_data_set_int(nextOpen.get(), "vfg_backend", 2);
+    obs_data_set_int(nextOpen.get(), "vfg_backend", 3);
     auto* nextBackend = obs_properties_get(activeProps.get(), "vfg_backend");
     auto* nextStatus = obs_properties_get(activeProps.get(), "vfg_status");
     expect(obs_property_modified(nextBackend, nextOpen.get()) &&
-        std::string_view(obs_property_description(nextStatus)).find("requires explicit opt-in") != std::string_view::npos,
+        std::string_view(obs_property_description(nextStatus)).find("XeSS 3.0.2 runtime") != std::string_view::npos,
         "editing next-open backend while active updates readiness");
     expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "stop preview");
     expect(probe(input.get(), blue, true) == red, "stopping preview restores source");
@@ -277,7 +274,7 @@ void await_file_change(const fs::path& path, Predicate ready, const char* descri
     }
 }
 
-void properties_contract(const fs::path& data, const fs::path& scratch, const fs::path& benign)
+void properties_contract(const fs::path& data, const fs::path& scratch)
 {
     quality_contract();
     const auto locale_lookup = [&](const char* locale) {
@@ -302,18 +299,47 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
             obs_source_get_settings(filter.get()), obs_data_release);
         for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int>>{
                  {"vfg_multiplier", 2}, {"vfg_quality_mode", 1}, {"vfg_fps_overlay", 1}, {"vfg_dedup_mode", 1},
-                 {"vfg_backend", 0}, {"vfg_pushflow_tier", 0}, {"vfg_adaptive_target_fps", 0},
+                 {"vfg_backend", 0}, {"vfg_adaptive_target_fps", 0},
                  {"cas_strength", 35}, {"scaling_backend", 0}, {"dlss_model", 1}, {"split_compare_position", 50}})
             expect(obs_data_get_int(saved.get(), key) == expected, key);
         for (const auto* key : {"vfg_low_latency", "vfg_gpu_priority", "vfg_live_anchor", "vfg_shared_nvof"})
             expect(obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_hide_from_capture", "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
-                 "split_compare_enabled", "vfg_experimental_anr", "vfg_xemfg_opt_in", "vfg_hud_lock",
+                 "split_compare_enabled", "vfg_hud_lock",
                  "vfg_gpu_shot_change", "vfg_pacing_repair", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
                  "vfg_xefg_pacing"})
             expect(!obs_data_get_bool(saved.get(), key), key);
-        for (const auto* key : {"vfg_monitor", "dlss_runtime_path", "vfg_anr_dll_path", "vfg_xemfg_dll_path"})
+        for (const auto* key : {"vfg_monitor", "dlss_runtime_path"})
             expect(std::string_view(obs_data_get_string(saved.get(), key)).empty(), key);
+    }
+
+    // A scene saved by a retired backend must keep loading instead of being
+    // rejected: the boundary rewrites 1/2/4/unknown to NativeVfg, while the
+    // explicit XeFG value 3 keeps reading as XeFG.
+    for (const long long retired : {1, 2, 4, 99}) {
+        auto saved = settings();
+        obs_data_set_int(saved.get(), "vfg_backend", retired);
+        auto migrated = source(filterId, saved.get());
+        obs_source_load(migrated.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> stored(
+            obs_source_get_settings(migrated.get()), obs_data_release);
+        expect(obs_data_get_int(stored.get(), "vfg_backend") == 0,
+            "retired backend normalizes to NativeVfg at the settings boundary");
+        const auto migratedProps = properties(migrated.get());
+        expect(std::string_view(obs_property_description(obs_properties_get(migratedProps.get(), "vfg_status")))
+                   .find("NVIDIA VFG") != std::string_view::npos,
+            "a retired backend still reaches the NativeVfg sheet");
+    }
+    {
+        auto saved = settings();
+        obs_data_set_int(saved.get(), "vfg_backend", 3);
+        auto xefg = source(filterId, saved.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> stored(
+            obs_source_get_settings(xefg.get()), obs_data_release);
+        const auto xefgProps = properties(xefg.get());
+        expect(obs_data_get_int(stored.get(), "vfg_backend") == 3 &&
+            !obs_property_visible(obs_properties_get(xefgProps.get(), "vfg_quality_mode")),
+            "XeFg keeps its persisted value 3 and its XeFG sheet");
     }
 
     auto values = settings();
@@ -331,11 +357,6 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         expect(obs_property_next(&coreGroup) && coreGroup == get("vfg_grp_ab"), "A/B group follows core");
     }
     auto* backend = get("vfg_backend");
-    auto* tier = get("vfg_pushflow_tier");
-    auto* optIn = get("vfg_experimental_anr");
-    auto* banner = get("vfg_anr_warning");
-    auto* path = get("vfg_anr_dll_path");
-    auto* adaptive = get("vfg_adaptive_fg");
     auto* target = get("vfg_adaptive_target_fps");
     auto* status = get("vfg_status");
     const auto status_has = [](obs_property_t* property, std::string_view expected) {
@@ -344,12 +365,6 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         expect(observed.find(expected) != std::string_view::npos, "selected backend readiness");
     };
     status_has(status, "NVIDIA VFG");
-    expect(obs_property_get_type(optIn) == OBS_PROPERTY_BOOL &&
-        obs_property_get_type(banner) == OBS_PROPERTY_TEXT && obs_property_text_type(banner) == OBS_TEXT_INFO &&
-        !obs_property_enabled(banner), "ANR opt-in and disabled information banner");
-    expect(obs_property_get_type(path) == OBS_PROPERTY_PATH && obs_property_path_type(path) == OBS_PATH_FILE &&
-        std::string_view(obs_property_path_filter(path)).find("(nvngx_dlssg.dll)") != std::string_view::npos,
-        "ANR B15 DLL file picker");
     const auto list = [](obs_property_t* property, std::initializer_list<int> choices) {
         expect(obs_property_get_type(property) == OBS_PROPERTY_LIST &&
             obs_property_list_format(property) == OBS_COMBO_FORMAT_INT &&
@@ -358,8 +373,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         for (const auto choice : choices)
             expect(obs_property_list_item_int(property, index++) == choice, obs_property_name(property));
     };
-    list(backend, {0, 1, 3, 4, 2});
-    list(tier, {0, 1});
+    list(backend, {0, 3});
     list(target, {0, 60, 120, 144, 165, 240});
     auto* dedup = get("vfg_dedup_mode");
     list(dedup, {0, 1, 5, 6});
@@ -454,7 +468,6 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         "XeFG keeps GPU cut detection and the FPS overlay the proxy backbuffer draws");
     expect(obs_property_visible(get("vfg_low_latency")) && obs_property_visible(get("vfg_low_latency_notice")) &&
         obs_property_visible(get("vfg_xess_runtime_info")), "XeFG keeps forced low latency and the XeSS runtime row");
-    expect(!obs_property_visible(get("vfg_xemfg_opt_in")), "XeFG hides XeMFG opt-in");
     std::printf("PASS VFG XeFG controls: multiplier=2x split_compare=off hud_lock=off low_latency=forced\n");
     std::fflush(stdout);
 
@@ -662,69 +675,6 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     }
     }
 
-    obs_data_set_int(values.get(), "vfg_backend", 4);
-    obs_data_set_bool(values.get(), "vfg_xemfg_opt_in", false);
-    obs_data_set_string(values.get(), "vfg_xemfg_dll_path", "");
-    expect(obs_property_modified(backend, values.get()), "refresh XeMFG");
-    {
-        auto* multiplier = get("vfg_multiplier");
-        expect(obs_property_list_item_count(multiplier) == 3 &&
-            obs_property_list_item_int(multiplier, 0) == 2 &&
-            obs_property_list_item_int(multiplier, 1) == 3 &&
-            obs_property_list_item_int(multiplier, 2) == 4, "XeMFG keeps 2x/3x/4x");
-    }
-    expect(obs_property_visible(get("vfg_xemfg_opt_in")) && obs_property_visible(get("vfg_xemfg_warning")) &&
-        !obs_property_visible(get("vfg_xemfg_dll_path")), "XeMFG gates its DLL path behind opt-in");
-    status_has(status, "requires explicit opt-in");
-    {
-        auto refused = source(filterId, values.get());
-        auto refusedProps = properties(refused.get());
-        expect(!obs_property_button_clicked(obs_properties_get(refusedProps.get(), "vfg_start"), refused.get()),
-            "XeMFG start refuses without opt-in");
-        auto* refusedBackend = obs_properties_get(refusedProps.get(), "vfg_backend");
-        expect(obs_property_modified(refusedBackend, values.get()), "refresh refused status");
-        expect(std::string_view(obs_property_description(
-                   obs_properties_get(refusedProps.get(), "vfg_status"))).find("Refused") !=
-                std::string_view::npos, "refused status uses the live property param");
-        std::printf("refused status: %s\n",
-            obs_property_description(obs_properties_get(refusedProps.get(), "vfg_status")));
-        std::fflush(stdout);
-    }
-    obs_data_set_bool(values.get(), "vfg_xemfg_opt_in", true);
-    expect(obs_property_modified(get("vfg_xemfg_opt_in"), values.get()), "refresh XeMFG opt-in");
-    expect(obs_property_visible(get("vfg_xemfg_dll_path")), "XeMFG opt-in reveals the DLL path");
-    status_has(status, "select the user-supplied");
-    const auto xemfgPath = (scratch / L"MFGUnlocker.dll").make_preferred();
-    std::ofstream(xemfgPath) << "inert, invalid PE";
-    const auto xemfgUtf8 = xemfgPath.u8string();
-    obs_data_set_string(values.get(), "vfg_xemfg_dll_path", reinterpret_cast<const char*>(xemfgUtf8.c_str()));
-    expect(obs_property_modified(get("vfg_xemfg_dll_path"), values.get()), "refresh XeMFG DLL path");
-    status_has(status, "look valid");
-    expect(obs_property_visible(get("vfg_hud_lock")), "XeMFG keeps HUD lock");
-    expect(!obs_property_visible(get("vfg_quality_mode")) && !obs_property_visible(get("vfg_low_latency")) &&
-        !obs_property_visible(get("vfg_low_latency_notice")) && !obs_property_visible(get("vfg_shared_nvof")),
-        "XeMFG hides quality mode, Reflex, and Shared NVOF");
-    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")) &&
-        obs_property_visible(get("vfg_xess_runtime_info")), "XeMFG keeps cut detection, FPS overlay, and the XeSS row");
-    {
-        const std::string oversizedPath(600, 'x');
-        obs_data_set_string(values.get(), "vfg_xemfg_dll_path", oversizedPath.c_str());
-        expect(obs_property_modified(get("vfg_xemfg_dll_path"), values.get()), "refresh oversized XeMFG DLL path");
-        status_has(status, "too long");
-        auto refused = source(filterId, values.get());
-        auto refusedProps = properties(refused.get());
-        expect(!obs_property_button_clicked(obs_properties_get(refusedProps.get(), "vfg_start"), refused.get()),
-            "XeMFG start refuses an oversized DLL path");
-    }
-    std::printf("PASS VFG XeMFG controls: opt-in/path gating, oversized refusal, and 2x/3x/4x ceiling\n");
-    std::fflush(stdout);
-    obs_data_set_string(values.get(), "vfg_xemfg_dll_path", "");
-    obs_data_set_bool(values.get(), "vfg_xemfg_opt_in", false);
-    obs_data_set_int(values.get(), "vfg_multiplier", 2);
-    obs_data_set_int(values.get(), "vfg_backend", 0);
-    expect(obs_property_modified(backend, values.get()), "return to Native after VFG UI checks");
-    expect(obs_property_visible(qualityWarning), "returning to Native restores the Fast quality warning");
-
     {
         auto input = source("vfg_test_color");
         auto liveData = settings();
@@ -823,158 +773,23 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
             "invalid dedup mode is normalized in saved settings");
         std::printf("live clamp: %s\n", clamped.c_str());
         std::fflush(stdout);
+        // Observe the preview's actual process exit before removing its owner.
+        const std::string session = text_of(log).substr(offset);
+        const auto pidField = session.find(" pid=");
+        expect(pidField != std::string::npos, "live-control preview logged its PID");
+        const auto pid = std::stoul(session.substr(pidField + 5));
+        Handle preview;
+        preview.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        expect(preview.value != nullptr, "open the running live-control preview");
         expect(obs_property_button_clicked(obs_properties_get(propsLive.get(), "vfg_stop"), liveFilter.get()),
             "stop live-control preview");
+        expect(WaitForSingleObject(preview.value, 3000) == WAIT_OBJECT_0,
+            "live-control preview exited after stop");
+        DWORD previewExit{};
+        expect(GetExitCodeProcess(preview.value, &previewExit) != FALSE, "read preview exit status");
+        expect(previewExit == 0, "live-control preview exited cleanly");
         obs_source_filter_remove(input.get(), liveFilter.get());
     }
-    const auto visibility = [&](int selected, bool allowed) {
-        expect(obs_property_visible(tier) == (selected == 1) &&
-            obs_property_visible(optIn) == (selected == 2) &&
-            obs_property_visible(banner) == (selected == 2) &&
-            obs_property_visible(path) == (selected == 2 && allowed), "backend and ANR path visibility");
-    };
-    visibility(0, false);
-    expect(!obs_property_visible(target), "adaptive target hidden by default");
-    for (const auto selected : {1, 2}) {
-        obs_data_set_int(values.get(), "vfg_backend", selected);
-        expect(obs_property_modified(backend, values.get()), "refresh backend properties");
-        visibility(selected, false);
-        status_has(status, selected == 1 ? "PushFlow Fast runtime files missing" : "Experimental ANR requires explicit opt-in");
-    }
-    for (const bool allowed : {true, false}) {
-        obs_data_set_bool(values.get(), "vfg_experimental_anr", allowed);
-        expect(obs_property_modified(optIn, values.get()), "refresh ANR opt-in");
-        visibility(2, allowed);
-        status_has(status, allowed ? "select nvngx_dlssg.dll" : "Experimental ANR requires explicit opt-in");
-        obs_data_set_bool(values.get(), "vfg_adaptive_fg", allowed);
-        expect(obs_property_modified(adaptive, values.get()) && obs_property_visible(target) == allowed,
-            "adaptive target follows toggle");
-    }
-    obs_data_set_bool(values.get(), "vfg_experimental_anr", true);
-    expect(obs_property_modified(optIn, values.get()), "enable ANR for path edits");
-    auto invalid = (scratch / L"nvngx_dlssg.dll").make_preferred();
-    std::ofstream(invalid) << "inert, invalid PE";
-    const auto invalidUtf8 = invalid.u8string();
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", reinterpret_cast<const char*>(invalidUtf8.c_str()));
-    expect(obs_property_modified(path, values.get()), "refresh ANR DLL path");
-    status_has(status, "ANR B15 validation failed");
-    const auto addon = scratch / L"inert-anr";
-    const auto stagedDll = vfg_stage_anr_addon(benign, addon, true);
-    const auto dll = stagedDll.u8string();
-    const std::string dllSetting(dll.begin(), dll.end());
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", dllSetting.c_str());
-    expect(obs_property_modified(path, values.get()), "refresh incomplete ANR addon");
-    status_has(status, "ANR B15 companion files are missing");
-    const auto lastPack = addon / L"programs/fg-lite-any-dp4a-srgb8/pack.nrx";
-    std::ofstream(lastPack) << "inert validation fixture";
-    expect(obs_property_modified(path, values.get()), "refresh complete ANR addon");
-    status_has(status, "companion files passed validation");
-    const auto pickerUtf8 = stagedDll.generic_u8string();
-    const std::string pickerPath(pickerUtf8.begin(), pickerUtf8.end());
-    expect(pickerPath.size() > 3 && pickerPath.substr(1, 2) == ":/" &&
-        pickerPath.find('\\') == std::string::npos, "OBS picker drive path uses forward slashes");
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", pickerPath.c_str());
-    expect(obs_property_modified(path, values.get()), "refresh picker-style ANR path");
-    const std::string_view stored = obs_data_get_string(values.get(), "vfg_anr_dll_path");
-    expect(stored == pickerPath, "property callback preserves the stored picker path");
-    std::printf("ANR native control=%s; stored OBS picker path=%s\n", dllSetting.c_str(), stored.data());
-    status_has(status, "companion files passed validation");
-    const auto dotPath = pickerPath.substr(0, pickerPath.rfind('/') + 1) + "./nvngx_dlssg.dll";
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", dotPath.c_str());
-    expect(obs_property_modified(path, values.get()), "refresh picker path with dot segment");
-    status_has(status, "ANR B15 validation failed");
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", pickerPath.c_str());
-
-    // Controller validates before attempting to spawn. An absent executable stops this
-    // fixture at that boundary even though the complete addon passes validation.
-    const auto missingPresenter = scratch / L"no-presenter-for-anr-validation.exe";
-    expect(!fs::exists(missingPresenter) &&
-        SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", missingPresenter.c_str()) != FALSE,
-        "isolate ANR launch before spawning a presenter");
-    auto launch = source(filterId, values.get());
-    const auto launchProps = properties(launch.get());
-    const auto savedLaunch = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
-        obs_source_get_settings(launch.get()), obs_data_release);
-    expect(std::string_view(obs_data_get_string(savedLaunch.get(), "vfg_anr_dll_path")) == pickerPath,
-        "launch source preserves picker spelling");
-    expect(!obs_property_button_clicked(obs_properties_get(launchProps.get(), "vfg_start"), launch.get()),
-        "complete benign ANR validates but cannot spawn the absent presenter");
-    const auto validationLog = text_of(scratch / "canvas-presenter.log");
-    expect(validationLog.starts_with("event=anr_validated sha256=") &&
-        validationLog.find("event=session_started ") == std::string::npos,
-        "real launch validation passes before any presenter session");
-    std::printf("ANR picker launch stopped before spawn: %s", validationLog.c_str());
-    expect(fs::remove(lastPack), "remove inert companion after validation");
-    expect(obs_property_modified(path, values.get()), "refresh incomplete ANR addon again");
-    status_has(status, "ANR B15 companion files are missing");
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", "");
-    expect(obs_property_modified(path, values.get()), "refresh cleared ANR DLL path");
-    status_has(status, "select nvngx_dlssg.dll");
-    obs_data_set_int(values.get(), "vfg_backend", 1);
-    expect(obs_property_modified(backend, values.get()), "return to PushFlow");
-    expect(!obs_property_visible(get("vfg_quality_mode")) && !obs_property_visible(get("vfg_low_latency")) &&
-        !obs_property_visible(get("vfg_shared_nvof")) && !obs_property_visible(get("vfg_xess_runtime_info")),
-        "PushFlow hides quality mode, Reflex, Shared NVOF, and the XeSS row");
-    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")),
-        "PushFlow keeps GPU cut detection and the FPS overlay");
-    const auto runtime = scratch / L"inert-pushflow";
-    expect(SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", runtime.c_str()) != FALSE, "isolate PushFlow discovery");
-    obs_data_set_int(values.get(), "vfg_pushflow_tier", 1);
-    expect(obs_property_modified(tier, values.get()), "refresh Quality tier");
-    status_has(status, "PushFlow Quality runtime files missing");
-    fs::create_directories(runtime / L"models");
-    for (const auto* file : {L"onnxruntime.dll", L"DirectML.dll", L"models/pushflow-fast.onnx"})
-        std::ofstream(runtime / file) << "inert discovery fixture";
-    obs_data_set_int(values.get(), "vfg_pushflow_tier", 0);
-    expect(obs_property_modified(tier, values.get()), "refresh Fast tier");
-    status_has(status, "PushFlow Fast runtime files found");
-    obs_data_set_int(values.get(), "vfg_pushflow_tier", 1);
-    auto quality = source(filterId, values.get());
-    const auto qualityProps = properties(quality.get());
-    status_has(obs_properties_get(qualityProps.get(), "vfg_status"), "PushFlow Quality runtime files missing");
-    std::ofstream(runtime / L"models/pushflow-quality.onnx") << "inert discovery fixture";
-    expect(obs_property_modified(tier, values.get()), "refresh installed Quality tier");
-    status_has(status, "PushFlow Quality runtime files found");
-    obs_data_set_int(values.get(), "vfg_backend", 0);
-    expect(obs_property_modified(backend, values.get()), "return to Native");
-    status_has(status, "NVIDIA VFG");
-
-    obs_data_set_int(values.get(), "vfg_backend", 2);
-    obs_data_set_bool(values.get(), "vfg_experimental_anr", false);
-    obs_data_set_string(values.get(), "vfg_anr_dll_path", "nvngx_dlssg.dll");
-    auto blocked = source(filterId, values.get());
-    const auto blockedProps = properties(blocked.get());
-    status_has(obs_properties_get(blockedProps.get(), "vfg_status"), "Experimental ANR requires explicit opt-in");
-    expect(!obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_anr_dll_path")),
-        "persisted DLL path stays hidden without opt-in");
-    expect(!obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_quality_mode")) &&
-        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_low_latency")) &&
-        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_shared_nvof")) &&
-        !obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_xess_runtime_info")) &&
-        obs_property_visible(obs_properties_get(blockedProps.get(), "vfg_gpu_shot_change")),
-        "ANR hides quality mode, Reflex, Shared NVOF, and the XeSS row and keeps generic controls");
-    struct RefusalLog {
-        log_handler_t prior{};
-        void* param{};
-        bool seen{};
-        ~RefusalLog() { base_set_log_handler(prior, param); }
-    } refusal;
-    base_get_log_handler(&refusal.prior, &refusal.param);
-    base_set_log_handler([](int level, const char* format, va_list args, void* opaque) {
-        auto& log = *static_cast<RefusalLog*>(opaque);
-        if (std::string_view(format) == "[vfg] presenter launch refused: %s") {
-            va_list copy;
-            va_copy(copy, args);
-            const auto* message = va_arg(copy, const char*);
-            va_end(copy);
-            log.seen = level == LOG_WARNING && std::string_view(message) ==
-                "Experimental ANR requires explicit opt-in before opening the preview.";
-        }
-        log.prior(level, format, args, log.param);
-    }, &refusal);
-    expect(!obs_property_button_clicked(obs_properties_get(blockedProps.get(), "vfg_start"), blocked.get()) &&
-        refusal.seen, "ANR start rejects opt-in OFF with explicit status");
-
     const auto tap = text_of(data.parent_path() / "src" / "fg" / "fg_tap.cpp");
     const std::regex localeKey(R"key("(VFG\.[A-Za-z0-9_.]+)")key");
     const std::sregex_iterator first(tap.begin(), tap.end(), localeKey), end;
@@ -991,7 +806,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
                 throw std::runtime_error(std::string(locale) + ": missing " + key);
         }
     }
-    std::puts("PASS VFG defaults, callbacks, selected readiness, explicit ANR refusal and en-US/ko-KR key parity");
+    std::puts("PASS VFG defaults, callbacks, selected readiness and en-US/ko-KR key parity");
 
     const std::regex scopedKey(R"(^((?:VFG|NR)\.[A-Za-z0-9_.]+)\s*=)");
     const auto locale_keys = [&](const fs::path& path) {
@@ -1058,572 +873,6 @@ size_t count_events(const std::string& text, const char* token)
     size_t count = 0;
     for (auto pos = text.find(token); pos != std::string::npos; pos = text.find(token, pos + 1)) ++count;
     return count;
-}
-
-struct TestWaitSpan {
-    volatile int64_t waitStartNs;
-    volatile int64_t waitEndNs;
-};
-
-int64_t qpc_now_ns() noexcept
-{
-    LARGE_INTEGER tick{}, rate{};
-    QueryPerformanceCounter(&tick);
-    QueryPerformanceFrequency(&rate);
-    const auto t = static_cast<uint64_t>(tick.QuadPart), f = static_cast<uint64_t>(rate.QuadPart);
-    return static_cast<int64_t>(t / f * 1000000000ULL + t % f * 1000000000ULL / f);
-}
-
-struct RenderStats {
-    std::atomic_uint64_t rawCount{}, gaps{}, maxNs{}, ticks{};
-    const TestWaitSpan* waitSpan{};
-    uint64_t lastTimestamp{};
-    int64_t tickStartedNs{};
-    static void tick(void* opaque, float)
-    {
-        static_cast<RenderStats*>(opaque)->tickStartedNs = qpc_now_ns();
-    }
-    static void rendered(void* opaque)
-    {
-        auto& s = *static_cast<RenderStats*>(opaque);
-        const int64_t tickStart = s.tickStartedNs;
-        if (!tickStart) return;
-        const int64_t now = qpc_now_ns();
-        if (now <= tickStart) return;
-        int64_t elapsed = now - tickStart;
-        if (s.waitSpan) {
-            const int64_t wStart = InterlockedCompareExchange64(const_cast<volatile int64_t*>(&s.waitSpan->waitStartNs), 0, 0);
-            const int64_t wEnd = InterlockedCompareExchange64(const_cast<volatile int64_t*>(&s.waitSpan->waitEndNs), 0, 0);
-            if (wEnd > wStart && wEnd > tickStart && wStart < now) {
-                const int64_t overlapStart = wStart > tickStart ? wStart : tickStart;
-                const int64_t overlapEnd = wEnd < now ? wEnd : now;
-                if (overlapEnd > overlapStart) elapsed -= (overlapEnd - overlapStart);
-            }
-        }
-        const auto ns = static_cast<uint64_t>(elapsed);
-        auto prior = s.maxNs.load();
-        while (ns > prior && !s.maxNs.compare_exchange_weak(prior, ns)) {}
-        ++s.ticks;
-    }
-    static void raw(void* opaque, video_data* frame)
-    {
-        auto& s = *static_cast<RenderStats*>(opaque);
-        if (s.lastTimestamp && frame->timestamp - s.lastTimestamp > 25'000'000) ++s.gaps;
-        s.lastTimestamp = frame->timestamp;
-        ++s.rawCount;
-    }
-    RenderStats()
-    {
-        obs_add_tick_callback(tick, this);
-        obs_add_main_rendered_callback(rendered, this);
-        obs_add_raw_video_callback(nullptr, raw, this);
-    }
-    ~RenderStats()
-    {
-        obs_remove_raw_video_callback(raw, this);
-        obs_remove_main_rendered_callback(rendered, this);
-        obs_remove_tick_callback(tick, this);
-    }
-};
-
-enum class Action { Escape, Close, ExitZero, Fault, Reject, ResizeFault, Kill, Watchdog, Stop, Detach, BadPeer };
-struct Scenario {
-    const wchar_t* name;
-    Action action;
-    const wchar_t* stall{};
-    const wchar_t* rejectedStall{};
-    const wchar_t* checkpoint{};
-    bool timing{};
-    bool closeRecovered{};
-};
-
-void recovery_case(const fs::path& scratch, const Scenario& s)
-{
-    const auto log = scratch / (std::wstring(s.name) + L".log");
-    fs::remove(log);
-    const auto marks = scratch / L"obs-nr-native-filter";
-    fs::remove_all(marks);
-    const auto quarantine = marks / L"pushflow-crash-quarantine.txt";
-    const auto key = LR"(Local\nr-t2-)" + std::to_wstring(GetCurrentProcessId()) + L"-" + s.name;
-    const Handle reached{CreateEventW(nullptr, TRUE, FALSE, key.c_str())},
-        resume{CreateEventW(nullptr, TRUE, FALSE, (key + L".resume").c_str())},
-        armFault{CreateEventW(nullptr, TRUE, FALSE, (key + L".fault").c_str())},
-        waitMap{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TestWaitSpan),
-            (key + L".wait").c_str())};
-    expect(reached.value && resume.value && armFault.value && waitMap.value, "create isolated checkpoint events");
-    auto* waitView = static_cast<TestWaitSpan*>(MapViewOfFile(waitMap.value, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TestWaitSpan)));
-    expect(waitView != nullptr, "map isolated checkpoint wait span");
-    struct WaitViewGuard {
-        TestWaitSpan* ptr;
-        ~WaitViewGuard() { if (ptr) UnmapViewOfFile(ptr); }
-    } waitViewGuard{waitView};
-    *waitView = {};
-    const bool resize = s.action == Action::ResizeFault;
-    const bool recover = s.action != Action::Escape && s.action != Action::Close &&
-        s.action != Action::Stop && s.action != Action::Detach && s.action != Action::BadPeer;
-    const bool earlyCheckpoint = s.checkpoint && (wcscmp(s.checkpoint, L"before_alive") == 0 ||
-        wcscmp(s.checkpoint, L"before_connect") == 0 || wcscmp(s.checkpoint, L"bad_peer") == 0);
-    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_WORKER_MS", s.stall);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_REJECT_FIRST_IMPORT", s.action == Action::Reject ? L"1" : nullptr);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_REJECT_STALL_MS", s.rejectedStall);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_FAULT_EXIT_DELAY_MS", s.action == Action::Fault || resize ? L"700" : nullptr);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_FAULT_ARM_EVENT", resize ? (key + L".fault").c_str() : nullptr);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_TEARDOWN_MS", s.closeRecovered ? L"2500" : nullptr);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_TAP_EVENT", key.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_TAP_STAGE", earlyCheckpoint ? s.checkpoint : nullptr);
-    fixtureWidth.store(width);
-    auto input = source("vfg_test_color");
-    auto data = settings();
-    obs_data_set_int(data.get(), "vfg_backend", 1);
-    auto filter = source(filterId, data.get());
-    obs_source_filter_add(input.get(), filter.get());
-    obs_set_output_source(0, input.get());
-    struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
-    const auto props = properties(filter.get());
-    RenderStats stats;
-    stats.waitSpan = waitView;
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get()), "start PushFlow");
-    std::string initial;
-    await([&] {
-        initial = event(text_of(log), "event=session_started backend=pushflow ", "epoch=1");
-        return !initial.empty();
-    }, "confirm PushFlow before injection");
-    const auto oldPid = std::stoul(field(initial, "pid="));
-    const Handle old{OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, oldPid)};
-    expect(old.value != nullptr, "open owned original presenter");
-    std::string oldOffer;
-    if (!earlyCheckpoint) await([&] {
-        oldOffer = event(text_of(log), "event=offer ", "epoch=1");
-        return !oldOffer.empty();
-    }, "original IPC offer");
-    const auto hwnd = [&] {
-        return reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(field(oldOffer, "hwnd="), nullptr, 16)));
-    };
-    const auto started = Clock::now();
-    const auto beginRaw = stats.rawCount.load();
-    const auto beginGaps = stats.gaps.load();
-    switch (s.action) {
-    case Action::Escape:
-    case Action::Close: {
-        const auto ready = s.stall ? "event=test_worker_stalled" : "event=present_original ";
-        await([&] { return !event(text_of(log), ready).empty(); }, "presenter ready for user close");
-        if (!s.stall) {
-            expect(!event(text_of(log), "event=pushflow_runtime_missing_fallback_1x").empty() &&
-                count_events(text_of(log), "event=present_vfg_subframe ") == 0,
-                "empty PushFlow runtime outputs only originals");
-            for (const auto enabled : {true, false}) {
-                const auto offset = text_of(log).size();
-                auto live = settings();
-                obs_data_set_int(live.get(), "vfg_backend", 1);
-                obs_data_set_bool(live.get(), "vfg_hud_lock", enabled);
-                obs_data_set_bool(live.get(), "vfg_pacing_repair", enabled);
-                obs_data_set_bool(live.get(), "vfg_adaptive_fg", enabled);
-                obs_data_set_int(live.get(), "vfg_adaptive_target_fps", enabled ? 120 : 0);
-                obs_data_set_bool(live.get(), "vfg_gpu_shot_change", enabled);
-                obs_data_set_int(live.get(), "vfg_pushflow_tier", enabled ? 1 : 0);
-                obs_source_update(filter.get(), live.get());
-                fixtureBlue.store(enabled);
-                const auto wanted = enabled ? "hud_lock=1 shot_cut=0 pacing_repair=1 adaptive_fg=1 adaptive_target_fps=120" :
-                    "hud_lock=0 shot_cut=0 pacing_repair=0 adaptive_fg=0 adaptive_target_fps=0";
-                await([&] { return !event(text_of(log).substr(offset), "event=present_original ", wanted).empty(); },
-                    "live settings reach the presenter without relaunch");
-            }
-        }
-        const auto message = s.action == Action::Escape ? WM_KEYDOWN : WM_CLOSE;
-        const auto closeSent = Clock::now();
-        expect(PostMessageW(hwnd(), message, message == WM_KEYDOWN ? VK_ESCAPE : 0, 0) != FALSE, "user close");
-        if (s.stall) {
-            await([&] { return WaitForSingleObject(old.value, 0) == WAIT_OBJECT_0; }, "bounded stalled user close", 1800);
-            const auto closeElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - closeSent).count();
-            expect(closeElapsed < 1800, "stalled user close exited within 1800 ms of message");
-            std::printf("user_close message=%s send_to_exit_ms=%lld\n", message == WM_CLOSE ? "WM_CLOSE" : "Esc",
-                static_cast<long long>(closeElapsed));
-        }
-        break;
-    }
-    case Action::ResizeFault:
-        await([&] { return !event(text_of(log), "event=present_original ").empty(); }, "active connection before resize");
-        SetEnvironmentVariableW(L"OBS_NR_TEST_TAP_STAGE", L"before_extent");
-        expect(WaitForSingleObject(reached.value, 2000) == WAIT_OBJECT_0, "pause before extent");
-        SetEvent(armFault.value);
-        await([&] { return text_of(log).find("test_live_consumer_fault") != std::string::npos; },
-            "fault state before resize", 225);
-        fixtureWidth.store(352);
-        SetEvent(resume.value);
-        break;
-    case Action::Kill:
-    case Action::ExitZero:
-        if (s.checkpoint) {
-            if (!earlyCheckpoint) {
-                await([&] { return !event(text_of(log), "event=present_original ").empty(); }, "active connection before kill");
-                SetEnvironmentVariableW(L"OBS_NR_TEST_TAP_STAGE", s.checkpoint);
-            }
-            expect(WaitForSingleObject(reached.value, 2000) == WAIT_OBJECT_0, "kill checkpoint reached");
-        }
-        expect(TerminateProcess(old.value, s.action == Action::ExitZero ? 0 : 7) != FALSE &&
-            WaitForSingleObject(old.value, s.checkpoint ? 200 : 1500) == WAIT_OBJECT_0, "terminate owned presenter");
-        SetEvent(resume.value);
-        break;
-    case Action::Stop:
-        await([&] { return !event(text_of(log), "event=present_original ").empty(); }, "active connection before stop");
-        expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "parent stop");
-        break;
-    case Action::Detach:
-        await([&] { return !event(text_of(log), "event=present_original ").empty(); }, "active connection before detach");
-        obs_source_filter_remove(input.get(), filter.get());
-        break;
-    case Action::BadPeer:
-        expect(WaitForSingleObject(reached.value, 2000) == WAIT_OBJECT_0 &&
-            WaitForSingleObject(old.value, 0) == WAIT_TIMEOUT, "corrupt identity while original child lives");
-        SetEvent(resume.value);
-        break;
-    case Action::Fault:
-    case Action::Reject:
-    case Action::Watchdog: break;
-    }
-    await([&] { return WaitForSingleObject(old.value, 0) == WAIT_OBJECT_0; }, "bounded original child shutdown");
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-    DWORD oldExit{};
-    expect(GetExitCodeProcess(old.value, &oldExit) != FALSE, "owned original exit code");
-    std::string newOffer, transcript;
-    if (recover) {
-        await([&] {
-            transcript = text_of(log);
-            newOffer = event(transcript, "event=offer ", "epoch=2");
-            if (newOffer.empty()) return false;
-            const auto generation = "generation=" + field(newOffer, "generation=") + " ";
-            return !event(transcript, "event=present_original ", generation.c_str()).empty();
-        }, "new 1x PID resumes original preview");
-        expect(std::stoul(field(newOffer, "pid=")) != oldPid && field(newOffer, "mode=") == "1x" &&
-            (!oldOffer.size() || field(newOffer, "generation=") != field(oldOffer, "generation=")), "fresh PID/generation in 1x mode");
-        expect(!resize || field(newOffer, "size=") == "352x180", "recovered at the resized extent");
-        expect(text_of(quarantine) == "reason=controller_unexpected_exit\n", "parent persisted crash quarantine");
-        if (s.action == Action::Watchdog)
-            expect(oldExit == 2 && !event(transcript, "event=watchdog_timeout ").empty() &&
-                !event(transcript, "event=shutdown_force_terminate watchdog=1 exit_reason=3").empty(), "watchdog chose forced exit");
-        if (s.timing)
-            expect(stats.rawCount.load() > beginRaw && stats.gaps.load() == beginGaps &&
-                stats.ticks.load() > 0 && stats.maxNs.load() < 5'000'000, "render under 5 ms; continuous raw broadcast");
-        const auto newPid = std::stoul(field(newOffer, "pid="));
-        const Handle child{OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, newPid)};
-        expect(child.value != nullptr, "open owned replacement");
-        if (s.closeRecovered) {
-            const auto window = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(field(newOffer, "hwnd="), nullptr, 16)));
-            expect(PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE, "Esc on recovered 1x");
-        } else expect(TerminateProcess(child.value, 8) != FALSE, "second unexpected exit");
-        await([&] { return WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0; }, "replacement closed");
-        if (s.closeRecovered) {
-            await([&] {
-                return !event(text_of(log), "event=shutdown_force_terminate watchdog=0 exit_reason=1").empty();
-            }, "forced Esc in recovered 1x diagnostic", 1000);
-            expect(text_of(quarantine) == "reason=controller_unexpected_exit\n",
-                "forced Esc in recovered 1x preserves quarantine");
-        }
-    } else {
-        if (oldExit != 0)
-            throw std::runtime_error("user/parent close exited " + std::to_string(oldExit));
-        if (s.stall || (s.action == Action::Stop && s.closeRecovered))
-            await([&] {
-                return !event(text_of(log), "event=shutdown_force_terminate watchdog=0 exit_reason=1").empty();
-            }, "stalled user close preserves UserClosed", 1000);
-        expect(!fs::exists(quarantine), "intentional stop never quarantined");
-    }
-    const auto observed = stats.rawCount.load();
-    await([&] { return stats.rawCount.load() >= observed + 10; }, "broadcast continues after final child exit");
-    transcript = text_of(log);
-    const auto restarts = count_events(transcript, "event=controller_auto_fallback_1x_relaunch");
-    expect(restarts == static_cast<size_t>(recover), "exact relaunch count after the last close");
-    const auto oldGenStr = oldOffer.empty() ? std::string("none(pre-offer)") : field(oldOffer, "generation=");
-    if (recover) {
-        expect(!field(newOffer, "generation=").empty(), "recovered offer has generation");
-        if (earlyCheckpoint)
-            expect(event(transcript, "event=offer ", "epoch=1").empty(),
-                "early checkpoint transcript must have no epoch=1 offer");
-    }
-    std::printf("PASS %ls old_pid=%lu old_exit=%lu old_generation=%s new_pid=%s new_generation=%s relaunches=%zu "
-        "elapsed_ms=%lld max_render_ns=%llu raw_frames=%llu raw_gaps=%llu\n", s.name, oldPid, oldExit,
-        oldGenStr.c_str(), field(newOffer, "pid=").c_str(), field(newOffer, "generation=").c_str(),
-        restarts, static_cast<long long>(elapsed), static_cast<unsigned long long>(stats.maxNs.load()),
-        static_cast<unsigned long long>(stats.rawCount.load()), static_cast<unsigned long long>(stats.gaps.load()));
-    if (s.action != Action::Detach) obs_source_filter_remove(input.get(), filter.get());
-}
-
-constexpr std::array scenarios{
-        Scenario{L"a-esc", Action::Escape},
-        Scenario{L"wm-close", Action::Close},
-        Scenario{L"b-esc-stalled", Action::Escape, L"7000"},
-        Scenario{L"wm-close-stalled", Action::Close, L"7000"},
-        Scenario{L"c-exit-zero", Action::ExitZero, nullptr, nullptr, nullptr, true, true},
-        Scenario{L"d-live-consumer-fault", Action::Fault, nullptr, nullptr, nullptr, true},
-        Scenario{L"e-import-rejected", Action::Reject, nullptr, nullptr, nullptr, true},
-        Scenario{L"e-import-rejected-stalled", Action::Reject, nullptr, L"700", nullptr, true},
-        Scenario{L"f-resize-fault", Action::ResizeFault, nullptr, nullptr, nullptr, true},
-        Scenario{L"g-before-publish", Action::Kill, nullptr, nullptr, L"before_alive", true},
-        Scenario{L"h-before-connect", Action::Kill, nullptr, nullptr, L"before_connect", true},
-        Scenario{L"i-after-alive", Action::Kill, nullptr, nullptr, L"after_alive", true},
-        Scenario{L"j-watchdog", Action::Watchdog, L"7000", nullptr, nullptr, true},
-        Scenario{L"parent-stop", Action::Stop},
-        Scenario{L"parent-stop-stalled", Action::Stop, nullptr, nullptr, nullptr, false, true},
-        Scenario{L"parent-detach", Action::Detach},
-        Scenario{L"bad-live-peer", Action::BadPeer, nullptr, nullptr, L"bad_peer"},
-};
-
-void immediate_esc_reopen_case(const fs::path& scratch, const fs::path& log, const std::wstring& pfRuntime)
-{
-    const auto marks = scratch / L"obs-nr-native-filter";
-    fs::remove_all(marks);
-    SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", pfRuntime.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_TEARDOWN_MS", nullptr);
-    fixtureAnimate.store(true);
-    struct ResetAnimate { ~ResetAnimate() { fixtureAnimate.store(false); } } resetAnimate;
-
-    auto input = source("vfg_test_color");
-    auto data = settings();
-    obs_data_set_int(data.get(), "vfg_backend", 1);
-    auto filter = source(filterId, data.get());
-    obs_source_filter_add(input.get(), filter.get());
-    obs_set_output_source(0, input.get());
-    struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
-    const auto props = properties(filter.get());
-
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get()), "start PushFlow");
-    std::string firstInit;
-    await([&] {
-        const auto t = text_of(log);
-        firstInit = event(t, "event=initialized backend=pushflow ");
-        return !firstInit.empty() && count_events(t, "event=present_vfg_subframe ") >= 3 &&
-            !event(t, "event=offer ", "epoch=1").empty();
-    }, "initial PushFlow synthesis before immediate Esc");
-    const auto firstOffer = event(text_of(log), "event=offer ", "epoch=1");
-    const auto firstPid = std::stoul(field(firstOffer, "pid="));
-    const auto hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(field(firstOffer, "hwnd="), nullptr, 16)));
-    const Handle firstProc{OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, firstPid)};
-    expect(firstProc.value != nullptr, "open first PushFlow presenter");
-    expect([&] {
-        std::error_code ec;
-        for (fs::directory_iterator it(marks, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto name = it->path().filename().wstring();
-            if (name == L"pushflow-starting.txt" ||
-                (name.starts_with(L"pushflow-starting-") && name.ends_with(L".txt"))) return true;
-        }
-        return false;
-    }(), "pushflow starting marker armed during synthesis");
-
-    expect(PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE, "Esc on PushFlow preview");
-    // Wait ONLY for OS child exit (no test-side await_exit_cleanup) to test the immediate OBS reopen boundary.
-    await([&] { return WaitForSingleObject(firstProc.value, 0) == WAIT_OBJECT_0; }, "bounded Esc exit", 2500);
-
-    const auto reopenOffset = text_of(log).size();
-    await([&] {
-        return obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get());
-    }, "immediate libobs vfg_start right after Esc", 2000);
-    await([&] {
-        const auto tail = text_of(log).substr(reopenOffset);
-        return !event(tail, "event=initialized backend=pushflow ").empty() &&
-            count_events(tail, "event=present_vfg_subframe ") >= 3;
-    }, "immediate reopen resumes PushFlow synthesis", 10000);
-
-    const auto tail = text_of(log).substr(reopenOffset);
-    expect(tail.find("event=pushflow_previous_crash_detected") == std::string::npos,
-        "immediate OBS reopen after Esc must NOT misclassify as previous crash");
-    const auto secondOffer = event(tail, "event=offer ", "epoch=1");
-    expect(std::stoul(field(secondOffer, "pid=")) != firstPid && field(secondOffer, "mode=") == "2x",
-        "immediate reopen launched fresh 2x PushFlow PID");
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "stop reopened PushFlow");
-    obs_source_filter_remove(input.get(), filter.get());
-    std::printf("PASS k-immediate-esc-reopen first_pid=%lu second_pid=%s subframes=%zu\n",
-        firstPid, field(secondOffer, "pid=").c_str(), count_events(tail, "event=present_vfg_subframe "));
-}
-
-void immediate_esc_reopen_stalled_diag_case(const fs::path& scratch, const fs::path& log, const std::wstring& pfRuntime)
-{
-    const auto marks = scratch / L"obs-nr-native-filter";
-    fs::remove_all(marks);
-    fs::remove(log);
-    wchar_t prevLog[4096]{};
-    const auto prevLogLen = GetEnvironmentVariableW(L"OBS_NR_VFG_LOG", prevLog, ARRAYSIZE(prevLog));
-    SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", pfRuntime.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
-
-    const auto stallName = LR"(Local\obs-nr-libobs-diag-stall-)" + std::to_wstring(GetCurrentProcessId());
-    const auto reapName = LR"(Local\obs-nr-libobs-diag-reap-)" + std::to_wstring(GetCurrentProcessId());
-    const Handle stallEv{CreateEventW(nullptr, TRUE, FALSE, stallName.c_str())};
-    const Handle reapEv{CreateEventW(nullptr, TRUE, FALSE, reapName.c_str())};
-    expect(stallEv.value && reapEv.value, "create libobs diag stall events");
-
-    fixtureAnimate.store(true);
-    struct DiagStallGuard {
-        HANDLE ev{};
-        std::wstring restoreLog;
-        ~DiagStallGuard()
-        {
-            if (ev) SetEvent(ev);
-            SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_STALL_EVENT", nullptr);
-            SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_REAPED_EVENT", nullptr);
-            SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_TEARDOWN_MS", nullptr);
-            SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", restoreLog.empty() ? nullptr : restoreLog.c_str());
-            fixtureAnimate.store(false);
-        }
-    } guard{stallEv.value, prevLogLen && prevLogLen < ARRAYSIZE(prevLog) ? std::wstring(prevLog, prevLogLen) : std::wstring{}};
-
-    SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_STALL_EVENT", stallName.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_REAPED_EVENT", reapName.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_TEARDOWN_MS", nullptr);
-
-    auto input = source("vfg_test_color");
-    auto data = settings();
-    obs_data_set_int(data.get(), "vfg_backend", 1);
-    auto filter = source(filterId, data.get());
-    obs_source_filter_add(input.get(), filter.get());
-    obs_set_output_source(0, input.get());
-    struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
-    const auto props = properties(filter.get());
-
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get()), "start PushFlow for stalled diag");
-    await([&] {
-        const auto t = text_of(log);
-        return !event(t, "event=initialized backend=pushflow ").empty() &&
-            count_events(t, "event=present_vfg_subframe ") >= 3 &&
-            !event(t, "event=offer ", "epoch=1").empty();
-    }, "initial PushFlow synthesis before diag-stalled Esc");
-    const auto firstOffer = event(text_of(log), "event=offer ", "epoch=1");
-    const auto firstPid = std::stoul(field(firstOffer, "pid="));
-    const auto hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(field(firstOffer, "hwnd="), nullptr, 16)));
-    const Handle firstProc{OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, firstPid)};
-    expect(firstProc.value != nullptr, "open first PushFlow presenter (diag-stalled)");
-
-    // Lock the armed starting marker without FILE_SHARE_DELETE so observer cleanup fails cleanly,
-    // writes pushflow-user-closed.txt, and triggers write_event_bounded() -> TP_WORK stall on stallEv.
-    fs::path armedMarker;
-    await([&] {
-        std::error_code ec;
-        for (fs::directory_iterator it(marks, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto name = it->path().filename().wstring();
-            if (name == L"pushflow-starting.txt" ||
-                (name.starts_with(L"pushflow-starting-") && name.ends_with(L".txt"))) {
-                armedMarker = it->path();
-                return true;
-            }
-        }
-        return false;
-    }, "locate armed starting marker before diag-stalled Esc");
-    {
-        Handle markerLock{CreateFileW(armedMarker.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
-        expect(markerLock.value != INVALID_HANDLE_VALUE, "lock armed starting marker without FILE_SHARE_DELETE");
-
-        expect(PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE, "Esc on PushFlow preview (diag-stalled)");
-        await([&] { return WaitForSingleObject(firstProc.value, 0) == WAIT_OBJECT_0; }, "bounded Esc exit", 2500);
-        // Allow observer thread to record fallback, enter write_event_bounded() -> TP_WORK, and block on stallEv.
-        await([&] { return fs::exists(marks / L"pushflow-user-closed.txt"); },
-            "observer writes user-closed fallback before diag TP_WORK", 2000);
-        Sleep(350);
-    }
-    expect(WaitForSingleObject(reapEv.value, 20) == WAIT_TIMEOUT,
-        "diagnostic TP_WORK must still be stalled before immediate libobs reopen");
-
-    // Reopen while diagnostic TP_WORK from session 1 is STILL blocked on stallEv.
-    const auto reopenOffset = text_of(log).size();
-    await([&] {
-        return obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get());
-    }, "immediate libobs vfg_start while prior diag TP_WORK is stalled", 2000);
-    await([&] {
-        const auto tail = text_of(log).substr(reopenOffset);
-        return !event(tail, "event=initialized backend=pushflow ").empty() &&
-            count_events(tail, "event=present_vfg_subframe ") >= 3;
-    }, "reopen resumes 2x PushFlow synthesis while diag TP_WORK remains stalled", 10000);
-    expect(WaitForSingleObject(reapEv.value, 20) == WAIT_TIMEOUT,
-        "prior diagnostic TP_WORK remained blocked throughout reopen synthesis");
-
-    const auto tail = text_of(log).substr(reopenOffset);
-    expect(tail.find("event=pushflow_previous_crash_detected") == std::string::npos,
-        "stalled-diag libobs reopen must NOT misclassify as previous crash");
-    const auto secondOffer = event(tail, "event=offer ", "epoch=1");
-    expect(std::stoul(field(secondOffer, "pid=")) != firstPid && field(secondOffer, "mode=") == "2x",
-        "stalled-diag libobs reopen launched fresh 2x PushFlow PID");
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "stop reopened PushFlow (diag-stalled)");
-    obs_source_filter_remove(input.get(), filter.get());
-
-    // Release stalled diagnostic TP_WORK and verify deferred write completes cleanly.
-    SetEvent(stallEv.value);
-    expect(WaitForSingleObject(reapEv.value, 2000) == WAIT_OBJECT_0,
-        "stalled diagnostic TP_WORK finishes and releases resources once stall clears");
-    const auto fullLog = text_of(log);
-    expect(fullLog.find("event=pushflow_marker_cleanup_failed") != std::string::npos,
-        "deferred diag write completed cleanly to log after stall cleared");
-    std::printf("PASS k-immediate-esc-reopen-diag-stalled first_pid=%lu second_pid=%s subframes=%zu\n",
-        firstPid, field(secondOffer, "pid=").c_str(), count_events(tail, "event=present_vfg_subframe "));
-}
-
-void mutex_failure_fallback_unlocks_tap_case(const fs::path& scratch, const fs::path& log, const std::wstring& pfRuntime)
-{
-    const auto marks = scratch / L"obs-nr-native-filter";
-    fs::remove_all(marks);
-    fs::remove(log);
-    wchar_t prevLog[4096]{};
-    const auto prevLogLen = GetEnvironmentVariableW(L"OBS_NR_VFG_LOG", prevLog, ARRAYSIZE(prevLog));
-    SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", pfRuntime.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_TEST_STALL_TEARDOWN_MS", nullptr);
-    SetEnvironmentVariableW(L"OBS_NR_TEST_MARKER_MUTEX_FAIL", L"1");
-
-    fixtureAnimate.store(true);
-    struct MutexFailGuard {
-        std::wstring restoreLog;
-        ~MutexFailGuard()
-        {
-            SetEnvironmentVariableW(L"OBS_NR_TEST_MARKER_MUTEX_FAIL", nullptr);
-            SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", restoreLog.empty() ? nullptr : restoreLog.c_str());
-            fixtureAnimate.store(false);
-        }
-    } guard{prevLogLen && prevLogLen < ARRAYSIZE(prevLog) ? std::wstring(prevLog, prevLogLen) : std::wstring{}};
-
-    auto input = source("vfg_test_color");
-    auto data = settings();
-    obs_data_set_int(data.get(), "vfg_backend", 1);
-    auto filter = source(filterId, data.get());
-    obs_source_filter_add(input.get(), filter.get());
-    obs_set_output_source(0, input.get());
-    struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
-    const auto props = properties(filter.get());
-
-    const auto tStart0 = qpc_now_ns();
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get()),
-        "libobs vfg_start under CreateMutexW failure returns cleanly");
-    const auto startMs = (qpc_now_ns() - tStart0) / 1'000'000LL;
-    expect(startMs < 1000, "libobs vfg_start under CreateMutexW failure must NOT spin on tap.command");
-
-    await([&] {
-        const auto t = text_of(log);
-        return t.find("event=pushflow_marker_lock_failed_fallback_1x") != std::string::npos &&
-            count_events(t, "event=present_original ") >= 3;
-    }, "1x fallback output under CreateMutexW failure", 6000);
-    const auto t1 = text_of(log);
-    expect(count_events(t1, "event=present_vfg_subframe ") == 0 &&
-        t1.find("mode=1x") != std::string::npos && t1.find("mode=2x") == std::string::npos,
-        "CreateMutexW failure must NOT start unprotected 2x PushFlow");
-
-    // Verify tap.command lock was released cleanly by stopping and then reopening normal 2x PushFlow.
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()),
-        "libobs vfg_stop after CreateMutexW fallback proves tap.command lock released");
-    SetEnvironmentVariableW(L"OBS_NR_TEST_MARKER_MUTEX_FAIL", nullptr);
-    const auto reopenOff = text_of(log).size();
-    await([&] {
-        return obs_property_button_clicked(obs_properties_get(props.get(), "vfg_start"), filter.get());
-    }, "libobs vfg_start resumes 2x PushFlow after mutex failure clears", 2500);
-    await([&] {
-        const auto tail = text_of(log).substr(reopenOff);
-        return !event(tail, "event=initialized backend=pushflow ").empty() &&
-            count_events(tail, "event=present_vfg_subframe ") >= 3;
-    }, "2x PushFlow synthesis resumes after mutex fallback recovery", 10000);
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "stop resumed 2x PushFlow");
-    obs_source_filter_remove(input.get(), filter.get());
-    std::printf("PASS k-mutex-fail-fallback-unlock start_ms=%lld orig=%zu\n",
-        static_cast<long long>(startMs), count_events(t1, "event=present_original "));
 }
 
 void pacing_repair_ab_case(const fs::path& log)
@@ -1841,71 +1090,13 @@ void frame_interval_120_case(const fs::path& log, const std::string& graphics)
     obs_queue_task(OBS_TASK_GRAPHICS, [](void*) {}, nullptr, true);
     std::puts("PASS 120Hz obs_reset_video tap delivery");
 }
-
-void run_isolated(wchar_t** argv, const Scenario& s)
-{
-    std::printf("START %ls\n", s.name);
-    std::fflush(stdout);
-    std::wstring cmd;
-    for (int i = 0; i < 6; ++i) cmd += L"\"" + std::wstring(argv[i]) + L"\" ";
-    cmd += s.name;
-    const auto output = fs::path(argv[5]) / (std::wstring(s.name) + L".host.log");
-    SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
-    Handle log{CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL, nullptr)};
-    expect(log.value != INVALID_HANDLE_VALUE, "capture isolated libobs stdout");
-    STARTUPINFOW startup{sizeof(startup)};
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = startup.hStdError = log.value;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION pi{};
-    expect(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
-        &startup, &pi) != FALSE, "start isolated libobs recovery case");
-    const Handle process{pi.hProcess}, thread{pi.hThread};
-    const auto closed = WaitForSingleObject(process.value, 14'000) == WAIT_OBJECT_0;
-    if (!closed) TerminateProcess(process.value, 11);
-    DWORD code{};
-    const auto transcript = text_of(output);
-    std::fputs(transcript.c_str(), stdout);
-    expect(closed && GetExitCodeProcess(process.value, &code), "isolated libobs recovery case did not exit");
-    if (code) throw std::runtime_error("isolated libobs recovery case exited " + std::to_string(code));
-    constexpr char recovery[] = "[vfg] recovery requested ";
-    const auto start = transcript.find(recovery);
-    if (transcript.find(" relaunches=1 ") != std::string::npos) {
-        expect(count_events(transcript, recovery) == 1, "one graphics enqueue for the single successful relaunch");
-        const auto line = transcript.substr(start, transcript.find('\n', start) - start);
-        const auto elapsed = field(line, "enqueue_ns=");
-        expect(!elapsed.empty() && field(line, "graphics_thread=") == "1" &&
-            std::stoull(elapsed) < 1'000'000, "graphics-thread recovery enqueue under 1 ms");
-        std::printf("PASS enqueue %ls reason=%s enqueue_ns=%s\n", s.name, field(line, "reason=").c_str(), elapsed.c_str());
-    } else expect(start == std::string::npos, "no graphics enqueue for zero-relaunch case");
-}
-}
-
-void vfg_anr_fallback_case(const fs::path& fixture, const fs::path& log, bool stageCompanions);
+} // namespace
 
 int run_host(int argc, wchar_t** argv)
 {
     try {
         expect(argc == 6 || argc == 7, "arguments: plugin plugin-data presenter graphics-module scratch [case]");
         fs::create_directories(argv[5]);
-        if (argc == 6) {
-            unsigned failed = 0;
-            for (const auto& s : scenarios) {
-                try { run_isolated(argv, s); }
-                catch (const std::exception& e) {
-                    std::fprintf(stderr, "FAIL %ls: %s\n", s.name, e.what());
-                    ++failed;
-                }
-            }
-            expect(failed == 0, "isolated libobs recovery failures");
-            wchar_t pfBuf[4096]{};
-            const auto pfLen = GetEnvironmentVariableW(L"OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME", pfBuf, ARRAYSIZE(pfBuf));
-            if (pfLen && pfLen < ARRAYSIZE(pfBuf)) {
-                run_isolated(argv, Scenario{L"k-immediate-esc-reopen", Action::Escape});
-                run_isolated(argv, Scenario{L"k-mutex-fail-fallback-unlock", Action::Escape});
-            }
-        }
         const auto plugin = std::filesystem::path(argv[1]).string();
         const auto data = std::filesystem::path(argv[2]).string();
         const auto graphics = std::filesystem::path(argv[4]).string();
@@ -1947,12 +1138,8 @@ int run_host(int argc, wchar_t** argv)
             SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str());
             const std::wstring_view scenario = argv[6];
             if (scenario == L"properties") {
-                properties_contract(fs::path(argv[2]), scratch, fs::path(argv[0]).parent_path() / L"anr_benign_fixture.dll");
-                return 0;
-            }
-            if (scenario == L"anr-missing-companion" || scenario == L"anr-missing-pack") {
-                vfg_anr_fallback_case(fs::path(argv[0]).parent_path() / L"anr_benign_fixture.dll", log,
-                    scenario == L"anr-missing-pack");
+                properties_contract(fs::path(argv[2]), scratch);
+                (void)obs_wait_for_destroy_queue(); // The return counts work processed, not success.
                 return 0;
             }
             if (scenario == L"pacing-repair-ab") {
@@ -1964,27 +1151,7 @@ int run_host(int argc, wchar_t** argv)
                 pacing_repair_ab_case(log);
                 return 0;
             }
-            if (scenario == L"k-immediate-esc-reopen") {
-                wchar_t pfBuf[4096]{};
-                const auto pfLen = GetEnvironmentVariableW(L"OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME", pfBuf, ARRAYSIZE(pfBuf));
-                expect(pfLen && pfLen < ARRAYSIZE(pfBuf), "OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME required");
-                immediate_esc_reopen_case(scratch, log, std::wstring(pfBuf, pfLen));
-                immediate_esc_reopen_stalled_diag_case(scratch, scratch / L"reopen-diag-stalled.log", std::wstring(pfBuf, pfLen));
-                return 0;
-            }
-            if (scenario == L"k-mutex-fail-fallback-unlock") {
-                wchar_t pfBuf[4096]{};
-                const auto pfLen = GetEnvironmentVariableW(L"OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME", pfBuf, ARRAYSIZE(pfBuf));
-                expect(pfLen && pfLen < ARRAYSIZE(pfBuf), "OBS_NR_TEST_IMMEDIATE_REOPEN_RUNTIME required");
-                mutex_failure_fallback_unlocks_tap_case(scratch, scratch / L"mutex-fail-fallback.log", std::wstring(pfBuf, pfLen));
-                return 0;
-            }
-            SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", (scratch / L"missing-runtime").c_str());
-            for (const auto& s : scenarios) if (wcscmp(argv[6], s.name) == 0) {
-                recovery_case(scratch, s);
-                return 0;
-            }
-            throw std::runtime_error("unknown recovery scenario");
+            throw std::runtime_error("unknown scenario");
         }
         canvas_contract(log);
         frame_interval_120_case(log, graphics);
@@ -1998,14 +1165,5 @@ int run_host(int argc, wchar_t** argv)
 
 int wmain(int argc, wchar_t** argv)
 {
-    const auto result = run_host(argc, argv);
-    if (argc == 7) {
-        // This isolated process may deliberately retain two quarantined
-        // GPU generations. Do not unload their driver after libobs shutdown.
-        // Reclaim them with the process, keeping the real scenario exit code.
-        std::fflush(stdout);
-        std::fflush(stderr);
-        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(result));
-    }
-    return result;
+    return run_host(argc, argv);
 }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
-#include "anr_dll_validator.h"
 #include "fg_monitor_text.h"
 #include "../nr_flow_broker.h"
 #include "../obs_filter.h"
@@ -77,11 +76,7 @@ struct Tap {
     uint32_t dedupMode{static_cast<uint32_t>(DedupMode::Auto)};
     uint32_t liveAnchor{1};
     Backend backend{};
-    PushFlowTier pushflowTier{};
-    uint32_t gpuShotChange{}, experimentalAnrOptIn{}, hudLock{}, pacingRepair{}, adaptiveFg{}, adaptiveTargetFps{};
-    std::wstring anrDllPath;
-    bool xemfgOptIn{};
-    std::wstring xemfgDllPath;
+    uint32_t gpuShotChange{}, hudLock{}, pacingRepair{}, adaptiveFg{}, adaptiveTargetFps{};
     // XeFG-only opt-in bits; zero for every other backend. Default-off.
     uint32_t xefgStabilityMask{};
     bool xefgMfgUnlock{};
@@ -822,7 +817,6 @@ void render(void* data, gs_effect_t*)
 }
 
 Backend decode_backend(long long value);
-std::wstring path_from_settings(obs_data_t* settings, const char* key);
 std::wstring xess_runtime_directory(bool& ready);
 ui::Selection selection_from(const Tap& tap, bool xess_ready);
 ui::Selection selection_from(obs_data_t* settings, bool xess_ready, const ui::Telemetry& telemetry = {});
@@ -833,30 +827,16 @@ bool start(Tap& tap, bool off)
     std::lock_guard lock(tap.command);
     if (tap.detached.load() || tap.producer || (tap.controller && !tap.controller->exited()) ||
         (tap.retiredGeneration && ipc::Producer::generation_retained(tap.retiredGeneration))) return false;
-    if (tap.backend == Backend::AnrExperimental && !tap.experimentalAnrOptIn) {
-        blog(LOG_WARNING, "[vfg] presenter launch refused: %s", obs_module_text("VFG.Status.AnrOptInRequired"));
-        return false;
-    }
     bool xessReady = false;
     const auto xessDir = xess_runtime_directory(xessReady);
     const auto uiPolicy = ui::policy(selection_from(tap, xessReady));
-    if (!off && tap.backend == Backend::XeMfg && !uiPolicy.can_launch) {
-        tap.lastRefusal = uiPolicy.refusal_key ? uiPolicy.refusal_key : "VFG.Status.XeMfg.OptInRequired";
-        blog(LOG_WARNING, "[vfg] presenter launch refused: %s", obs_module_text(tap.lastRefusal.c_str()));
-        return false;
-    }
-    if (!off && tap.backend == Backend::XeMfg && tap.xemfgDllPath.size() >= std::size(Session{}.xemfgDllPath)) {
-        tap.lastRefusal = "VFG.Status.XeMfg.InvalidPath";
-        blog(LOG_WARNING, "[vfg] presenter launch refused: %s", obs_module_text(tap.lastRefusal.c_str()));
-        return false;
-    }
-    if (!off && (tap.backend == Backend::XeFg || tap.backend == Backend::XeMfg) && xessDir.empty()) {
+    if (!off && tap.backend == Backend::XeFg && xessDir.empty()) {
         tap.lastRefusal = "VFG.Status.XeFg.RuntimeMissing";
         blog(LOG_WARNING, "[vfg] presenter launch refused: %s", obs_module_text(tap.lastRefusal.c_str()));
         return false;
     }
     tap.lastRefusal.clear();
-    // Settle any exited Controller's observer/marker cleanup before creating the next session.
+    // Settle any exited Controller's observer cleanup before creating the next session.
     tap.controller.reset();
     try {
         LaunchOptions opts{};
@@ -874,14 +854,9 @@ bool start(Tap& tap, bool off)
         opts.gpuPriority = tap.gpuPriority ? 1u : 0u;
         opts.hideFromCapture = tap.hideFromCapture ? 1u : 0u;
         opts.backend = tap.backend;
-        opts.pushflowTier = tap.pushflowTier;
         opts.gpuShotChange = tap.gpuShotChange;
-        opts.experimentalAnrOptIn = tap.experimentalAnrOptIn;
-        opts.anrDllPath = tap.anrDllPath;
         opts.hudLock = uiPolicy.hud_lock_enabled ? tap.hudLock : 0u;
-        opts.xessRuntimeDir = (tap.backend == Backend::XeFg || tap.backend == Backend::XeMfg) ? xessDir : std::wstring{};
-        opts.experimentalXeMfgOptIn = tap.xemfgOptIn ? 1u : 0u;
-        opts.xemfgDllPath = tap.xemfgDllPath;
+        opts.xessRuntimeDir = tap.backend == Backend::XeFg ? xessDir : std::wstring{};
         opts.xefgStabilityMask = tap.xefgStabilityMask;
         opts.sharedNvofEnabled = tap.sharedNvof ? 1u : 0u;
         opts.pacingRepair = tap.pacingRepair;
@@ -931,37 +906,15 @@ void stop(void* data)
 
 Backend decode_backend(long long value)
 {
-    switch (static_cast<Backend>(value)) {
-    case Backend::NativeVfg: return Backend::NativeVfg;
-    case Backend::PushFlow: return Backend::PushFlow;
-    case Backend::AnrExperimental: return Backend::AnrExperimental;
-    case Backend::XeFg: return Backend::XeFg;
-    case Backend::XeMfg: return Backend::XeMfg;
-    }
-    return Backend::NativeVfg;
+    // Values 1 (PushFlow), 2 (ANR) and 4 (XeMFG) were persisted by retired
+    // backends. They normalize to NativeVfg at the settings boundary; the
+    // explicit XeFg value 3 keeps reading as XeFG.
+    return value == static_cast<long long>(Backend::XeFg) ? Backend::XeFg : Backend::NativeVfg;
 }
 
 static_assert(ui::backend_native_vfg == static_cast<uint32_t>(Backend::NativeVfg));
-static_assert(ui::backend_pushflow == static_cast<uint32_t>(Backend::PushFlow));
-static_assert(ui::backend_anr == static_cast<uint32_t>(Backend::AnrExperimental));
 static_assert(ui::backend_xefg == static_cast<uint32_t>(Backend::XeFg));
-static_assert(ui::backend_xemfg == static_cast<uint32_t>(Backend::XeMfg));
 static_assert(ui::multiplier_max == max_multiplier);
-
-std::wstring path_from_settings(obs_data_t* settings, const char* key)
-{
-    auto path = utf8_to_wide(obs_data_get_string(settings, key));
-    // OBS's Windows picker returns drive paths with forward slashes.
-    if (path.size() >= 3 && path[1] == L':' && (path[2] == L'/' || path[2] == L'\\') &&
-        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
-        std::ranges::replace(path, L'/', L'\\');
-    return path;
-}
-
-std::wstring anr_path_from_settings(obs_data_t* settings)
-{
-    return path_from_settings(settings, "vfg_anr_dll_path");
-}
 
 std::filesystem::path host_exe_directory()
 {
@@ -999,8 +952,7 @@ std::wstring xess_runtime_directory(bool& ready)
 
 ui::Selection selection_from(const Tap& tap, bool xess_ready)
 {
-    return {static_cast<uint32_t>(tap.backend), tap.multiplier, tap.xemfgOptIn,
-        !tap.xemfgDllPath.empty(), xess_ready, tap.lowLatency != 0,
+    return {static_cast<uint32_t>(tap.backend), tap.multiplier, xess_ready, tap.lowLatency != 0,
         tap.xefgMfgUnlock, tap.xefgPacing, {}};
 }
 
@@ -1011,9 +963,7 @@ ui::Selection selection_from(obs_data_t* settings, bool xess_ready, const ui::Te
     const auto saved = obs_data_get_int(settings, "vfg_multiplier");
     const auto mult = saved > static_cast<long long>(ui::multiplier_min)
         ? static_cast<uint32_t>(saved) : ui::defaults.multiplier;
-    return {static_cast<uint32_t>(decode_backend(obs_data_get_int(settings, "vfg_backend"))), mult,
-        obs_data_get_bool(settings, "vfg_xemfg_opt_in"),
-        !path_from_settings(settings, "vfg_xemfg_dll_path").empty(), xess_ready,
+    return {static_cast<uint32_t>(decode_backend(obs_data_get_int(settings, "vfg_backend"))), mult, xess_ready,
         obs_data_get_bool(settings, "vfg_low_latency"),
         obs_data_get_bool(settings, xefgMfgUnlockKey), obs_data_get_bool(settings, xefgPacingKey),
         telemetry};
@@ -1064,8 +1014,10 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     const bool enabled = obs_data_get_bool(settings, "vfg_upscale");
     const bool compare = obs_data_get_bool(settings, "vfg_upscale_compare");
     const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
-    const bool xemfgOptIn = obs_data_get_bool(settings, "vfg_xemfg_opt_in");
-    const auto xemfgDllPath = path_from_settings(settings, "vfg_xemfg_dll_path");
+    // Persisted values from a retired backend become NativeVfg here, at the
+    // OBS settings boundary, so the next scene save carries a supported value.
+    if (obs_data_get_int(settings, "vfg_backend") != static_cast<long long>(backend))
+        obs_data_set_int(settings, "vfg_backend", static_cast<long long>(backend));
     const bool xefgUnlock = obs_data_get_bool(settings, xefgMfgUnlockKey);
     const bool xefgPacing = obs_data_get_bool(settings, xefgPacingKey);
     const auto xefgMask = xefg_stability_mask_for(backend,
@@ -1098,11 +1050,6 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     tap.lowLatency = ll;
     tap.gpuPriority = gp;
     tap.hideFromCapture = hideFromCapture;
-    tap.pushflowTier = obs_data_get_int(settings, "vfg_pushflow_tier") == 1 ? PushFlowTier::Quality : PushFlowTier::Fast;
-    tap.experimentalAnrOptIn = obs_data_get_bool(settings, "vfg_experimental_anr");
-    tap.anrDllPath = anr_path_from_settings(settings);
-    tap.xemfgOptIn = xemfgOptIn;
-    tap.xemfgDllPath = xemfgDllPath;
     tap.xefgStabilityMask = xefgMask;
     tap.sharedNvof = sharedNvof;
     tap.gpuShotChange = obs_data_get_bool(settings, "vfg_gpu_shot_change");
@@ -1302,22 +1249,6 @@ void set_info(obs_properties_t* properties, const char* key, const std::string& 
         obs_property_set_description(property, text.c_str());
 }
 
-bool xemfg_selection_exists(const std::wstring& path)
-{
-    if (path.empty()) return false;
-    std::error_code ec;
-    return std::filesystem::is_regular_file(path, ec);
-}
-
-const char* xemfg_status_key(obs_data_t* settings, bool opted_in)
-{
-    if (!opted_in) return "VFG.Status.XeMfg.OptInRequired";
-    const auto path = path_from_settings(settings, "vfg_xemfg_dll_path");
-    if (path.empty()) return "VFG.Status.XeMfg.Select";
-    if (path.size() >= std::size(Session{}.xemfgDllPath)) return "VFG.Status.XeMfg.InvalidPath";
-    return xemfg_selection_exists(path) ? "VFG.Status.XeMfg.Ready" : "VFG.Status.XeMfg.Missing";
-}
-
 void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
 {
     if (!properties || !settings) return;
@@ -1418,45 +1349,11 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
             policy.low_latency_reason_key ? policy.low_latency_reason_key : "VFG.Status.LowLatencyForced"));
     }
 
-    set_visible(properties, "vfg_xemfg_opt_in", policy.xemfg_opt_in_visible);
-    set_visible(properties, "vfg_xemfg_warning", policy.xemfg_opt_in_visible);
-    set_visible(properties, "vfg_xemfg_dll_path", policy.xemfg_path_visible);
-
     const char* statusKey = "VFG.Status.Ready";
-    switch (backend) {
-    case Backend::PushFlow: {
-        const bool quality = obs_data_get_int(settings, "vfg_pushflow_tier") == 1;
-        const auto tier = quality ? PushFlowTier::Quality : PushFlowTier::Fast;
-        const bool found = !Controller::find_pushflow_dir(tier).empty();
-        statusKey = quality ? (found ? "VFG.Status.PushFlow.QualityFound" : "VFG.Status.PushFlow.QualityMissing")
-                            : (found ? "VFG.Status.PushFlow.FastFound" : "VFG.Status.PushFlow.FastMissing");
-        break;
-    }
-    case Backend::AnrExperimental:
-        if (!obs_data_get_bool(settings, "vfg_experimental_anr"))
-            statusKey = "VFG.Status.AnrOptInRequired";
-        else if (const auto path = anr_path_from_settings(settings); path.empty())
-            statusKey = "VFG.Status.ANR.Select";
-        else {
-            const auto result = anr::validate_addon(path, true);
-            if (result.status == anr::ValidationStatus::Accepted)
-                statusKey = "VFG.Status.ANR.Validated";
-            else if (result.status == anr::ValidationStatus::IncompleteAddonMissingCompanions)
-                statusKey = "VFG.Status.ANR.Incomplete";
-            else
-                statusKey = "VFG.Status.ANR.Invalid";
-        }
-        break;
-    case Backend::XeFg:
+    if (backend == Backend::XeFg)
         statusKey = xessReady ? "VFG.Status.XeFg.Ready" : "VFG.Status.XeFg.RuntimeMissing";
-        break;
-    case Backend::XeMfg:
-        statusKey = xemfg_status_key(settings, obs_data_get_bool(settings, "vfg_xemfg_opt_in"));
-        break;
-    case Backend::NativeVfg:
+    else
         statusKey = Controller::find_runtime_dir().empty() ? "VFG.Status.MissingRuntime" : "VFG.Status.Ready";
-        break;
-    }
     if (auto* status = obs_properties_get(properties, "vfg_status")) {
         std::string text;
         if (!live.refusal.empty() && !live.preview_open) {
@@ -1499,10 +1396,6 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
         runtimeInfo += " | ";
         runtimeInfo += obs_module_text("VFG.Status.FallbackNote");
     }
-    if (!policy.can_launch) {
-        runtimeInfo += " | ";
-        runtimeInfo += obs_module_text("VFG.Status.NoPresenterAbove1x");
-    }
     if (policy.multiplier_reason_key) {
         runtimeInfo += " | ";
         runtimeInfo += obs_module_text(policy.multiplier_reason_key);
@@ -1526,14 +1419,6 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
 bool refresh_backend_properties(obs_properties_t* properties, obs_property_t*, obs_data_t* settings)
 {
     if (!properties || !settings) return false;
-    const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
-    const bool experimental = backend == Backend::AnrExperimental;
-    const bool pushflow = backend == Backend::PushFlow;
-    const bool optedIn = obs_data_get_bool(settings, "vfg_experimental_anr");
-    set_visible(properties, "vfg_pushflow_tier", pushflow);
-    set_visible(properties, "vfg_experimental_anr", experimental);
-    set_visible(properties, "vfg_anr_warning", experimental);
-    set_visible(properties, "vfg_anr_dll_path", experimental && optedIn);
     sync_visibility(properties, settings);
     return true;
 }
@@ -1547,39 +1432,9 @@ obs_properties_t* properties(void* opaque)
     auto* backend = obs_properties_add_list(coreGrp, "vfg_backend", obs_module_text("VFG.Backend"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.Native"), static_cast<long long>(Backend::NativeVfg));
-    obs_property_list_add_int(backend, obs_module_text("VFG.Backend.PushFlow"), static_cast<long long>(Backend::PushFlow));
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.XeFg"), static_cast<long long>(Backend::XeFg));
-    obs_property_list_add_int(backend, obs_module_text("VFG.Backend.XeMfg"), static_cast<long long>(Backend::XeMfg));
-    obs_property_list_add_int(backend, obs_module_text("VFG.Backend.ANR"), static_cast<long long>(Backend::AnrExperimental));
     obs_property_set_long_description(backend, obs_module_text("VFG.Hint.Reopen"));
     obs_property_set_modified_callback(backend, refresh_backend_properties);
-    auto* tier = obs_properties_add_list(coreGrp, "vfg_pushflow_tier", obs_module_text("VFG.PushFlowTier"),
-        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(tier, obs_module_text("VFG.PushFlowTier.Fast"), static_cast<long long>(PushFlowTier::Fast));
-    obs_property_list_add_int(tier, obs_module_text("VFG.PushFlowTier.Quality"), static_cast<long long>(PushFlowTier::Quality));
-    obs_property_set_long_description(tier, obs_module_text("VFG.Hint.Reopen"));
-    obs_property_set_modified_callback(tier, refresh_backend_properties);
-    auto* warning = obs_properties_add_text(coreGrp, "vfg_anr_warning", obs_module_text("VFG.AnrWarning"), OBS_TEXT_INFO);
-    obs_property_set_enabled(warning, false);
-    auto* optIn = obs_properties_add_bool(coreGrp, "vfg_experimental_anr", obs_module_text("VFG.ExperimentalANR"));
-    obs_property_set_long_description(optIn, obs_module_text("VFG.Hint.Reopen"));
-    obs_property_set_modified_callback(optIn, refresh_backend_properties);
-    auto* path = obs_properties_add_path(coreGrp, "vfg_anr_dll_path", obs_module_text("VFG.AnrDllPath"),
-        OBS_PATH_FILE, "nvngx_dlssg.dll (nvngx_dlssg.dll)", nullptr);
-    obs_property_set_long_description(path, obs_module_text("VFG.Hint.Reopen"));
-    obs_property_set_modified_callback(path, refresh_backend_properties);
-    auto* xemfgWarning = obs_properties_add_text(coreGrp, "vfg_xemfg_warning",
-        obs_module_text("VFG.XeMfg.Warning"), OBS_TEXT_INFO);
-    obs_property_set_enabled(xemfgWarning, false);
-    auto* xemfgOptIn = obs_properties_add_bool(coreGrp, "vfg_xemfg_opt_in",
-        obs_module_text("VFG.XeMfg.OptIn"));
-    obs_property_set_long_description(xemfgOptIn, obs_module_text("VFG.Hint.XeMfg.OptIn"));
-    obs_property_set_modified_callback(xemfgOptIn, refresh_backend_properties);
-    auto* xemfgPath = obs_properties_add_path(coreGrp, "vfg_xemfg_dll_path",
-        obs_module_text("VFG.XeMfg.DllPath"), OBS_PATH_FILE,
-        "MFGUnlocker.dll (MFGUnlocker.dll)", nullptr);
-    obs_property_set_long_description(xemfgPath, obs_module_text("VFG.Hint.XeMfg.DllPath"));
-    obs_property_set_modified_callback(xemfgPath, refresh_backend_properties);
 
     auto* mult = obs_properties_add_list(coreGrp, "vfg_multiplier", obs_module_text("VFG.Multiplier"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1759,11 +1614,6 @@ extern "C" void nr_register_vfg_tap()
         obs_data_set_default_bool(settings, "vfg_hide_from_capture", false);
         obs_data_set_default_bool(settings, "vfg_hide_source_canvas", false);
         obs_data_set_default_int(settings, "vfg_backend", static_cast<long long>(ui::defaults.backend));
-        obs_data_set_default_int(settings, "vfg_pushflow_tier", static_cast<long long>(PushFlowTier::Fast));
-        obs_data_set_default_bool(settings, "vfg_experimental_anr", false);
-        obs_data_set_default_string(settings, "vfg_anr_dll_path", "");
-        obs_data_set_default_bool(settings, "vfg_xemfg_opt_in", ui::defaults.xemfg_opt_in);
-        obs_data_set_default_string(settings, "vfg_xemfg_dll_path", "");
         // XeFG opt-ins ship off; no preset, migration or default may enable them.
         obs_data_set_default_bool(settings, xefgMfgUnlockKey, false);
         obs_data_set_default_bool(settings, xefgPacingKey, false);
@@ -1817,6 +1667,12 @@ extern "C" void nr_register_vfg_tap()
         tap->splitCanvas.clear();
         obs_leave_graphics();
         obs_upscale::destroy(tap->upscale);
+        // disconnect() may park IPC textures while the child still has them.
+        // Reap the child outside the graphics lock, then collect safe retired
+        // resources before OBS can unload the plugin and its graphics modules.
+        tap->controller.reset();
+        if (tap->retiredGeneration)
+            (void)nr::fg::ipc::Producer::generation_retained(tap->retiredGeneration);
         delete tap;
     };
     info.get_width = [](void* data) {

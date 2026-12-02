@@ -215,10 +215,19 @@ void wait_for_log(const fs::path& log, std::string_view needle, size_t count, DW
     wait_for([&] { return count_occurrences(read_text(log), needle) >= count; }, timeoutMs, why, controller);
 }
 
-void wait_initialized(const fs::path& log, const Controller& controller, const char* backend, size_t count)
+std::string wait_initialized(const fs::path& log, const Controller& controller, const char* backend, size_t count)
 {
-    wait_for_log(log, std::string("event=initialized backend=") + backend, count, 20000,
-        "presenter initialization", &controller);
+    const auto prefix = std::string("event=initialized backend=") + backend + ' ';
+    std::string snapshot;
+    wait_for([&] {
+        snapshot = read_text(log);
+        // The unbuffered writer can expose the event prefix before its fields.
+        const auto lastNewline = snapshot.find_last_of('\n');
+        if (lastNewline == std::string::npos) return false;
+        snapshot.resize(lastNewline + 1);
+        return count_occurrences(snapshot, prefix) >= count;
+    }, 20000, "complete presenter initialization record", &controller);
+    return snapshot;
 }
 
 void expect_initialized_low_latency(const std::string& log, const char* backend, long expected)
@@ -226,8 +235,9 @@ void expect_initialized_low_latency(const std::string& log, const char* backend,
     const auto at = log.find(std::string("event=initialized backend=") + backend);
     expect(at != std::string::npos, "initialized line");
     const auto end = log.find('\n', at);
-    const auto line = log.substr(at, end == std::string::npos ? std::string::npos : end - at);
-    expect(line.find("low_latency=" + std::to_string(expected)) != std::string::npos,
+    expect(end != std::string::npos, "complete initialized line");
+    const auto line = log.substr(at, end - at);
+    expect(field_of(line, " low_latency=") == std::to_string(expected),
         "initialized low_latency report");
     std::printf("INFO xefg_presenter: initialized backend=%s low_latency=%ld\n", backend, expected);
 }
@@ -451,8 +461,6 @@ void unlock_guard_reachability(const fs::path& extDir, const fs::path& scratch)
         session.multiplier = 6;
         session.xefgRequestMultiplier = 6;
         session.xefgStabilityMask = static_cast<LONG>(xefg_mask_mfg_unlock | xefg_mask_extra_pacing);
-        const wchar_t path[] = L"C:\\xemfg\\xemfg.dll";
-        std::copy(path, path + std::size(path), session.xemfgDllPath);
         Gpu gpu(session, window.hwnd, 2, false);
         auto runtime = std::make_unique<XeFgRuntime>();
         expect(runtime->open(extDir.wstring(), file) == XeFgLoadStatus::Ok,
@@ -465,14 +473,12 @@ void unlock_guard_reachability(const fs::path& extDir, const fs::path& scratch)
     // The applied XeFg session runs first, so the non-XeFg session below is
     // refused while a previous apply is in the same process history.
     run(Backend::XeFg);
-    run(Backend::XeMfg);
+    run(Backend::NativeVfg);
     if (file) {
         std::fclose(file);
         file = nullptr;
     }
     const auto log = read_text(logPath);
-    expect(count_occurrences(log, "event=xefg_ext_coexist xemfg_path_ignored=1\n") == 1,
-        "one coexist line for the XeFg session");
     expect(count_occurrences(log, "event=xefg_unlock applied=1") == 1, "one applied unlock");
     const auto applied = line_with(log, "event=xefg_unlock applied=1");
     expect(applied.find("family=fg78 sites=5/5") != std::string::npos,
@@ -487,7 +493,7 @@ void unlock_guard_reachability(const fs::path& extDir, const fs::path& scratch)
     expect(log.find("event=xefg_count requested=6 ceiling=1 configured=2 reported_max=3 observed=0 "
         "source=getter reason=backend_not_xefg recovery=0") != std::string::npos,
         "the refused session reports the stock ceiling and no live request");
-    std::printf("PASS xefg_presenter: unlock_guard applied=1 coexist=1 backend_not_xefg=1 "
+    std::printf("PASS xefg_presenter: unlock_guard applied=1 backend_not_xefg=1 "
         "patched_report=5 stock_report=3\n");
 }
 
@@ -851,9 +857,7 @@ void watchdog_child(const fs::path& runtimeDir, const fs::path& presenterExe, co
     expect(controller.offer(offer, fixture.shape, fixture.luid), "watchdog recovery offer");
     expect(WaitForSingleObject(fixture.producer->control_event(), 10000) == WAIT_OBJECT_0,
         "watchdog recovery handshake");
-    wait_for_log(presenterLog, "event=initialized backend=original", 1, 15000,
-        "1x recovery preview initialized", &controller);
-    const auto log = read_text(presenterLog);
+    const auto log = wait_initialized(presenterLog, controller, "original", 1);
     expect_initialized_low_latency(log, "original", 0);
     expect(log.find("event=watchdog_timeout") != std::string::npos, "watchdog stamped");
     expect(log.find("event=controller_auto_fallback_1x_relaunch") != std::string::npos,

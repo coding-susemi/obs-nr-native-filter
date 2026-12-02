@@ -253,11 +253,15 @@ void barrier(ID3D12GraphicsCommandList* list,ID3D12Resource* resource,
     b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,before,after};
     list->ResourceBarrier(1,&b);
 }
-ComPtr<ID3D12Resource> texture(ID3D12Device* device,Extent size,D3D12_RESOURCE_STATES initial) {
-    D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+D3D12_RESOURCE_DESC color_texture_desc(Extent size) {
     D3D12_RESOURCE_DESC desc{}; desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width=size.width; desc.Height=size.height; desc.DepthOrArraySize=desc.MipLevels=1;
     desc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT; desc.SampleDesc.Count=1; desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return desc;
+}
+ComPtr<ID3D12Resource> texture(ID3D12Device* device,Extent size,D3D12_RESOURCE_STATES initial) {
+    D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+    const auto desc=color_texture_desc(size);
     ComPtr<ID3D12Resource> result;
     checked(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
         initial,nullptr,IID_PPV_ARGS(&result)),"model color allocation");
@@ -488,17 +492,25 @@ struct DedupCompare {
         // fence owner, never free them under an executing command list.
         pending=true;
         checked(context.queue()->Signal(fence.Get(),++serial),"NR compare signal");
-        if(qa_sync()) {
-            ResetEvent(event.Get());
-            checked(fence->SetEventOnCompletion(serial,event.Get()),"NR compare QA subscription");
-        }
         return true;
     }
-    // nullopt means the readback has not signalled: the caller evaluates NR in full
-    // instead of waiting. The compare retires later and is discarded, never reused.
+    // On timeout the caller evaluates NR in full. Keep the comparison resources
+    // pinned until its own fence retires; begin() discards the stale readback.
     std::optional<bool> poll(uint64_t jobSerial) {
         if(!pending || unsignalled())return std::nullopt;
-        if(qa_sync() && WaitForSingleObject(event.Get(),16)!=WAIT_OBJECT_0)return std::nullopt;
+        if(!retired()) {
+            if(!ResetEvent(event.Get()) || FAILED(fence->SetEventOnCompletion(serial,event.Get())))
+                return std::nullopt;
+            using namespace std::chrono;
+            auto remaining=milliseconds(qa_sync()?16:4);
+            const auto deadline=steady_clock::now()+remaining;
+            while(WaitForSingleObject(event.Get(),static_cast<DWORD>(remaining.count()))==WAIT_OBJECT_0 && !retired()) {
+                // An older timed-out subscription may signal this event. Only
+                // the current fence value authorizes reading the result.
+                remaining=duration_cast<milliseconds>(deadline-steady_clock::now());
+                if(remaining.count()<=0)break;
+            }
+        }
         if(!retired())return std::nullopt;
         pending=false;
         void* mapped=nullptr;const D3D12_RANGE range{0,16},empty{};
@@ -522,7 +534,7 @@ struct DedupCompare {
         return getenv_s(&size,value,sizeof value,"OBS_NR_TEST_DEDUP_UNSIGNALLED")==0 && size==sizeof(value) && value[0]=='1';
     }
     // QA-only deterministic readback for the threshold/invariant fixtures. The
-    // production path above never waits; this mirrors the retired synchronous check.
+    // fixture uses a longer wait to mirror the retired synchronous check.
     static bool qa_sync() {
         char value[2]{};
         size_t size=0;
@@ -732,6 +744,7 @@ bool Job::ready_for_arrival(std::stop_token stop,uint64_t frameIntervalNs) const
 // resource ends in COMMON; take() also requires that job's completion fence. Every pass writes each texel and
 // descriptor before reading it, so a reused slab never shows stale contents.
 struct ColorSlab {
+    ComPtr<ID3D12Heap> colorMemory;
     std::array<ComPtr<ID3D12Resource>,8> colors;
     ComPtr<ID3D12Resource> status,statusRead,zero;
     ComPtr<ID3D12DescriptorHeap> codecHeap,prepareHeap,restoreHeap,stabilizeHeap;
@@ -760,6 +773,7 @@ struct Job::Resources {
     const std::shared_ptr<interop::Bridge> bridge;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> creation;
+    ComPtr<ID3D12Heap> colorMemory;
     std::array<ComPtr<ID3D12Resource>,8> colors;
     std::array<ComPtr<ID3D12Resource>,4> guideObservations;
     ComPtr<ID3D12Resource> status, statusRead, zero;
@@ -775,7 +789,7 @@ struct Job::Resources {
     explicit Resources(std::shared_ptr<interop::Bridge> transport):bridge(std::move(transport)) {}
     ~Resources() {
         if(!pool || !slabExecuted || !colors[0] || !complete) return;
-        try { pool->give({colors,status,statusRead,zero,codecHeap,prepareHeap,restoreHeap,stabilizeHeap,complete}); }
+        try { pool->give({colorMemory,colors,status,statusRead,zero,codecHeap,prepareHeap,restoreHeap,stabilizeHeap,complete}); }
         catch(...) {} // Not pooling only means the next job allocates afresh.
     }
     void unsubscribe() {
@@ -1591,13 +1605,61 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     checked(p.context->queue()->Wait(guide->complete.fence,guide->complete.value),"native guide queue dependency");
     const int64_t tGuide1=stamp();
     if(t)t->guideDone=tGuide1;
-    // The comparison was submitted before settle; guides now provide the CPU
-    // runway to read it without a readback wait. A duplicate still owns its
+    const ColorLayout layout{size,working,work.job.input.settings.passes>1};
+    int64_t tAlloc0=0,tAlloc1=0;
+    bool recycledSlab=false;
+    auto prepare_evaluation=[&] {
+        tAlloc0=stamp();
+        if(!p.pool || p.pool->layout!=layout)p.pool=std::make_shared<ColorSlabPool>(layout);
+        r.pool=p.pool;
+        if(auto slab=p.pool->take()) {
+            recycledSlab=true;
+            r.colorMemory=std::move(slab->colorMemory);
+            r.colors=std::move(slab->colors); r.status=std::move(slab->status); r.statusRead=std::move(slab->statusRead);
+            r.zero=std::move(slab->zero); r.codecHeap=std::move(slab->codecHeap);
+            r.prepareHeap=std::move(slab->prepareHeap); r.restoreHeap=std::move(slab->restoreHeap);
+            r.stabilizeHeap=std::move(slab->stabilizeHeap);
+        } else {
+            const auto extents=layout.extents();
+            const auto initial=layout.initial_states();
+            D3D12_HEAP_DESC memory{};
+            memory.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;
+            // These scratch textures have the same write-before-read contract
+            // as recycled slabs, so they do not need CPU-side heap zeroing.
+            memory.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+            std::array<D3D12_RESOURCE_DESC,8> descs{};
+            std::array<UINT64,8> offsets{};
+            for(size_t i=0;i<descs.size();++i) if(extents[i].width) {
+                descs[i]=color_texture_desc(extents[i]);
+                const auto info=device->GetResourceAllocationInfo(0,1,&descs[i]);
+                require(info.SizeInBytes!=UINT64_MAX && info.Alignment,"model color extent allocation");
+                offsets[i]=(memory.SizeInBytes+info.Alignment-1)/info.Alignment*info.Alignment;
+                memory.SizeInBytes=offsets[i]+info.SizeInBytes;
+                memory.Alignment=std::max(memory.Alignment,info.Alignment);
+            }
+            memory.SizeInBytes=(memory.SizeInBytes+memory.Alignment-1)/memory.Alignment*memory.Alignment;
+            checked(device->CreateHeap(&memory,IID_PPV_ARGS(&r.colorMemory)),"model color heap");
+            for(size_t i=0;i<descs.size();++i) if(descs[i].Width)
+                checked(device->CreatePlacedResource(r.colorMemory.Get(),offsets[i],&descs[i],initial[i],
+                    nullptr,IID_PPV_ARGS(&r.colors[i])),"model color allocation");
+            r.status=buffer(device,D3D12_HEAP_TYPE_DEFAULT); r.statusRead=buffer(device,D3D12_HEAP_TYPE_READBACK);
+            r.zero=buffer(device,D3D12_HEAP_TYPE_UPLOAD);
+            r.codecHeap=heap(device,25); r.prepareHeap=heap(device,4); r.restoreHeap=heap(device,4);
+            if(!p.config.stabilize.empty()) r.stabilizeHeap=heap(device,9);
+        }
+        tAlloc1=stamp();
+        if(t) { t->allocBegin=tAlloc0;t->allocEnd=tAlloc1; }
+    };
+    // The comparison was submitted before settle; guide submission gives it
+    // time to complete before polling or taking the bounded wait. A duplicate still owns its
     // guide submission, so the next evaluation sees contiguous guide history.
     if(work.job.input.settings.dedupReuse && job->fault==Fault::None && !reset &&
        p.dedupAnchor && p.previousNrColor && p.previousKey->submissionSerial<work.job.key.submissionSerial) {
         std::optional<bool> duplicate;
         if(dedupQueued) {
+            // Do useful CPU work while the GPU retires the comparison. If it
+            // was ready on arrival, a duplicate needn't prepare evaluation at all.
+            if(!DedupCompare::unsignalled() && !p.dedup->retired())prepare_evaluation();
             const int64_t pollQpc=stamp();
             duplicate=p.dedup->poll(work.job.key.submissionSerial);
             job->dedupWaitQpc=stamp()-pollQpc;
@@ -1612,6 +1674,9 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
             job->output=view->output;job->reused=true;job->referenceValid=true;
             auto* list=view->commands;
             p.subscribe(job);
+            // A recycled slab is still in COMMON: no evaluation was recorded.
+            // A fresh speculative slab has different initial states.
+            if(recycledSlab)r.slabExecuted=true;
             if(p.flowBroker && previous) {
                 const FlowExport flowExport{{work.job.key,work.job.input.canonicalTick},
                     FlowFrameRef{previous->key,work.job.input.precedingCanonicalTick},guide->motion,
@@ -1638,29 +1703,8 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     const auto view=work.binding.transport->begin_worker(work.binding.ticket);
     require(view.has_value(),"actual Bridge worker admission");
     job->output=view->output;
-    const int64_t tAlloc0=stamp();
-    if(t) { t->workerTarget=view->completionValue;t->allocBegin=tAlloc0; }
-    const ColorLayout layout{size,working,work.job.input.settings.passes>1};
-    if(!p.pool || p.pool->layout!=layout)p.pool=std::make_shared<ColorSlabPool>(layout);
-    r.pool=p.pool;
-    auto slab=p.pool->take();
-    if(slab) {
-        r.colors=std::move(slab->colors); r.status=std::move(slab->status); r.statusRead=std::move(slab->statusRead);
-        r.zero=std::move(slab->zero); r.codecHeap=std::move(slab->codecHeap);
-        r.prepareHeap=std::move(slab->prepareHeap); r.restoreHeap=std::move(slab->restoreHeap);
-        r.stabilizeHeap=std::move(slab->stabilizeHeap);
-    } else {
-        const auto extents=layout.extents();
-        const auto initial=layout.initial_states();
-        for(size_t i=0;i<r.colors.size();++i) if(extents[i].width)
-            r.colors[i]=texture(device,extents[i],initial[i]);
-        r.status=buffer(device,D3D12_HEAP_TYPE_DEFAULT); r.statusRead=buffer(device,D3D12_HEAP_TYPE_READBACK);
-        r.zero=buffer(device,D3D12_HEAP_TYPE_UPLOAD);
-        r.codecHeap=heap(device,25); r.prepareHeap=heap(device,4); r.restoreHeap=heap(device,4);
-        if(!p.config.stabilize.empty()) r.stabilizeHeap=heap(device,9);
-    }
-    const int64_t tAlloc1=stamp();
-    if(t) { t->allocEnd=tAlloc1;t->recordBegin=tAlloc1; }
+    if(!tAlloc1)prepare_evaluation();
+    if(t) { t->workerTarget=view->completionValue;t->recordBegin=stamp(); }
     auto* list=view->commands;
     // The ring copy is ordered after FlowResult::complete and copied here,
     // BEFORE the next collect() retires the private guide texture. A full ring
@@ -1681,11 +1725,19 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
         stampAt(index);
         if(stampHeap && job->gpuSlot) job->gpuSlot->stages|=bit;
     };
-    if(slab) { // A returned slab ended its last submitted job in COMMON, including status.
+    if(recycledSlab) { // A returned slab ended its last submitted job in COMMON, including status.
         for(auto& color:r.colors) if(color)
             barrier(list,color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         barrier(list,r.status.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
     } else {
+        std::array<D3D12_RESOURCE_BARRIER,8> activate{};
+        UINT activationCount=0;
+        for(const auto& color:r.colors) if(color) {
+            auto& entry=activate[activationCount++];
+            entry.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            entry.Aliasing.pResourceAfter=color.Get();
+        }
+        list->ResourceBarrier(activationCount,activate.data());
         const auto initial=layout.initial_states();
         for(size_t i=0;i<r.colors.size();++i) if(r.colors[i] && initial[i]==D3D12_RESOURCE_STATE_COMMON)
             barrier(list,r.colors[i].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

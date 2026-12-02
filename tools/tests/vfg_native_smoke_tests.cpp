@@ -47,7 +47,7 @@ std::wstring secondary_monitor_id()
     return found;
 }
 
-enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup };
+enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary };
 
 void wait_initialized(const std::wstring& logPath, Controller& controller)
 {
@@ -68,14 +68,23 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const std::wstring& monitorId, uint32_t cadence = 0, Quality quality = Quality::Medium, Fixture fixture = Fixture::Standard)
 {
     const bool hotfix = fixture == Fixture::Hotfix, wiring = fixture == Fixture::PacingAdaptive;
-    const bool nrDedup = fixture == Fixture::NrAutoDedup;
+    const bool resync = fixture == Fixture::NrFixedResync, summaryOnly = fixture == Fixture::FrameSummary;
+    const bool slow4x = summaryOnly && mult == 4;
+    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
     std::error_code ec;
     std::filesystem::remove(logPath, ec);
     SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", presenterPath.c_str());
-    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", logPath.c_str());
+    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", summaryOnly ? nullptr : logPath.c_str());
+    if (summaryOnly) {
+        const auto dir = std::filesystem::absolute(logPath).parent_path();
+        expect(SetEnvironmentVariableW(L"TEMP", dir.c_str()) && SetEnvironmentVariableW(L"TMP", dir.c_str()),
+            "isolate default presenter log from live OBS");
+    }
+    if (resync || summaryOnly)
+        SetEnvironmentVariableW(L"OBS_NR_VFG_TRACE", summaryOnly ? L"0" : L"1");
     SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr); // Verify auto-discovery of Veyra 2.1.9 runtime!
 
     const auto rtDir = Controller::find_runtime_dir();
@@ -92,10 +101,11 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     DXGI_ADAPTER_DESC desc{};
     expect(SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)), "adapter");
 
-    ipc::Shape shape{hotfix ? 2560u : wiring || split || scheduler || nrDedup ? 1280u : 1920u,
-        hotfix ? 1440u : wiring || split || scheduler || nrDedup ? 720u : 1080u,
+    ipc::Shape shape{hotfix || slow4x ? 2560u : wiring || split || scheduler || nrDedup ? 1280u : 1920u,
+        hotfix || slow4x ? 1440u : wiring || split || scheduler || nrDedup ? 720u : 1080u,
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     shape.splitCompare = split;
+    if (resync) shape.guides = {shape.width / 4, shape.height / 4};
     D3D11_TEXTURE2D_DESC td{};
     td.Width = shape.width;
     td.Height = shape.height;
@@ -107,6 +117,15 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ComPtr<ID3D11Texture2D> tex;
     expect(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)), "CreateTexture2D");
+    ComPtr<ID3D11Texture2D> motion;
+    if (resync) {
+        td.Width = shape.guides.width;
+        td.Height = shape.guides.height;
+        td.Format = DXGI_FORMAT_R16G16_FLOAT;
+        const std::vector<uint32_t> zeros(static_cast<size_t>(td.Width) * td.Height, 0);
+        const D3D11_SUBRESOURCE_DATA motionData{zeros.data(), td.Width * 4, 0};
+        expect(SUCCEEDED(dev->CreateTexture2D(&td, &motionData, &motion)), "shared NR motion");
+    }
 
     const auto mappingKey = LR"(Local\nr-vfg-smoke-)" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(mult);
     ipc::Producer producer(dev.Get(), mappingKey, shape);
@@ -114,9 +133,10 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     opts.multiplier = mult;
     opts.quality = quality;
     opts.monitorId = monitorId;
+    opts.liveAnchor = slow4x;
     if (nrDedup) {
         opts.transportIntervalNs = 16'666'667;
-        opts.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+        opts.dedupMode = static_cast<uint32_t>(resync ? DedupMode::Fixed60To30 : DedupMode::Auto);
         opts.hideFromCapture = 1;
     }
     if (scheduler) { opts.lowLatency = 0; opts.transportIntervalNs = 1'000'000'000 / transportHz; }
@@ -147,9 +167,11 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto start = clock_ns();
     uint32_t last = UINT32_MAX, accepted = 0, repeated = 0;
     const uint32_t warmupCount = parity ? 16 : 0;
-    const uint32_t count = parity ? (warmupCount + 120) : hotfix ? 360 : wiring ? 180 : cadence ? 96 : 45;
+    constexpr uint32_t phaseFlip = 24;
+    const uint32_t count = slow4x ? 660 : summaryOnly ? 340 :
+        parity ? (warmupCount + 120) : hotfix ? 360 : wiring ? 180 : cadence ? 96 : 45;
     uint64_t measureStartNs = 0;
-    HANDLE paceTimer = parity
+    HANDLE paceTimer = (parity || slow4x)
         ? CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
         : nullptr;
     struct TimerClose { HANDLE h; ~TimerClose() { if (h) CloseHandle(h); } } paceTimerGuard{paceTimer};
@@ -158,7 +180,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         if (cadence || parity) {
             while (clock_ns() < ts) {
                 const auto rem = ts - (std::min)(ts, clock_ns());
-                if (parity && paceTimer) {
+                if (paceTimer) {
                     if (rem <= 300'000ULL) { YieldProcessor(); continue; }
                     LARGE_INTEGER due{};
                     due.QuadPart = -static_cast<LONGLONG>((rem - 200'000ULL) / 100ULL);
@@ -175,7 +197,10 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
             std::printf("PARITY_WINDOW mult=%ux start_ns=%llu first_serial=%u last_serial=%u\n",
                 mult, static_cast<unsigned long long>(measureStartNs), warmupCount + 1, count);
         }
-        const uint32_t unique = wiring ? (f / 4 * 2 + (f % 4 != 0)) : cadence ? f * cadence / 60 : f;
+        // Extend the preceding picture to a third transport tick once. Leave
+        // transport serials contiguous; only the movie's unique phase changes.
+        const uint32_t unique = resync ? (f - (f >= phaseFlip ? 1u : 0u)) / 2 :
+            wiring ? (f / 4 * 2 + (f % 4 != 0)) : cadence ? f * cadence / 60 : f;
         const bool repeat = unique == last;
         if (!repeat) {
             if ((cadence || parity) && last != UINT32_MAX) {
@@ -199,13 +224,32 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         last = unique;
         const auto now = clock_ns();
         ipc::FlowBundle flow{};
-        if (nrDedup) {
+        if (resync) {
+            const uint64_t serial = f + 1;
+            const auto key = [&](uint64_t frame, uint64_t tick) {
+                return ipc::FrameKey{0x51u, static_cast<uint32_t>(producer.generation()), frame, tick, 1, 2};
+            };
+            auto& pair = flow.pair;
+            pair.owner = ipc::FlowOwner::NrOwned;
+            pair.provenance = repeat ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Valid;
+            pair.mvScaleX = pair.mvScaleY = 4.0f;
+            pair.pairPrevTick = serial - 1;
+            pair.pairCurrTick = serial;
+            pair.reset = repeat;
+            pair.hasSharedMv = !repeat;
+            pair.currColor = key(serial, ts);
+            pair.prevColor = serial > 1 ? key(serial - 1, start + uint64_t{f - 1} * 1'000'000'000 / transportHz) :
+                key(0x1000, 0x1000ull * 16'666'667ull);
+            flow.color = pair.currColor;
+            if (!repeat) flow.motion = motion.Get();
+        } else if (nrDedup) {
             flow.pair.owner = repeat ? ipc::FlowOwner::NrOwned : ipc::FlowOwner::ConsumerFallback;
             flow.pair.provenance = repeat ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Unknown;
         }
         const auto pub = producer.publish(tex.Get(), ts, now, !hotfix && !wiring && !parity && !nrDedup && cadence && f == 48,
             cadence ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
         expect(pub == ipc::Status::Ok || pub == ipc::Status::Dropped, "publish");
+        if (resync && f <= phaseFlip + 4) expect(pub == ipc::Status::Ok, "phase flip fixture must not lose a transport tick");
         if (pub == ipc::Status::Ok) {
             ++accepted;
             if (repeat) ++repeated;
@@ -231,6 +275,49 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (resync) {
+        const auto has = [&](std::string_view event, uint32_t serial) {
+            for (std::istringstream in(content); in.good();) {
+                std::string line;
+                std::getline(in, line);
+                if (line.starts_with("event=" + std::string(event) + " ") &&
+                    line.find(" b=" + std::to_string(serial) + " ") != std::string::npos) return true;
+            }
+            return false;
+        };
+        expect(has("present_original", phaseFlip - 1) && has("repeat_input", phaseFlip),
+            "fixture locks to original 30fps phase");
+        expect(has("repeat_input", phaseFlip + 1) && has("present_original", phaseFlip + 2) &&
+            has("repeat_input", phaseFlip + 3) && has("present_original", phaseFlip + 4),
+            "Fixed60To30 must suppress NR held ticks and present the new phase within one pair");
+        expect(!has("drop_vfg_flow_unavailable", phaseFlip + 1) && !has("drop_vfg_flow_unavailable", phaseFlip + 2) &&
+            !has("drop_vfg_flow_unavailable", phaseFlip + 4) && has("present_vfg_subframe", phaseFlip + 4),
+            "shared NR motion resumes interpolation on the corrected phase");
+        std::printf("PASS VFG NR Fixed resync flip_serial=%u first_corrected_original=%u\n", phaseFlip + 1, phaseFlip + 2);
+        return;
+    }
+    if (summaryOnly) {
+        const auto position = content.rfind("event=vfg_frame_summary ");
+        expect(position != std::string::npos && events("event=vfg_frame_summary ") == (slow4x ? 2u : 1u),
+            "default log emits complete 5s NativeVfg windows, including a post-acquisition window for 4x");
+        const auto line = content.substr(position, content.find('\n', position) - position);
+        unsigned long long window{}, originals{}, held{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropLate{}, dropFlow{}, resets{};
+        double fps{};
+        expect(sscanf_s(line.c_str(), "event=vfg_frame_summary window_ms=%llu backend=nvidia-vfg-native originals=%llu repeats=%llu "
+            "decimated=%llu sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%lf",
+            &window, &originals, &held, &decimated, &subOk, &subLate, &subBusy, &dropLate, &dropFlow, &resets, &fps) == 11 &&
+            window >= 5000 && window < 6000 && originals > 100 && held > 100 && decimated == 0 && subOk > 0 &&
+            dropFlow == 0 && fps >= 28.5 && fps <= 31.5 && origCount == 0 && subCount == 0,
+            "default summary reports measured presentations and repeats without frame tracing");
+        std::printf("PASS VFG Native default summary: %s\n", line.c_str());
+        if (slow4x) {
+            expect(content.find("size=2560x1440 quality=1 ") != std::string::npos &&
+                content.find("batch_capacity=1") != std::string::npos, "1440p Medium 4x GPU fixture initialized");
+            expect(subOk >= originals * 5 / 2 && subLate <= 3 && dropLate == 0 && resets == 0,
+                "30 Hz 4x keeps synthetic slots on time (at most one pair of host jitter per window)");
+        }
+        return;
+    }
     if (nrDedup) {
         const auto position = content.rfind("[content-dedup]");
         expect(position != std::string::npos, "missing presenter content-rate summary");
@@ -377,13 +464,16 @@ int wmain(int argc, wchar_t** argv)
         const bool batch = argc == 4 && std::wstring_view(argv[3]) == L"--batch-capacity-2";
         const bool hz120 = argc == 4 && std::wstring_view(argv[3]) == L"--120fps-2x";
         const bool nrDedup = argc == 4 && std::wstring_view(argv[3]) == L"--nr-auto-dedup";
+        const bool resync = argc == 4 && std::wstring_view(argv[3]) == L"--nr-fixed-resync";
+        const bool summary = argc == 4 && std::wstring_view(argv[3]) == L"--frame-summary";
+        const bool slow4x = argc == 4 && std::wstring_view(argv[3]) == L"--30fps-1440p-4x";
 #ifdef OBS_NR_VFG_QA_ACTION
         constexpr bool allowPrimary = false;
 #else
         const bool allowPrimary = (argc == 4 && std::wstring_view(argv[3]) == L"--allow-primary") ||
             (parity && argc == 5 && std::wstring_view(argv[4]) == L"--allow-primary");
 #endif
-        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup ||
+        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x ||
             (parity && (argc == 4 || allowPrimary)) || (allowPrimary && argc == 4),
             "usage: vfg_native_smoke_tests <presenter.exe> <log_dir> [--cadence|--pacing-adaptive|--split-telemetry|--1440p-4x|--1440p-4x-high|--parity [--allow-primary]|--allow-primary]");
         const std::wstring presenter = argv[1];
@@ -392,6 +482,12 @@ int wmain(int argc, wchar_t** argv)
         expect(allowPrimary || !monId.empty(), "no active secondary display");
         expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", monId.empty() ? nullptr : monId.c_str()) != FALSE,
             "set QA monitor override");
+        if (resync || summary || slow4x) {
+            std::filesystem::create_directories(logDir);
+            run_multiplier(slow4x ? 4 : 2, presenter, (logDir / (resync ? L"nr-fixed-resync.log" : L"obs-nr-vfg-presenter.log")).wstring(),
+                monId, 30, Quality::Medium, resync ? Fixture::NrFixedResync : Fixture::FrameSummary);
+            return 0;
+        }
         if (nrDedup) {
             std::filesystem::create_directories(logDir);
             for (const auto fps : {30u, 40u})

@@ -31,10 +31,6 @@ inline void check_ring_wait(DWORD wait, HRESULT removed)
     if (wait != WAIT_OBJECT_0) check(
         wait == WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_FAIL, "present ring wait");
 }
-struct PushFlowShaderBytecodeSet {
-    D3D12_SHADER_BYTECODE pack{}, unpack{}, reconstruct{};
-};
-[[nodiscard]] PushFlowShaderBytecodeSet make_pushflow_shader_bytecode() noexcept;
 class DescriptorStager final {
     ID3D12Device* device_;
     ComPtr<ID3D12DescriptorHeap> cpu_;
@@ -46,8 +42,6 @@ public:
 
 class Gpu final {
     HWND window_;
-    bool pushflow_;
-    const PushFlowShaderBytecodeSet pushflowShaders_{make_pushflow_shader_bytecode()};
     ComPtr<ID3D12Device> device_;
     ComPtr<IDXGIFactory4> factory_;
     struct CmdSlot {
@@ -125,10 +119,6 @@ public:
     std::array<ComPtr<ID3D12Resource>, content_input_count> before;
     std::array<ComPtr<ID3D12Resource>, 2 * (max_multiplier - 1)> syntheticTex;
     ID3D12Device* d3d_device() const noexcept { return device_.Get(); }
-    [[nodiscard]] const PushFlowShaderBytecodeSet& pushflow_shader_bytecode() const noexcept
-    {
-        return pushflowShaders_;
-    }
     Gpu(const Session&, HWND, uint32_t multiplier, bool create_swapchain = true);
     [[nodiscard]] bool swapchain_less() const noexcept { return !swap_; }
     [[nodiscard]] IDXGISwapChain3* swapchain() const noexcept { return swap_.Get(); }
@@ -155,7 +145,7 @@ public:
     // shotParity selects the VfgShotChange bank; UINT32_MAX records into the
     // transient slot so repeat frames never clobber an active pair.
     [[nodiscard]] bool begin_compare(unsigned previous, unsigned current, HANDLE ready,
-        uint32_t dedupMode = 0, uint32_t shotParity = UINT32_MAX);
+        uint32_t dedupMode = 0, uint32_t shotParity = UINT32_MAX, std::optional<unsigned> shotPrevious = {});
     [[nodiscard]] std::optional<CompareResult> compare_result();
     // Drop the result now, but keep its readback unavailable until GPU completion.
     void discard_compare() noexcept;

@@ -30,6 +30,9 @@ class UniqueCadence {
     uint64_t total_{};
 public:
     void reset() noexcept { *this = {}; }
+    // The presenter has independently classified this one gap as a missing
+    // sample, not a change in cadence. Keep the window but move its time origin.
+    void rebase(uint64_t timestampNs) noexcept { last_ = timestampNs; }
 
     // Observe only unique originals on one monotonic clock (prefer the OBS
     // output tick if it is supplied consistently). Repeated OBS ticks of the
@@ -64,6 +67,43 @@ public:
     }
 };
 
+class PresenterCadence {
+    UniqueCadence estimator_;
+    uint64_t last_{}, locked_{};
+    bool bridged_{};
+public:
+    void reset() noexcept { *this = {}; }
+
+    [[nodiscard]] uint64_t observe(uint64_t timestampNs, uint64_t intervalLimit, bool allowSpike) noexcept
+    {
+        const auto gap = timestampNs > last_ ? timestampNs - last_ : 0;
+        last_ = timestampNs;
+        if (allowSpike && locked_ && !bridged_ && gap > cadence_max_interval_live_ns && gap <= 90'000'000) {
+            bridged_ = true;
+            estimator_.rebase(timestampNs);
+            return locked_;
+        }
+        bridged_ = false;
+        return locked_ = estimator_.observe(timestampNs, intervalLimit);
+    }
+};
+
+class OriginalLateness {
+    bool previousLate_{};
+public:
+    [[nodiscard]] static constexpr uint64_t grace(uint64_t periodNs) noexcept
+    {
+        return std::clamp<uint64_t>(periodNs / 3, 5'000'000, 12'000'000);
+    }
+    [[nodiscard]] bool requires_reset(uint64_t overdueNs) noexcept
+    {
+        const bool hard = previousLate_ || overdueNs >= 30'000'000;
+        previousLate_ = true;
+        return hard;
+    }
+    void presented() noexcept { previousLate_ = false; }
+};
+
 struct CadencePlan {
     uint64_t originalNs{}, periodNs{};
     uint32_t multiplier{};
@@ -81,6 +121,8 @@ struct CadencePlan {
         if (periodNs == period_120hz) return next - 150'000;
         if (periodNs == period_60hz && multiplier == 4)
             return next - 250'000;
+        if (periodNs >= period_30hz && multiplier >= 3)
+            return next - 500'000;
         return due + 3'000'000 < next ? due + 3'000'000 : next;
     }
 };
@@ -112,7 +154,9 @@ struct CadencePlan {
     // On the first 60 Hz pair the SDK starts with cold interpolation state.
     // Keep the ensuing slots even instead of dropping the first subframe
     // when the initial enqueue outlasts its nominal 4x slot.
-    const auto lead = periodNs == period_40hz ? periodNs / 3 : periodNs == period_60hz ? 5'000'000 : 0;
+    // Slow source cadences also need room for the full CUDA submission batch.
+    const auto lead = periodNs == period_40hz ? periodNs / 3 :
+        (periodNs == period_60hz || periodNs >= period_30hz) ? 5'000'000 : 0;
     const auto seed = arrivalNs + periodNs + lead;
     if (previousOriginalTargetNs && previousOriginalTargetNs <= UINT64_MAX - periodNs) {
         const auto proposed = previousOriginalTargetNs + periodNs;
@@ -136,6 +180,7 @@ struct CadencePlan {
             proposed <= arrivalNs + 7 * contentPeriodNs / 4)
             return {proposed, contentPeriodNs, effectiveMult};
     }
-    return {arrivalNs + contentPeriodNs, contentPeriodNs, effectiveMult};
+    const uint64_t lead = contentPeriodNs >= period_30hz && effectiveMult >= 3 ? 5'000'000 : 0;
+    return {arrivalNs + contentPeriodNs + lead, contentPeriodNs, effectiveMult};
 }
 } // namespace nr::fg::vfg

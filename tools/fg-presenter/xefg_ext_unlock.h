@@ -18,11 +18,7 @@
 // maxSupportedInterpolations; a provider that still reports a lower ceiling is
 // rolled back and reported as "report_unchanged".
 //
-// Ownership is process-local: while an applied session holds the patches, this
-// process is the XeFG presentation owner and the XeMfg transport refuses to
-// open. Every preview is its own presenter process, so a second preview runs
-// as an independent session with its own switches; nothing here is a
-// cross-process lock or shared with the XeMfg swapchain, pacing or telemetry.
+// Each preview owns its unlock for the lifetime of its presenter process.
 #include <windows.h>
 
 #include <atomic>
@@ -45,8 +41,6 @@ class UnlockSession;
 namespace xefg_ext {
 
 namespace detail {
-// The one process-local counter. It is read by XeMfgBackend::open through
-// installed(); there is no named mutex, no shared memory and no file.
 inline std::atomic<int>& owner_claims() noexcept
 {
     static std::atomic<int> claims{};
@@ -169,7 +163,6 @@ public:
     const UnlockReport& report() const noexcept { return report_; }
     // True once install() ran, whether it applied or refused; retries report
     // the cached result and must not repeat the session's one-line records.
-    bool attempted() const noexcept { return attempted_; }
 
 private:
     Transaction transaction_;
@@ -181,13 +174,8 @@ private:
 
 namespace xefg_ext {
 
-// The only install entry a preview may call. A session whose backend is not
-// Backend::XeFg is refused with "backend_not_xefg" before a byte is resolved,
-// so a XeMfg session can never patch the companion image. An XeFg session that
-// also carries a configured XeMfg DLL path records that the slot is ignored
-// exactly once per session. Call once per session, before create_context.
-UnlockReport install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n,
-    const wchar_t* xemfgDllPath, FILE* log);
+// Refuse non-XeFG sessions before resolving or modifying the provider image.
+UnlockReport install(UnlockSession& session, Backend backend, HMODULE fg, uint32_t n);
 
 } // namespace xefg_ext
 

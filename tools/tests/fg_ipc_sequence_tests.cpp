@@ -204,7 +204,7 @@ void cadence_rates(){
 void cadence_schedule(){
  constexpr uint64_t start=1'000'000'000;
  for(const auto period:{period_120hz,period_60hz,period_50hz,period_40hz,period_30hz,period_24hz}){
-  const auto lead=period==period_40hz?period/3:period==period_60hz?5'000'000:0;
+  const auto lead=period==period_40hz?period/3:(period==period_60hz||period>=period_30hz)?5'000'000:0;
   for(uint32_t mult=2;mult<=4;++mult){
    for(unsigned phase=0;phase<(period==period_40hz?3u:1u);++phase){
     uint64_t arrival=start,previous=0;
@@ -216,7 +216,8 @@ void cadence_schedule(){
      for(uint32_t slot=0;slot<=mult;++slot){
       const auto due=slot?originalDue-period+period*slot/mult:0,next=originalDue-period+period*(slot+1)/mult;
       const auto cutoff=!slot||slot==mult?0:period==period_120hz?next-150'000:
-       period==period_60hz&&mult==4?next-250'000:(std::min)(due+3'000'000,next);
+       period==period_60hz&&mult==4?next-250'000:
+       period>=period_30hz&&mult>=3?next-500'000:(std::min)(due+3'000'000,next);
       expect(plan.target(slot)==due&&plan.synthetic_cutoff(slot)==cutoff,"even slots and exact readiness guards");
      }
      previous=plan.originalNs;

@@ -56,7 +56,7 @@ void DescriptorStager::write_uav(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_
 }
 
 Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapchain)
-    : window_(window), pushflow_(s.backend == Backend::PushFlow)
+    : window_(window)
 {
     ComPtr<IDXGIFactory5> factory5;
     check(CreateDXGIFactory1(IID_PPV_ARGS(&factory_)), "DXGI factory");
@@ -259,7 +259,7 @@ bool Gpu::commands_ready() const
 }
 
 bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint32_t dedupMode,
-    uint32_t shotParity)
+    uint32_t shotParity, std::optional<unsigned> shotPrevious)
 {
     if (compareFence_ || !commands_ready()) return false;
     if (done_->GetCompletedValue() < discardedCompareFence_) return false;
@@ -271,12 +271,17 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     auto flagsToCopy = transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     cmd->ResourceBarrier(1, &flagsToCopy);
     cmd->CopyBufferRegion(compareFlags_.Get(), 0, compareZero_.Get(), 0, compare_bytes);
-    D3D12_RESOURCE_BARRIER barriers[]{
+    D3D12_RESOURCE_BARRIER barriers[4]{
         transition(input[previous].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(input[current].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     };
-    cmd->ResourceBarrier(3, barriers);
+    const auto shotIndex = shotPrevious.value_or(previous);
+    const bool thirdInput = shotChange_ && shotIndex != previous;
+    const UINT barrierCount = thirdInput ? 4 : 3;
+    if (thirdInput) barriers[3] = transition(input[shotIndex].Get(), D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cmd->ResourceBarrier(barrierCount, barriers);
     ID3D12DescriptorHeap* heaps[]{compareViews_.Get()};
     cmd->SetDescriptorHeaps(1, heaps);
     cmd->SetComputeRootSignature(compareRoot_.Get());
@@ -295,13 +300,15 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     cmd->Dispatch(static_cast<UINT>((desc_.Width + 63) / 64), (desc_.Height + 15) / 16, 1);
     if (shotChange_) {
         compareParity_ = shotSlot;
-        shotChange_->record(cmd, {previousView, currentView, static_cast<uint32_t>(desc_.Width), desc_.Height,
+        const D3D12_GPU_DESCRIPTOR_HANDLE shotView{base + UINT64{compareViewStride_} * shotIndex};
+        shotChange_->record(cmd, {shotView, currentView, static_cast<uint32_t>(desc_.Width), desc_.Height,
             compareParity_, 1}, compareReadback_.Get());
     }
     for (unsigned i = 0; i < 2; ++i)
         std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     barriers[2] = transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cmd->ResourceBarrier(3, barriers);
+    if (thirdInput) std::swap(barriers[3].Transition.StateBefore, barriers[3].Transition.StateAfter);
+    cmd->ResourceBarrier(barrierCount, barriers);
     cmd->CopyBufferRegion(compareReadback_.Get(), 0, compareFlags_.Get(), 0, compare_bytes);
     flagsToCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     flagsToCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -310,6 +317,7 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     compareFence_ = finish(false);
     if (shotChange_) shotSlotFence_[compareParity_] = compareFence_;
     mark_inputs_read(previous, current, compareFence_);
+    if (thirdInput) mark_inputs_read(shotIndex, shotIndex, compareFence_);
     check(done_->SetEventOnCompletion(compareFence_, ready), "content compare event");
     return true;
 }
@@ -353,7 +361,7 @@ ID3D12GraphicsCommandList* Gpu::begin()
         if (completed < slot.fenceVal) {
             check(done_->SetEventOnCompletion(slot.fenceVal, event_.h), "ring slot fence event");
             const auto wait = WaitForSingleObject(event_.h, waitMs_);
-            if (!pushflow_ && wait != WAIT_OBJECT_0) {
+            if (wait != WAIT_OBJECT_0) {
                 check(device_->GetDeviceRemovedReason(), "present device removed");
                 ShowWindowAsync(window_, SW_HIDE);
                 TerminateProcess(GetCurrentProcess(), 5);
@@ -384,7 +392,7 @@ uint64_t Gpu::finish(bool sync)
     check(drawQueue->Signal(done_.Get(), sigFence), "present queue signal");
     slot.fenceVal = sigFence;
     ringIdx_ = (ringIdx_ + 1) % ring_slots;
-    if (!pushflow_ && sync) {
+    if (sync) {
         const char* operation = "present queue fence event";
         HRESULT hr = done_->SetEventOnCompletion(sigFence, event_.h);
         if (SUCCEEDED(hr) && WaitForSingleObject(event_.h, waitMs_) != WAIT_OBJECT_0) {

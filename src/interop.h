@@ -154,7 +154,11 @@ public:
  Bridge& operator=(const Bridge&)=delete;
  std::optional<Ticket> capture(const JobKey&,ID3D11Texture2D*);
  // Scheduler reservation authority. Invalid/busy refusal changes no ownership or cursor.
+ // A worker with an independent immutable input still requires the raw
+ // slot and fences, but does not need the Bridge's converted input.
+ enum class CaptureInput { Convert, RawOnly };
  std::optional<Ticket> capture_at(size_t,const JobKey&,ID3D11Texture2D*);
+ std::optional<Ticket> capture_at(size_t,const JobKey&,ID3D11Texture2D*,CaptureInput);
  std::optional<WorkerView> begin_worker(const Ticket&);
  bool submit_worker(const Ticket&);
  bool discard_recording(const Ticket&);

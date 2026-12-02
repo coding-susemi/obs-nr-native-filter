@@ -599,7 +599,8 @@ Selection NativeOutput::tick(const IngressSample& input,ID3D11Texture2D* borrowe
     p.selectedJob.reset();
     const auto captureStart=timeJob?model::qpc_now():0;
     const auto ticket=plan.admission?
-        bridge->capture_at(plan.admission->slot,plan.admission->job.key,borrowed):std::nullopt;
+        bridge->capture_at(plan.admission->slot,plan.admission->job.key,borrowed,
+            g.model?interop::Bridge::CaptureInput::RawOnly:interop::Bridge::CaptureInput::Convert):std::nullopt;
     const auto captureEnd=timeJob?model::qpc_now():0;
     if(plan.admission&&!ticket){++p.diagRefused;if(p.diagLogged<6){++p.diagLogged;const auto o=bridge->ownership(plan.admission->slot);
         blog(LOG_INFO,"[obs-nr-filter] diag capture refused instance %llu tick %llu slot %zu serial %llu sel %d/%d | slot serial %llu phase %d prod %llu/%llu work %llu/%llu cons %llu/%llu open %d cancel %d fail %d",

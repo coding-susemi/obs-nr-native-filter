@@ -28,192 +28,33 @@ function Assert-Rejected([scriptblock]$Action, [string]$Reason) {
     }
     throw "expected rejection: $Reason"
 }
-function Test-PushFlowOwnership {
-    $obs = Join-Path $root 'pushflow-obs'
-    $StateDir = Join-Path $root 'pushflow-ownership-state'
-    $runtime = Join-Path $root 'pushflow-runtime'
-    $models = Join-Path $root 'pushflow-models'
-    $push = @{ runtime = $runtime; models = $models }
+function Test-LegacyPushFlowReceipt {
+    $obs = Join-Path $root 'legacy-pushflow-obs'
+    $StateDir = Join-Path $root 'legacy-pushflow-state'
+    $Payload = Join-Path $root 'legacy-pushflow-payload'
+    Put (Join-Path $obs 'bin\64bit\obs64.exe') 'mock-obs'
     $manifest = [ordered]@{}
-    $dll = 'bin\64bit\pushflow\DirectML.dll'
-    $model = 'bin\64bit\pushflow\models\pushflow-fast.onnx'
-    $facts = "$model.txt"
-    $ownedFiles = @('bin\64bit\pushflow\onnxruntime.dll', $dll, $model, $facts)
-    function Test-MicrosoftSigned { return $true } # Authenticode is exercised separately from ownership.
-    Put (Join-Path $runtime 'onnxruntime.dll') 'ORT'
-    Put (Join-Path $runtime 'DirectML.dll') 'DML'
-    Put (Join-Path $models 'pushflow-fast.onnx') 'first'
-    Put (Join-Path $models 'pushflow-fast.onnx.txt') 'metadata'
+    Put (Join-Path $Payload $rel) 'plugin-bytes'
+    $manifest[$rel] = Get-Sha (Join-Path $Payload $rel)
+    $legacy = 'bin\64bit\pushflow\onnxruntime.dll'
+    Put (Join-Path $obs $legacy) 'legacy-pushflow'
+    $state = [pscustomobject]@{ obsDir = $obs; ownedFiles = @(
+        [pscustomobject]@{ relative = $legacy; hash = Get-Sha (Join-Path $obs $legacy); backup = '' }
+    ) }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    Put (Join-Path $StateDir 'install-state.json') ($state | ConvertTo-Json -Depth 5)
 
-    Install-Files $obs '' '' '' $manifest $push
-    $state = Read-State
-    Assert-Equal (($state.ownedFiles.relative | Sort-Object) -join ',') (($ownedFiles | Sort-Object) -join ',') 'PushFlow owned files'
-    foreach ($entry in $state.ownedFiles) {
-        Assert-Equal $entry.hash (Get-Sha (Join-Path $obs $entry.relative)) 'receipt must record installed bytes'
-    }
-    Remove-Files $obs $manifest $state
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $obs 'bin\64bit\pushflow')) $false 'clean uninstall must remove model child and runtime parent'
-    Write-Host 'PASS PushFlow receipt and child-first uninstall'
+    Install-Files $obs '' '' '' $manifest
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $legacy))) 'legacy-pushflow' 'upgrade must leave legacy PushFlow bytes untouched'
+    Assert-Equal @((Read-State).ownedFiles | Where-Object { $_.relative -like 'bin\64bit\pushflow\*' }).Count 0 'upgrade must drop legacy PushFlow ownership'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $rel))) 'plugin-bytes' 'upgrade must install the retained payload'
 
-    Put (Join-Path $obs $dll) 'foreign DML'
-    Install-Files $obs '' '' '' $manifest $push
-    Put (Join-Path $obs $model) 'external model edit'
-    Put (Join-Path $models 'pushflow-fast.onnx') 'second'
-    Put (Join-Path $models 'pushflow-fast.onnx.txt') 'updated metadata'
-    Install-Files $obs '' '' '' $manifest $push
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $model))) 'external model edit' 'upgrade must preserve changed model'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $facts))) 'updated metadata' 'upgrade must replace unchanged metadata'
     Remove-Files $obs $manifest (Read-State)
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $model))) 'external model edit' 'uninstall must preserve changed model'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $dll))) 'foreign DML' 'uninstall must restore foreign runtime'
-    Write-Host 'PASS PushFlow upgrade and external edit preservation'
-
-    Install-Files $obs '' '' '' $manifest $push
-    $statePath = Join-Path $StateDir 'install-state.json'
-    $oldReceipt = Get-Sha $statePath
-    $priorHashes = @($ownedFiles | ForEach-Object { Get-Sha (Join-Path $obs $_) })
-    Put (Join-Path $runtime 'DirectML.dll') 'new DML'
-    Put (Join-Path $models 'new.onnx') 'new model'
-    Put (Join-Path $models 'pushflow-fast.onnx.txt') 'revised metadata'
-    $realCopy = ${function:Copy-WithDir}
-    $failedSource = Join-Path $models 'new.onnx'
-    function Copy-WithDir([string]$From, [string]$To) {
-        if ($From -eq $failedSource) {
-            Put $To 'partial'
-            throw 'fixture PushFlow copy failure'
-        }
-        & $realCopy $From $To
-    }
-    Assert-Rejected { Install-Files $obs '' '' '' $manifest $push } 'fixture PushFlow copy failure'
-    Assert-Equal (Get-Sha $statePath) $oldReceipt 'rollback must leave receipt intact'
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $obs 'bin\64bit\pushflow\models\new.onnx')) $false 'rollback must remove partial new model'
-    Assert-Equal (($ownedFiles | ForEach-Object { Get-Sha (Join-Path $obs $_) }) -join ',') ($priorHashes -join ',') 'rollback must restore the complete installed set'
-    Assert-Equal @(Get-ChildItem -LiteralPath $StateDir -Filter 'rollback-*').Count 0 'rollback must clean staging'
-    Write-Host 'PASS PushFlow mid-copy rollback'
-
-    $state = Read-State
-    $state.ownedFiles += [pscustomobject]@{ relative = 'bin\64bit\pushflow\models\..\sentinel.onnx'; hash = 'unused'; backup = '' }
-    Assert-Rejected { Remove-Files $obs $manifest $state } 'Invalid installer receipt path'
-    Assert-Equal (($ownedFiles | ForEach-Object { Get-Sha (Join-Path $obs $_) }) -join ',') ($priorHashes -join ',') 'receipt rejection must precede all file changes'
-    Assert-Equal (Get-Sha $statePath) $oldReceipt 'receipt rejection must not delete or replace state'
-    Write-Host 'PASS PushFlow receipt path containment'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $legacy))) 'legacy-pushflow' 'uninstall must leave legacy PushFlow bytes untouched'
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $StateDir 'install-state.json')) $false 'uninstall must clear the migrated receipt'
+    Write-Host 'PASS legacy PushFlow receipt entries ignored without deleting files'
 }
 
-function Test-PushFlowStaging {
-    $stage = Join-Path $root 'pushflow-staging'
-    $assets = Join-Path $root 'pushflow-fixtures'
-    New-Item -ItemType Directory -Path $assets | Out-Null
-    $Yes = $true; $DownloadPushFlow = $true
-    $PushFlowRuntimeDir = ''; $PushFlowModelsDir = ''
-    $PushFlowModelZipUrl = ''; $PushFlowModelZipSha = ''
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    function New-FixtureZip($file, $members) {
-        $archive = [IO.Compression.ZipFile]::Open($file, 'Create')
-        try {
-            foreach ($member in $members) {
-                $writer = [IO.StreamWriter]::new($archive.CreateEntry($member).Open())
-                try { $writer.Write("fixture $member") } finally { $writer.Dispose() }
-            }
-        } finally { $archive.Dispose() }
-    }
-    $ort = 'microsoft.ml.onnxruntime.directml.1.20.1.nupkg'
-    $dml = 'microsoft.ai.directml.1.15.4.nupkg'
-    New-FixtureZip (Join-Path $assets $ort) @('runtimes/win-x64/native/onnxruntime.dll', 'ignored/readme.txt')
-    New-FixtureZip (Join-Path $assets $dml) @('bin/x64-win/DirectML.dll')
-    New-FixtureZip (Join-Path $assets 'companion.zip') @('models/custom.onnx', 'models/custom.onnx.txt', 'RIFE-MIT.txt')
-    $realSha = ${function:Get-Sha}
-    function Get-Sha([string]$path) {
-        switch ([IO.Path]::GetFileName($path)) {
-            $ort { return '6763468507b7cfc777b1334b3e174c11a540ddacb7bd4354bc2e0ec89e56eec2' }
-            $dml { return '4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9' }
-            'rife_v4.25_lite.7z' { return '7d53e29fff5e67345b19f4ce97dfd1e34b490eedc752df2236904fda1a13842c' }
-            'rife_v4.26.7z' { return 'dfdabd84a2a3db773f87604b8cc255e94a6a72f13550d910ccd3b4ee2606cd4f' }
-            default { return (& $realSha $path) }
-        }
-    }
-    function Get-HttpFile([string]$Url, [string]$Dest) {
-        $uri = [uri]$Url
-        if ($uri.Host -eq 'github.com' -and $uri.AbsolutePath.StartsWith('/AmusementClub/vs-mlrt/releases/download/external-models/')) {
-            Put $Dest "fixture $($uri.Segments[-1])"
-        } elseif ($uri.Host -in 'api.nuget.org', 'fixture.invalid') {
-            Copy-WithDir (Join-Path $assets $uri.Segments[-1]) $Dest
-        } else { throw 'unexpected fixture download' }
-    }
-    $signatureStatus = 'Valid'
-    function Get-AuthenticodeSignature([string]$LiteralPath) {
-        return @{ Status = $signatureStatus; SignerCertificate = @{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, C=US' } }
-    }
-    function Expand-PinnedRifeModel([string]$Archive, [string]$Destination, $Model) {
-        $fixture = [IO.File]::ReadAllText($Archive)
-        Put (Join-Path $Destination $Model.output) $fixture
-    }
-
-    $resolved = Resolve-PushFlow (Join-Path $stage 'default')
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $resolved.runtime 'DirectML.dll'))) 'fixture bin/x64-win/DirectML.dll' 'only x64 DML member'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $resolved.runtime 'onnxruntime.dll'))) 'fixture runtimes/win-x64/native/onnxruntime.dll' 'only x64 ORT member'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $resolved.models 'pushflow-fast.onnx'))) 'fixture rife_v4.25_lite.7z' 'default fast model'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $resolved.models 'pushflow-quality.onnx'))) 'fixture rife_v4.26.7z' 'default quality model'
-    Write-Host 'PASS PushFlow optional runtime and default model staging (mocked downloads)'
-
-    $DownloadPushFlow = $false
-    $PushFlowModelZipUrl = 'https://fixture.invalid/companion.zip'
-    $PushFlowModelZipSha = '0' * 64
-    Assert-Rejected { Resolve-PushFlow (Join-Path $stage 'bad-hash') } 'PushFlow download SHA-256 mismatch'
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $stage 'bad-hash\models')) $false 'hash failure must write no extracted model'
-    $PushFlowModelZipSha = Get-Sha (Join-Path $assets 'companion.zip')
-    $companion = Resolve-PushFlow (Join-Path $stage 'companion')
-    Assert-Equal ((Get-ChildItem -LiteralPath $companion.models -Name | Sort-Object) -join ',') 'custom.onnx,custom.onnx.txt' 'ZIP ships only models and sidecars to OBS'
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $companion.models 'custom.onnx'))) 'fixture models/custom.onnx' 'benign control must extract the model bytes'
-
-    $rejectedStage = Join-Path $stage 'rejected-companion'
-    $rejectedModels = Join-Path $rejectedStage 'models'
-    $sentinel = Join-Path $rejectedModels 'keep.onnx'
-    Put $sentinel 'pre-existing model'
-    & {
-        $validatePath = ${function:Assert-ArchivePath}
-        function Assert-ArchivePath([string]$Name) {
-            # Reject the ordinary notice after both model entries have been seen.
-            if ($Name -eq 'RIFE-MIT.txt') { throw 'fixture archive path rejected' }
-            & $validatePath $Name
-        }
-        Assert-Rejected { Resolve-PushFlow $rejectedStage } 'fixture archive path rejected'
-    }
-    Assert-Equal ((Get-ChildItem -LiteralPath $rejectedModels -Force -Recurse -Name) -join ',') 'keep.onnx' 'rejected ZIP must produce no model or sidecar'
-    Assert-Equal ([IO.File]::ReadAllText($sentinel)) 'pre-existing model' 'rejected ZIP must leave destination bytes unchanged'
-    Write-Host 'PASS PushFlow benign ZIP control and extraction-boundary rejection'
-
-    foreach ($name in @('/sandbox/readme.txt', 'models/../readme.txt')) {
-        Assert-Rejected { Assert-ArchivePath $name } 'Invalid archive entry path'
-    }
-    Write-Host 'PASS PushFlow model ZIP pin and in-memory archive path rejection'
-
-    $PushFlowModelZipUrl = ''; $PushFlowModelZipSha = ''
-    $DownloadPushFlow = $true; $signatureStatus = 'NotSigned'
-    Assert-Rejected { Resolve-PushFlow (Join-Path $stage 'bad-signature') } 'PushFlow runtime Microsoft signature verification failed'
-    Assert-Equal (Test-Path -LiteralPath (Join-Path $stage 'bad-signature\models')) $false 'signature failure must not stage models'
-    Write-Host 'PASS PushFlow Microsoft Authenticode gate (mocked signature status)'
-}
-
-function Test-PushFlowElevation {
-    $dir = Join-Path $root 'OBS with spaces'
-    $runtime = Join-Path $root 'runtime stage with spaces'
-    $models = Join-Path $root 'model stage with spaces'
-    $optional = @{ pushflow = @{ runtime = $runtime; models = $models } }
-    $script:L = 'en'
-    function Show-Screen { }
-    function Start-Process($FilePath, $Verb, $ArgumentList, [switch]$Wait, [switch]$PassThru) {
-        Assert-Equal $Verb 'RunAs' 'actual elevation is never invoked in this fixture'
-        $forwarded = @{}
-        $quotedPaths = [regex]::Matches(($ArgumentList -join ' '), ' (-PushFlowRuntimeDir|-PushFlowModelsDir) "([^"]+)"')
-        foreach ($path in $quotedPaths) { $forwarded[$path.Groups[1].Value] = $path.Groups[2].Value }
-        Assert-Equal $forwarded['-PushFlowRuntimeDir'] $runtime 'runtime path must reach elevated child as one argument'
-        Assert-Equal $forwarded['-PushFlowModelsDir'] $models 'models path must reach elevated child as one argument'
-        return @{ ExitCode = 42 }
-    }
-    # Invoke-Elevated catches launch errors, so an assertion in the mock returns 1 instead of 42.
-    Assert-Equal (Invoke-Elevated $dir '' $optional (Join-Path $root 'staging root')) 42 'mocked elevated child must receive both staged directories'
-    Write-Host 'PASS PushFlow UAC argument forwarding (mocked Start-Process)'
-}
 function Test-NrRuntimeAdmission {
     $sha3108 = 'e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a'
     $sha3109 = 'cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed'
@@ -291,7 +132,7 @@ function Test-NrRuntimeAdmission {
         $Runtime = $case.src
         $resolved = Resolve-Runtime $obs
         Assert-Equal (Get-FullPath $resolved) (Get-FullPath $case.src) "$($case.label) must pass Resolve-Runtime"
-        Install-Files $obs $resolved '' '' $manifest @{}
+        Install-Files $obs $resolved '' '' $manifest
         Assert-Equal ([IO.File]::ReadAllText($obsRt)) $case.expectedText "$($case.label) bytes must be installed"
         Assert-Equal (Get-Sha $obsRt) $case.sha "$($case.label) installed hash must match pinned hash"
         $receiptRt = @((Read-State).ownedFiles | Where-Object { $_.relative -eq $RuntimeRel })[0]
@@ -309,7 +150,7 @@ function Test-NrRuntimeAdmission {
     try { [void](Resolve-Runtime $obs) } catch { $threwThird = $_.Exception.Message -match 'rtBadHash' }
     Assert-Equal $threwThird $true 'Resolve-Runtime must reject third SHA-256'
     $threwInstallThird = $false
-    try { Install-Files $obs $rtThird '' '' $manifest @{} } catch { $threwInstallThird = $_.Exception.Message -match 'rtBadHash' }
+    try { Install-Files $obs $rtThird '' '' $manifest } catch { $threwInstallThird = $_.Exception.Message -match 'rtBadHash' }
     Assert-Equal $threwInstallThird $true 'Install-Files must reject third SHA-256'
     Assert-Equal ([IO.File]::ReadAllText($obsRt)) 'foreign-nr-dll' 'rejected third hash must leave mock OBS untouched'
 
@@ -329,14 +170,14 @@ function Test-NrRuntimeAdmission {
         }
         & $realCopy $From $To
     }
-    Assert-Rejected { Install-Files $obs $rt3109 '' '' $manifest @{} } 'injected failure after NR copy'
+    Assert-Rejected { Install-Files $obs $rt3109 '' '' $manifest } 'injected failure after NR copy'
     function Copy-WithDir([string]$From, [string]$To) { & $realCopy $From $To }
     Assert-Equal ([IO.File]::ReadAllText($obsRt)) 'foreign-nr-dll' 'mid-install rollback must restore foreign NR DLL'
     Assert-Equal (Test-Path -LiteralPath (Join-Path $obs $rel)) $false 'mid-install rollback must remove newly copied plugin'
     Assert-Equal @(Get-ChildItem -LiteralPath $StateDir -Filter 'rollback-*').Count 0 'rollback must clean staging'
 
     # Stale state rerun after rollback must succeed cleanly and preserve rollback target.
-    Install-Files $obs $rt3109 '' '' $manifest @{}
+    Install-Files $obs $rt3109 '' '' $manifest
     Assert-Equal (Get-Sha $obsRt) $sha3109 'rerun after rollback must install 310.9'
     Remove-Files $obs $manifest (Read-State)
     Assert-Equal ([IO.File]::ReadAllText($obsRt)) 'foreign-nr-dll' 'uninstall after post-rollback rerun must restore foreign NR DLL'
@@ -397,7 +238,7 @@ function Test-BundledNrRuntime {
     } finally { $env:LOCALAPPDATA = $prevLocalApp }
 
     Put (Join-Path $obs $RuntimeRel) 'foreign-nr'
-    Install-Files $obs $resolved '' '' $m @{}
+    Install-Files $obs $resolved '' '' $m
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs $RuntimeRel))) 'fixture-bundled-310.9' 'bundled runtime bytes must be installed'
     $receipt = @((Read-State).ownedFiles | Where-Object { $_.relative -eq $RuntimeRel })[0]
     Assert-Equal ([string]$receipt.hash) $sha3109 'receipt must record the bundled hash'
@@ -488,7 +329,7 @@ function Test-XeFgRuntime {
 
     $foreignFg = Join-Path $obs 'bin\64bit\xess-fg\libxess_fg.dll'
     Put $foreignFg 'foreign-fg'
-    Install-Files $obs '' '' '' $manifest @{} $source
+    Install-Files $obs '' '' '' $manifest -XeFgSourceDir $source
     Assert-Equal (Get-Sha (Join-Path $obs 'bin\64bit\xess-fg\libxess_fg.dll')) $shaFg 'XeFG DLL installed with pinned hash'
     Assert-Equal (Get-Sha (Join-Path $obs 'bin\64bit\xess-fg\libxell.dll')) $shaXell 'XeLL DLL installed with pinned hash'
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $obs 'bin\64bit\xess-fg\LICENSE.txt'))) 'fixture LICENSE.txt' 'SDK license installed unmodified'
@@ -501,7 +342,7 @@ function Test-XeFgRuntime {
 
     $clean = Join-Path $xroot 'clean-obs'
     Put (Join-Path $clean 'bin\64bit\obs64.exe') 'mock-obs'
-    Install-Files $clean '' '' '' $manifest @{} $source
+    Install-Files $clean '' '' '' $manifest -XeFgSourceDir $source
     Remove-Files $clean $manifest (Read-State)
     Assert-Equal (Test-Path -LiteralPath (Join-Path $clean 'bin\64bit\xess-fg')) $false 'clean uninstall must remove the empty xess-fg directory'
     Write-Host 'PASS XeSS clean install and directory removal'
@@ -564,7 +405,7 @@ function Test-XeFgRuntime {
         }
         & $realCopy $From $To
     }
-    Assert-Rejected { Install-Files $failObs '' '' '' $manifest @{} $source } 'injected XeSS copy failure'
+    Assert-Rejected { Install-Files $failObs '' '' '' $manifest -XeFgSourceDir $source } 'injected XeSS copy failure'
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $failObs 'bin\64bit\xess-fg\libxess_fg.dll'))) 'keep-fg' 'mid-copy rollback must restore the foreign XeFG DLL'
     Assert-Equal (Test-Path -LiteralPath (Join-Path $failObs 'bin\64bit\xess-fg\libxell.dll')) $false 'mid-copy rollback must remove the partial XeLL DLL'
     Assert-Equal @(Get-ChildItem -LiteralPath $StateDir -Filter 'rollback-*').Count 0 'XeSS rollback must clean staging'
@@ -578,7 +419,7 @@ function Test-XeFgRuntime {
     Put (Join-Path $foreignTarget 'sentinel.txt') 'FOREIGN_XESS_KEEP'
     New-Item -ItemType Junction -Path (Join-Path $junctionObs 'bin\64bit\xess-fg') -Target $foreignTarget | Out-Null
     $junctionMessage = $null
-    try { Install-Files $junctionObs '' '' '' $manifest @{} $source } catch { $junctionMessage = $_.Exception.Message }
+    try { Install-Files $junctionObs '' '' '' $manifest -XeFgSourceDir $source } catch { $junctionMessage = $_.Exception.Message }
     Assert-Equal ($junctionMessage -match 'XeSS runtime path must not contain a reparse point') $true 'junction destination must be refused'
     Assert-Equal (Test-Path -LiteralPath (Join-Path $junctionObs $rel)) $false 'junction refusal must write no payload'
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $foreignTarget 'sentinel.txt'))) 'FOREIGN_XESS_KEEP' 'junction refusal must leave the target untouched'
@@ -621,7 +462,8 @@ function Test-ReleasePackaging {
     Assert-ReleaseArtifacts @($plugin, $runtime) $plugin $runtime 'bundled fixture'
     foreach ($bad in @('files/bin/64bit/other.dll', 'files/models/model.onnx', 'files/model.7z', 'files/model.lib',
             'files/bin/64bit/xess-fg/libxess_fg.dll', 'files/bin/64bit/xess-fg/libxell.dll',
-            'files/bin/64bit/MFGUnlocker.dll',
+            'files/bin/64bit/MFGUnlocker.dll', 'files/bin/64bit/pushflow/onnxruntime.dll',
+            'files/pushfps-ab-guide.md',
             'obs-nr-native-filter-0.3.0-zero-windows-x64/files/bin/64bit/xess-fg/libxess_fg.dll')) {
         $message = $null
         try { Assert-ReleaseArtifacts @($plugin, $bad) $plugin '' 'fixture' } catch { $message = $_.Exception.Message }
@@ -659,7 +501,7 @@ function Test-ReleasePackaging {
     }
     function Install-Package([string]$packageRoot, [string]$obs, [string]$state, [switch]$Uninstall) {
         $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $packageRoot 'scripts\install.ps1'),
-            '-ObsDir', $obs, '-StateDir', $state, '-Lang', 'en', '-Yes', '-NoPause', '-SkipOptional', '-SkipPushFlow')
+            '-ObsDir', $obs, '-StateDir', $state, '-Lang', 'en', '-Yes', '-NoPause', '-SkipOptional')
         if ($Uninstall) { $argsList += '-Uninstall' }
         & powershell.exe @argsList
         if ($LASTEXITCODE -ne 0) { throw "packaged installer failed with exit code $LASTEXITCODE" }
@@ -682,6 +524,8 @@ function Test-ReleasePackaging {
     foreach ($forbidden in 'libxess_fg\.dll$', 'libxell\.dll$', 'MFGUnlocker\.dll$') {
         if (@($names | Where-Object { $_ -match $forbidden }).Count) { throw "zero-runtime zip must not contain $forbidden" }
     }
+    Assert-Equal @($names | Where-Object { $_ -match 'pushfps-ab-guide\.md$' }).Count 0 'zero-runtime zip must not ship the removed PushFlow guide'
+    Assert-Equal @($names | Where-Object { $_ -match '(?:^|/)pushflow/' }).Count 0 'zero-runtime zip must not ship PushFlow files'
     Assert-Equal @($names | Where-Object { $_ -match '/notices/Intel-XeSS-License\.txt$' }).Count 1 'zero-runtime zip must ship the Intel XeSS notice'
     Assert-Equal @($names | Where-Object { $_ -match '/notices/MFG-Unlocker-MIT\.txt$' }).Count 1 'zero-runtime zip must ship the MFGUnlocker MIT notice'
     $zeroExtract = Join-Path $zeroRoot 'extracted'
@@ -740,6 +584,8 @@ function Test-ReleasePackaging {
         foreach ($forbidden in 'libxess_fg\.dll$', 'libxell\.dll$', 'MFGUnlocker\.dll$') {
             Assert-Equal @($names | Where-Object { $_ -match $forbidden }).Count 0 "bundled zip must not contain $forbidden"
         }
+        Assert-Equal @($names | Where-Object { $_ -match 'pushfps-ab-guide\.md$' }).Count 0 'bundled zip must not ship the removed PushFlow guide'
+        Assert-Equal @($names | Where-Object { $_ -match '(?:^|/)pushflow/' }).Count 0 'bundled zip must not ship PushFlow files'
         Assert-Equal @($names | Where-Object { $_ -match '/notices/Intel-XeSS-License\.txt$' }).Count 1 'bundled zip must ship the Intel XeSS notice'
         Assert-Equal @($names | Where-Object { $_ -match '/notices/MFG-Unlocker-MIT\.txt$' }).Count 1 'bundled zip must ship the MFGUnlocker MIT notice'
         $manifestEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -match '/files/manifest\.sha256$' })[0]
@@ -778,9 +624,7 @@ function Test-ReleasePackaging {
 try {
     Test-NrRuntimeAdmission
     Test-BundledNrRuntime
-    Test-PushFlowOwnership
-    Test-PushFlowStaging
-    Test-PushFlowElevation
+    Test-LegacyPushFlowReceipt
     Test-XeFgRuntime
     Test-XeFgElevation
     Test-ReleasePackaging
@@ -930,7 +774,7 @@ try {
     Put $badRuntimeFile 'truncated-or-arbitrary-runtime'
     $realRuntimeTarget = Join-Path $realObs $RuntimeRel
     Put $realRuntimeTarget 'entry-foreign-nr'
-    $badHashResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional -SkipPushFlow -Runtime $badRuntimeFile | Out-String
+    $badHashResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional -Runtime $badRuntimeFile | Out-String
     Assert-Equal $LASTEXITCODE 1 'real installer CLI must reject arbitrary third SHA-256 non-zero'
     if ($badHashResult -notmatch '310\.8\.0\.0' -or $badHashResult -notmatch '310\.9\.16\.0') {
         throw "real installer error must describe both allowed builds: $badHashResult"
@@ -939,7 +783,7 @@ try {
     Assert-Equal ([IO.File]::ReadAllText($realRuntimeTarget)) 'entry-foreign-nr' 'third-hash rejection must leave mock OBS runtime untouched'
 
     $missingRuntimePath = Join-Path $root 'nonexistent\nvngx_dlssnr.dll'
-    $missingPathResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional -SkipPushFlow -Runtime $missingRuntimePath | Out-String
+    $missingPathResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional -Runtime $missingRuntimePath | Out-String
     Assert-Equal $LASTEXITCODE 1 'real installer CLI must reject missing runtime path non-zero'
     Assert-Equal ([IO.File]::ReadAllText($realRuntimeTarget)) 'entry-foreign-nr' 'missing runtime path must leave mock OBS runtime untouched'
     Write-Host 'PASS real installer CLI rejected third hash and missing path non-zero with mock OBS untouched'

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-add_library(fg_control STATIC src/fg/fg_controller.cpp src/fg/anr_dll_validator.cpp src/fg/xemfg_dll_validator.cpp)
+add_library(fg_control STATIC src/fg/fg_controller.cpp)
 target_link_libraries(fg_control PUBLIC fg_ipc PRIVATE bcrypt)
 target_compile_options(fg_control PRIVATE /W4 /WX /permissive-)
 target_sources(obs-nr-filter PRIVATE src/fg/fg_tap.cpp)
@@ -9,43 +9,27 @@ if(OBS_NR_VFG_QA_ACTION)
   target_compile_definitions(obs-nr-filter PRIVATE OBS_NR_VFG_QA_ACTION=1)
 endif()
 
-set(ANR_BACKEND_SOURCES
-  tools/fg-presenter/anr_fg_backend.cpp tools/fg-presenter/anr_commands.cpp
-  tools/fg-presenter/anr_guides.cpp tools/fg-presenter/shared_guides.cpp
-  tools/fg-presenter/anr_runtime.cpp)
 set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/vfg_presenter.cpp
   tools/fg-presenter/vfg_gpu.cpp
   tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp
   tools/fg-presenter/native_vfg.cpp
-  tools/fg-presenter/pushflow_backend.cpp
-  tools/fg-presenter/pushflow_compute.cpp
-  tools/fg-presenter/pushflow_ort.cpp
-  tools/fg-presenter/pushflow_shader_bytecode.cpp
   tools/fg-presenter/xefg_runtime.cpp
   tools/fg-presenter/xefg_presenter.cpp
-  tools/fg-presenter/xemfg_runtime.cpp
-  tools/fg-presenter/xemfg_companion.cpp
-  tools/fg-presenter/xemfg_backend.cpp
-  tools/fg-presenter/xemfg_evaluate.cpp
   tools/fg-presenter/xefg_ext_scan.cpp
   tools/fg-presenter/xefg_ext_write.cpp
   tools/fg-presenter/xefg_ext_unlock.cpp
-  tools/fg-presenter/xefg_ext_pace.cpp
-  src/fg/anr_dll_validator.cpp
-  src/fg/xemfg_dll_validator.cpp)
+  tools/fg-presenter/xefg_ext_pace.cpp)
 # One definition for the shipping presenter and the test-fixture presenter. The
 # fixture additionally compiles the NR_FG_TEST_MOCK_XESS admission branch, which
 # only accepts pinned hashes supplied by the test and never exists in shipping.
 function(nr_fg_presenter name)
   add_executable(${name} ${VFG_PRESENTER_SOURCES})
   target_sources(${name} PRIVATE "${VFG_CONTENT_HEADER}"
-    ${VFG_FLIP_SCALE_HEADERS}
-    "${PUSHFLOW_PACK_HEADER}" "${PUSHFLOW_UNPACK_HEADER}" "${PUSHFLOW_RECONSTRUCT_HEADER}")
-  target_sources(${name} PRIVATE ${ANR_BACKEND_SOURCES})
+    ${VFG_FLIP_SCALE_HEADERS})
   add_dependencies(${name} vfg_presenter_shaders nr_guides_shaders)
-  target_include_directories(${name} PRIVATE deps/ngx deps/xess-3.0.2/inc deps/mfg-xemfg)
+  target_include_directories(${name} PRIVATE deps/ngx deps/xess-3.0.2/inc)
   target_link_libraries(${name} PRIVATE nr_guides fg_ipc d3d12 dxgi user32 winmm bcrypt wintrust crypt32)
   target_compile_features(${name} PRIVATE cxx_std_20)
   target_compile_definitions(${name} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -54,8 +38,6 @@ function(nr_fg_presenter name)
     target_compile_definitions(${name} PRIVATE OBS_NR_VFG_QA_ACTION=1)
   endif()
   target_include_directories(${name} PRIVATE src src/fg "${CMAKE_CURRENT_BINARY_DIR}")
-  target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/onnxruntime-1.20.1")
-  target_compile_definitions(${name} PRIVATE OBS_NR_HAVE_ONNXRUNTIME=1)
 endfunction()
 set(VFG_SHOT_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/vfg_shot_change.hlsl")
 set(VFG_SHOT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/vfg_shot_change_shader.h")
@@ -95,24 +77,6 @@ add_custom_command(OUTPUT "${VFG_CONTENT_HEADER}"
   COMMAND "${NR_FXC}" /nologo /WX /Ges /T cs_5_0 /E main /Fh "${VFG_CONTENT_HEADER}"
     /Vn vfg_content_shader "${VFG_CONTENT_SHADER}"
   DEPENDS "${VFG_CONTENT_SHADER}" VERBATIM)
-set(PUSHFLOW_PACK_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/pushflow_pack.hlsl")
-set(PUSHFLOW_PACK_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pushflow_pack_shader.h")
-set(PUSHFLOW_UNPACK_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/pushflow_unpack.hlsl")
-set(PUSHFLOW_UNPACK_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pushflow_unpack_shader.h")
-set(PUSHFLOW_RECONSTRUCT_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/pushflow_reconstruct.hlsl")
-set(PUSHFLOW_RECONSTRUCT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pushflow_reconstruct_shader.h")
-add_custom_command(OUTPUT "${PUSHFLOW_PACK_HEADER}"
-  COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -Fh "${PUSHFLOW_PACK_HEADER}"
-    -Vn pushflow_pack_shader "${PUSHFLOW_PACK_SHADER}"
-  DEPENDS "${PUSHFLOW_PACK_SHADER}" VERBATIM)
-add_custom_command(OUTPUT "${PUSHFLOW_UNPACK_HEADER}"
-  COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -Fh "${PUSHFLOW_UNPACK_HEADER}"
-    -Vn pushflow_unpack_shader "${PUSHFLOW_UNPACK_SHADER}"
-  DEPENDS "${PUSHFLOW_UNPACK_SHADER}" VERBATIM)
-add_custom_command(OUTPUT "${PUSHFLOW_RECONSTRUCT_HEADER}"
-  COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -Fh "${PUSHFLOW_RECONSTRUCT_HEADER}"
-    -Vn pushflow_reconstruct_shader "${PUSHFLOW_RECONSTRUCT_SHADER}"
-  DEPENDS "${PUSHFLOW_RECONSTRUCT_SHADER}" VERBATIM)
 set(SHARED_FLOW_SCALE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/shared_flow_scale.hlsl")
 set(SHARED_FLOW_SCALE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/shared_flow_scale_shader.h")
 add_custom_command(OUTPUT "${SHARED_FLOW_SCALE_HEADER}"
@@ -122,8 +86,7 @@ add_custom_command(OUTPUT "${SHARED_FLOW_SCALE_HEADER}"
 add_custom_target(vfg_presenter_shaders DEPENDS
   ${ANR_BGRA_HEADERS}
   ${VFG_FLIP_SCALE_HEADERS}
-  "${VFG_CONTENT_HEADER}" "${VFG_SHOT_HEADER}" "${PUSHFLOW_PACK_HEADER}"
-  "${PUSHFLOW_UNPACK_HEADER}" "${PUSHFLOW_RECONSTRUCT_HEADER}"
+  "${VFG_CONTENT_HEADER}" "${VFG_SHOT_HEADER}"
   "${SHARED_FLOW_SCALE_HEADER}"
   "${CMAKE_CURRENT_BINARY_DIR}/vfg_hud_lock_update_shader.h"
   "${CMAKE_CURRENT_BINARY_DIR}/vfg_hud_lock_compose_shader.h")
@@ -169,7 +132,7 @@ target_link_libraries(xefg_mock_fg_ext PRIVATE d3d12 dxgi)
 add_executable(xefg_presenter_tests tools/tests/xefg_presenter_tests.cpp
   tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_presenter.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp
+  tools/fg-presenter/vfg_shot_change.cpp
   tools/fg-presenter/xefg_ext_scan.cpp tools/fg-presenter/xefg_ext_write.cpp
   tools/fg-presenter/xefg_ext_unlock.cpp tools/fg-presenter/xefg_ext_pace.cpp)
 target_compile_features(xefg_presenter_tests PRIVATE cxx_std_20)
@@ -263,88 +226,12 @@ add_test(NAME xefg_ext_unlock_tests COMMAND xefg_ext_unlock_tests
   "$<TARGET_FILE:xefg_mock_fg_ext>")
 set_tests_properties(xefg_ext_unlock_tests PROPERTIES TIMEOUT 120)
 
-add_library(xemfg_mock_dll MODULE tools/tests/xemfg_mock_dll.cpp)
-set_target_properties(xemfg_mock_dll PROPERTIES PREFIX "" OUTPUT_NAME "MFGUnlocker")
-target_compile_features(xemfg_mock_dll PRIVATE cxx_std_20)
-target_compile_definitions(xemfg_mock_dll PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(xemfg_mock_dll PRIVATE /W4 /WX /permissive-)
-target_include_directories(xemfg_mock_dll PRIVATE deps/ngx deps/mfg-xemfg)
-target_link_libraries(xemfg_mock_dll PRIVATE d3d12 dxgi)
-
-# Opt-in XeMFG admission: unsigned-but-valid provider accepted, every
-# path/PE/export/companion failure rejected before LoadLibrary.
-add_executable(xemfg_validator_tests tools/tests/xemfg_validator_tests.cpp)
-target_compile_features(xemfg_validator_tests PRIVATE cxx_std_20)
-target_compile_definitions(xemfg_validator_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(xemfg_validator_tests PRIVATE /W4 /WX /permissive-)
-target_include_directories(xemfg_validator_tests PRIVATE src src/fg)
-target_link_libraries(xemfg_validator_tests PRIVATE fg_control)
-add_dependencies(xemfg_validator_tests xemfg_mock_dll)
-add_test(NAME xemfg_validator COMMAND xemfg_validator_tests "$<TARGET_FILE:xemfg_mock_dll>")
-set_tests_properties(xemfg_validator PROPERTIES TIMEOUT 30)
-
-# 3x/4x transport contract: real provider ABI, SEH quarantine, syntheticTex,
-# HUD-lock compose and teardown, all against the mock provider above.
-add_executable(xemfg_backend_tests tools/tests/xemfg_backend_tests.cpp
-  tools/fg-presenter/xemfg_backend.cpp tools/fg-presenter/xemfg_evaluate.cpp
-  tools/fg-presenter/xemfg_runtime.cpp tools/fg-presenter/xemfg_companion.cpp
-  tools/fg-presenter/xefg_runtime.cpp tools/fg-presenter/xefg_ext_scan.cpp
-  tools/fg-presenter/anr_guides.cpp tools/fg-presenter/shared_guides.cpp
-  tools/fg-presenter/anr_commands.cpp tools/fg-presenter/anr_runtime.cpp
-  tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp)
-target_compile_features(xemfg_backend_tests PRIVATE cxx_std_20)
-target_compile_definitions(xemfg_backend_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
-  NR_FG_TEST_MOCK_XESS=1)
-target_compile_options(xemfg_backend_tests PRIVATE /W4 /WX /permissive-)
-target_include_directories(xemfg_backend_tests PRIVATE src src/fg tools/fg-presenter
-  deps/xess-3.0.2/inc deps/ngx deps/mfg-xemfg "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(xemfg_backend_tests PRIVATE fg_control fg_ipc nr_guides d3d12 dxgi
-  user32 winmm bcrypt wintrust crypt32)
-add_dependencies(xemfg_backend_tests vfg_presenter_shaders nr_guides_shaders xefg_mock_fg xefg_mock_xell
-  xemfg_mock_dll)
-add_custom_command(TARGET xemfg_backend_tests POST_BUILD
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:xemfg_backend_tests>/xess-fg"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xefg_mock_fg>"
-    "$<TARGET_FILE_DIR:xemfg_backend_tests>/xess-fg/libxess_fg.dll"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xefg_mock_xell>"
-    "$<TARGET_FILE_DIR:xemfg_backend_tests>/xess-fg/libxell.dll"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xemfg_mock_dll>"
-    "$<TARGET_FILE_DIR:xemfg_backend_tests>/MFGUnlocker.dll"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NR_GUIDES_SHADER}" "$<TARGET_FILE_DIR:xemfg_backend_tests>/nr_guides.cso"
-  VERBATIM)
-add_test(NAME xemfg_backend COMMAND xemfg_backend_tests "$<TARGET_FILE:xemfg_mock_dll>")
-set_tests_properties(xemfg_backend PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE LABELS gpu
-  ENVIRONMENT "OBS_NR_GUIDES_SHADER=${NR_GUIDES_SHADER}")
-
-add_library(anr_mock_dll MODULE tools/tests/anr_mock_dll.cpp)
-target_compile_features(anr_mock_dll PRIVATE cxx_std_20)
-target_compile_options(anr_mock_dll PRIVATE /W4 /WX /permissive-)
-target_compile_definitions(anr_mock_dll PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(anr_mock_dll PRIVATE tools/fg-presenter)
-target_include_directories(anr_mock_dll PRIVATE deps/ngx)
-add_executable(anr_mock_dll_tests tools/tests/anr_mock_dll_tests.cpp tools/tests/anr_mock_ownership.cpp ${ANR_BACKEND_SOURCES}
-  tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp)
-target_compile_options(anr_mock_dll_tests PRIVATE /W4 /WX /permissive-)
-target_compile_definitions(anr_mock_dll_tests PRIVATE OBS_NR_ANR_MOCK_TEST)
-target_include_directories(anr_mock_dll_tests PRIVATE tools/fg-presenter src/fg "${CMAKE_CURRENT_BINARY_DIR}")
-target_include_directories(anr_mock_dll_tests PRIVATE deps/ngx)
-target_link_libraries(anr_mock_dll_tests PRIVATE fg_control nr_guides user32 d3d12 dxgi)
-add_dependencies(anr_mock_dll_tests anr_mock_dll vfg_presenter_shaders nr_guides_shaders)
-add_custom_command(TARGET anr_mock_dll_tests POST_BUILD
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NR_GUIDES_SHADER}" "$<TARGET_FILE_DIR:anr_mock_dll_tests>/nr_guides.cso"
-  VERBATIM)
-add_test(NAME anr_mock_dll COMMAND anr_mock_dll_tests)
-set_tests_properties(anr_mock_dll PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE LABELS GPU
-  ENVIRONMENT "OBS_NR_GUIDES_SHADER=${NR_GUIDES_SHADER}")
-
 # Shared NVOF consumer policy: real D3D12 device records the imported pair, the
 # scale/sanitize pass and the three ownership states.
 add_executable(anr_shared_flow_tests tools/tests/anr_shared_flow_tests.cpp
   tools/fg-presenter/anr_guides.cpp tools/fg-presenter/shared_guides.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp)
+  tools/fg-presenter/vfg_shot_change.cpp)
 target_compile_features(anr_shared_flow_tests PRIVATE cxx_std_20)
 target_compile_definitions(anr_shared_flow_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(anr_shared_flow_tests PRIVATE /W4 /WX /permissive-)
@@ -360,7 +247,7 @@ set_tests_properties(anr_shared_flow PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABEL
 add_executable(mv_sign_oracle_tests tools/tests/mv_sign_oracle_tests.cpp
   tools/fg-presenter/anr_guides.cpp tools/fg-presenter/shared_guides.cpp
   tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_shot_change.cpp tools/fg-presenter/pushflow_shader_bytecode.cpp)
+  tools/fg-presenter/vfg_shot_change.cpp)
 target_compile_features(mv_sign_oracle_tests PRIVATE cxx_std_20)
 target_compile_definitions(mv_sign_oracle_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(mv_sign_oracle_tests PRIVATE /W4 /WX /permissive-)
@@ -375,7 +262,7 @@ add_executable(vfg_shot_change_gpu_tests
   tools/fg-presenter/vfg_gpu.cpp
   tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp
-  tools/fg-presenter/pushflow_shader_bytecode.cpp)
+)
 target_compile_features(vfg_shot_change_gpu_tests PRIVATE cxx_std_20)
 target_compile_definitions(vfg_shot_change_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(vfg_shot_change_gpu_tests PRIVATE /W4 /WX /permissive-)
@@ -390,7 +277,7 @@ add_executable(vfg_hud_lock_gpu_tests
   tools/fg-presenter/vfg_gpu.cpp
   tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp
-  tools/fg-presenter/pushflow_shader_bytecode.cpp)
+)
 target_compile_features(vfg_hud_lock_gpu_tests PRIVATE cxx_std_20)
 target_compile_definitions(vfg_hud_lock_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(vfg_hud_lock_gpu_tests PRIVATE /W4 /WX /permissive-)
@@ -462,6 +349,21 @@ set_tests_properties(vfg_session_controller_native PROPERTIES TIMEOUT 30 RUN_SER
 add_test(NAME vfg_native_nr_auto_dedup COMMAND vfg_native_smoke_tests
   $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_native_nr_auto_dedup" --nr-auto-dedup)
 set_tests_properties(vfg_native_nr_auto_dedup PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+add_test(NAME vfg_native_nr_fixed_resync COMMAND vfg_native_smoke_tests
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_native_nr_fixed_resync" --nr-fixed-resync)
+add_test(NAME vfg_native_frame_summary COMMAND vfg_native_smoke_tests
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_native_frame_summary" --frame-summary)
+add_test(NAME vfg_native_30hz_4x COMMAND vfg_native_smoke_tests
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_native_30hz_4x" --30fps-1440p-4x)
+set_tests_properties(vfg_native_nr_fixed_resync vfg_native_frame_summary vfg_native_30hz_4x
+  PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+add_test(NAME vfg_ab_smoke_fixed_cadence COMMAND vfg_ab_smoke_runner
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_ab_smoke_fixed_cadence" dedup-60to30-fixed)
+add_test(NAME vfg_ab_smoke_bank_wait_timeout COMMAND vfg_ab_smoke_runner
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_ab_smoke_bank_wait_timeout" bank-wait-timeout)
+add_test(NAME vfg_ab_smoke_fixed_drift COMMAND vfg_ab_smoke_runner
+  $<TARGET_FILE:obs-nr-fg-presenter> "${CMAKE_CURRENT_BINARY_DIR}/vfg_ab_smoke_fixed_drift" dedup-60to30-drift)
+set_tests_properties(vfg_ab_smoke_fixed_cadence vfg_ab_smoke_bank_wait_timeout vfg_ab_smoke_fixed_drift PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
 
 add_executable(vfg_log_policy_tests tools/tests/vfg_log_policy_tests.cpp)
 target_compile_features(vfg_log_policy_tests PRIVATE cxx_std_20)
@@ -471,31 +373,6 @@ target_include_directories(vfg_log_policy_tests PRIVATE src/fg tools/fg-presente
 target_link_libraries(vfg_log_policy_tests PRIVATE fg_control user32)
 add_test(NAME vfg_log_policy COMMAND vfg_log_policy_tests "${CMAKE_CURRENT_BINARY_DIR}/vfg_log_policy")
 set_tests_properties(vfg_log_policy PROPERTIES TIMEOUT 20)
-
-add_library(anr_benign_fixture MODULE tools/tests/anr_benign_fixture.cpp)
-target_compile_options(anr_benign_fixture PRIVATE /W4 /WX /permissive-)
-add_executable(anr_validator_tests tools/tests/anr_validator_tests.cpp tools/tests/anr_validator_disk_cases.cpp)
-add_dependencies(anr_validator_tests anr_benign_fixture)
-target_include_directories(anr_validator_tests PRIVATE tools/fg-presenter)
-target_include_directories(anr_validator_tests PRIVATE deps/ngx)
-target_compile_options(anr_validator_tests PRIVATE /W4 /WX /permissive-)
-target_link_libraries(anr_validator_tests PRIVATE fg_control)
-add_test(NAME anr_validator COMMAND anr_validator_tests)
-set_tests_properties(anr_validator PROPERTIES TIMEOUT 20)
-
-add_library(anr_controller_dispatch_probe OBJECT src/fg/fg_controller.cpp)
-target_link_libraries(anr_controller_dispatch_probe PRIVATE fg_ipc)
-target_compile_options(anr_controller_dispatch_probe PRIVATE /W4 /WX /permissive-
-  "/FI${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/anr_controller_dispatch_probe.h")
-add_executable(anr_validator_reparse_tests
-  tools/tests/anr_validator_reparse_tests.cpp tools/tests/anr_controller_junction_case.cpp
-  $<TARGET_OBJECTS:anr_controller_dispatch_probe>)
-add_dependencies(anr_validator_reparse_tests anr_benign_fixture)
-target_compile_options(anr_validator_reparse_tests PRIVATE /W4 /WX /permissive-)
-target_link_libraries(anr_validator_reparse_tests PRIVATE fg_control)
-add_test(NAME anr_validator_reparse COMMAND anr_validator_reparse_tests
-  $<TARGET_FILE:anr_benign_fixture> "${CMAKE_CURRENT_BINARY_DIR}/anr-reparse-test")
-set_tests_properties(anr_validator_reparse PROPERTIES TIMEOUT 15)
 
 add_executable(vfg_pacing_repair_tests tools/tests/vfg_pacing_repair_tests.cpp)
 target_compile_features(vfg_pacing_repair_tests PRIVATE cxx_std_20)
@@ -521,49 +398,12 @@ target_compile_options(vfg_adaptive_fg_tests PRIVATE /W4 /WX /permissive-)
 add_test(NAME vfg_adaptive_fg COMMAND vfg_adaptive_fg_tests)
 set_tests_properties(vfg_adaptive_fg PROPERTIES TIMEOUT 30)
 
-add_executable(pushflow_motion_tests tools/tests/pushflow_motion_tests.cpp)
-target_compile_features(pushflow_motion_tests PRIVATE cxx_std_20)
-target_compile_options(pushflow_motion_tests PRIVATE /W4 /WX /permissive-)
-target_include_directories(pushflow_motion_tests PRIVATE tools/fg-presenter)
-add_test(NAME pushflow_motion COMMAND pushflow_motion_tests)
-set_tests_properties(pushflow_motion PROPERTIES TIMEOUT 30)
-
-add_library(pushflow_loader_fixture MODULE tools/tests/pushflow_loader_fixture.cpp)
-target_compile_options(pushflow_loader_fixture PRIVATE /W4 /WX /permissive-)
-target_link_options(pushflow_loader_fixture PRIVATE /NOENTRY)
-
-add_executable(pushflow_backend_tests
-  tools/tests/pushflow_backend_tests.cpp
-  tools/tests/pushflow_gpu_fixture.cpp
-  tools/fg-presenter/pushflow_backend.cpp
-  tools/fg-presenter/pushflow_compute.cpp
-  tools/fg-presenter/pushflow_ort.cpp
-  tools/fg-presenter/pushflow_shader_bytecode.cpp
-  tools/fg-presenter/vfg_shot_change.cpp
-  tools/fg-presenter/vfg_hud_lock.cpp
-  tools/fg-presenter/vfg_gpu.cpp)
-add_dependencies(pushflow_backend_tests vfg_presenter_shaders pushflow_loader_fixture)
-target_compile_features(pushflow_backend_tests PRIVATE cxx_std_20)
-target_compile_definitions(pushflow_backend_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(pushflow_backend_tests PRIVATE /W4 /WX /permissive-)
-target_include_directories(pushflow_backend_tests PRIVATE src src/fg "${CMAKE_CURRENT_BINARY_DIR}")
-target_include_directories(pushflow_backend_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/onnxruntime-1.20.1")
-target_link_libraries(pushflow_backend_tests PRIVATE fg_ipc d3d12 dxgi user32)
-add_test(NAME pushflow_backend COMMAND pushflow_backend_tests)
-set_tests_properties(pushflow_backend PROPERTIES TIMEOUT 90)
-foreach(case IN ITEMS invalid missing)
-  add_test(NAME pushflow_backend_cli_${case}
-    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:pushflow_backend_tests>" "-DCASE=${case}"
-      -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_pushflow_cli_rejection.cmake")
-  set_tests_properties(pushflow_backend_cli_${case} PROPERTIES TIMEOUT 10)
-endforeach()
-
-add_executable(vfg_filter_output_tests tools/tests/vfg_filter_output_tests.cpp tools/tests/vfg_anr_fallback_case.cpp)
+add_executable(vfg_filter_output_tests tools/tests/vfg_filter_output_tests.cpp)
 target_compile_features(vfg_filter_output_tests PRIVATE cxx_std_20)
 target_compile_definitions(vfg_filter_output_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(vfg_filter_output_tests PRIVATE /W4 /WX /permissive-)
 target_link_libraries(vfg_filter_output_tests PRIVATE OBS::libobs)
-add_dependencies(vfg_filter_output_tests obs-nr-filter anr_benign_fixture)
+add_dependencies(vfg_filter_output_tests obs-nr-filter)
 if(NOT OBS_NR_VFG_QA_ACTION)
   add_test(NAME vfg_filter_output COMMAND vfg_filter_output_tests
     $<TARGET_FILE:obs-nr-filter> "${CMAKE_CURRENT_SOURCE_DIR}/data" $<TARGET_FILE:obs-nr-fg-presenter>
@@ -575,18 +415,6 @@ if(NOT OBS_NR_VFG_QA_ACTION)
     "$<TARGET_FILE_DIR:OBS::libobs>/libobs-d3d11.dll" "${CMAKE_CURRENT_BINARY_DIR}/vfg_filter_output_properties"
     properties)
   set_tests_properties(vfg_filter_output_properties PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE
-    WORKING_DIRECTORY "$<TARGET_FILE_DIR:OBS::libobs>")
-  add_test(NAME vfg_anr_missing_companion_1x COMMAND vfg_filter_output_tests
-    $<TARGET_FILE:obs-nr-filter> "${CMAKE_CURRENT_SOURCE_DIR}/data" $<TARGET_FILE:obs-nr-fg-presenter>
-    "$<TARGET_FILE_DIR:OBS::libobs>/libobs-d3d11.dll" "${CMAKE_CURRENT_BINARY_DIR}/vfg_anr_missing_companion_1x"
-    anr-missing-companion)
-  set_tests_properties(vfg_anr_missing_companion_1x PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE LABELS gpu
-    WORKING_DIRECTORY "$<TARGET_FILE_DIR:OBS::libobs>")
-  add_test(NAME vfg_anr_missing_pack_1x COMMAND vfg_filter_output_tests
-    $<TARGET_FILE:obs-nr-filter> "${CMAKE_CURRENT_SOURCE_DIR}/data" $<TARGET_FILE:obs-nr-fg-presenter>
-    "$<TARGET_FILE_DIR:OBS::libobs>/libobs-d3d11.dll" "${CMAKE_CURRENT_BINARY_DIR}/vfg_anr_missing_pack_1x"
-    anr-missing-pack)
-  set_tests_properties(vfg_anr_missing_pack_1x PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE LABELS gpu
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:OBS::libobs>")
 endif()
 

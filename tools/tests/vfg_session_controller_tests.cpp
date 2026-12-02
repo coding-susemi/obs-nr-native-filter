@@ -26,15 +26,14 @@ struct Handle {
 void check_header()
 {
     LaunchOptions opts{};
-    expect(opts.backend == Backend::NativeVfg && opts.pushflowTier == PushFlowTier::Fast && opts.multiplier == 2 &&
-        !opts.gpuShotChange && !opts.experimentalAnrOptIn && !opts.hudLock && !opts.pacingRepair &&
+    expect(opts.backend == Backend::NativeVfg && opts.multiplier == 2 &&
+        !opts.gpuShotChange && !opts.hudLock && !opts.pacingRepair &&
         !opts.adaptiveFg && !opts.adaptiveTargetFps && !opts.dedupMode && !opts.liveAnchor && !opts.transportIntervalNs &&
-        !opts.experimentalXeMfgOptIn && !opts.xefgStabilityMask && !opts.sharedNvofEnabled &&
-        opts.xessRuntimeDir.empty() && opts.xemfgDllPath.empty(),
+        !opts.xefgStabilityMask && !opts.sharedNvofEnabled && opts.xessRuntimeDir.empty(),
         "v0.2.12 launch defaults");
     Session s{};
     expect(s.sessionVersion == 5 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
-        !s.transportIntervalNs && !s.experimentalXeMfgOptIn && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
+        !s.transportIntervalNs && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
         !s.xefgRequested && !s.xefgConfigured && !s.xefgObserved && !s.xefgRequestMultiplier && !s.xefgRefusalCode &&
         validate_session_header(s), "default v5 session");
     for (const LONG mode : {0L, 1L, 5L, 6L}) {
@@ -64,17 +63,24 @@ void check_header()
     --s.sessionBytes;
     expect(!validate_session_header(s), "reject undersized ABI byte count");
     ++s.sessionBytes;
-    std::fill_n(s.pushflowRuntimeDir, ARRAYSIZE(s.pushflowRuntimeDir), L'x');
-    expect(!validate_session_header(s), "reject unterminated runtime path");
-    s.pushflowRuntimeDir[519] = L'\0';
-    expect(validate_session_header(s), "accept 519 characters plus terminator");
-    s.backend = Backend::AnrExperimental;
-    s.anrDllPath[0] = L'x';
-    expect(!validate_session_header(s), "reject ANR without opt-in");
-    s.experimentalAnrOptIn = 1;
-    expect(validate_session_header(s), "validate opted-in ANR header without loading DLL");
+    s.reservedRuntimeDir[0] = L'x';
+    expect(!validate_session_header(s), "reject a non-zero reserved PushFlow runtime slot");
+    s.reservedRuntimeDir[0] = L'\0';
+    s.reservedAnrDllPath[0] = L'x';
+    expect(!validate_session_header(s), "reject a non-zero reserved ANR path slot");
+    s.reservedAnrDllPath[0] = L'\0';
+    s.reservedTier = 1;
+    expect(!validate_session_header(s), "reject a non-zero reserved tier");
+    s.reservedTier = 0;
+    s.reservedMarkerToken = 1;
+    expect(!validate_session_header(s), "reject a non-zero reserved marker token");
+    s.reservedMarkerToken = 0;
     s.backend = static_cast<Backend>(5);
     expect(!validate_session_header(s), "reject unknown backend 5");
+    for (const uint32_t retired : {1u, 2u, 4u}) {
+        s.backend = static_cast<Backend>(retired);
+        expect(!validate_session_header(s), "reject a retired backend value");
+    }
     s.backend = Backend::XeFg;
     s.multiplier = 2;
     expect(!validate_session_header(s), "XeFG 2x requires a XeSS runtime dir");
@@ -84,19 +90,6 @@ void check_header()
     s.multiplier = 1;
     s.xessRuntimeDir[0] = L'\0';
     expect(validate_session_header(s), "XeFG 1x recovery accepts cleared runtime fields");
-    s.backend = Backend::XeMfg;
-    s.multiplier = 2;
-    s.xessRuntimeDir[0] = L'x';
-    expect(!validate_session_header(s), "XeMFG requires explicit opt-in");
-    s.experimentalXeMfgOptIn = 1;
-    expect(!validate_session_header(s), "XeMFG requires a DLL path");
-    s.xemfgDllPath[0] = L'x';
-    expect(validate_session_header(s), "XeMFG 2x accepts opt-in and both paths");
-    s.multiplier = 1;
-    s.experimentalXeMfgOptIn = 0;
-    s.xemfgDllPath[0] = L'\0';
-    s.xessRuntimeDir[0] = L'\0';
-    expect(validate_session_header(s), "XeMFG 1x recovery accepts fully cleared experimental fields");
     s.backend = Backend::NativeVfg;
     s.multiplier = 0;
     s.xefgStabilityMask = static_cast<LONG>(xefg_stability_mask_bits);
@@ -106,8 +99,8 @@ void check_header()
     s.xefgStabilityMask = 0;
     expect(xefg_mask_mfg_unlock == 1u && xefg_mask_extra_pacing == 2u && xefg_stability_mask_bits == 0x7u,
         "XeFG opt-in bits 0 and 1 sit on the defined stability mask; bit 2 stays reserved");
-    expect(xefg_stability_mask_for(Backend::XeFg, 3) == 3 && xefg_stability_mask_for(Backend::NativeVfg, 3) == 0 &&
-        xefg_stability_mask_for(Backend::XeMfg, 3) == 0, "only XeFG keeps the opt-in mask");
+    expect(xefg_stability_mask_for(Backend::XeFg, 3) == 3 && xefg_stability_mask_for(Backend::NativeVfg, 3) == 0,
+        "only XeFG keeps the opt-in mask");
     s.xefgObserved = 7;
     expect(!validate_session_header(s), "reject xefgObserved 7");
     s.xefgObserved = 6;
@@ -129,23 +122,17 @@ void check_header()
     s.sharedNvofEnabled = 1;
     expect(validate_session_header(s), "accept sharedNvofEnabled 1");
     s.sharedNvofEnabled = 0;
-    s.experimentalAnrOptIn = 2;
-    expect(!validate_session_header(s), "reject experimentalAnrOptIn 2");
-    s.experimentalAnrOptIn = 0;
-    std::fill_n(s.xemfgDllPath, ARRAYSIZE(s.xemfgDllPath), L'x');
-    expect(!validate_session_header(s), "reject unterminated XeMFG path");
-    s.xemfgDllPath[519] = L'\0';
     std::fill_n(s.xessRuntimeDir, ARRAYSIZE(s.xessRuntimeDir), L'x');
     expect(!validate_session_header(s), "reject unterminated XeSS runtime path");
     s.xessRuntimeDir[519] = L'\0';
     s.xessRuntimeDir[0] = L'\0';
-    s.xemfgDllPath[0] = L'\0';
     stamp_exit_reason(s, ExitReason::Fault);
     stamp_exit_reason(s, ExitReason::UserClosed);
     expect(read_exit_reason(s) == ExitReason::Fault, "the first exit reason wins");
     std::printf("PASS vfg_session_controller: session_v5 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
-        "sessionVersion={2,3,4,99}, backend=5, dedupMode=99, liveAnchor=2, XeFG/XeMFG admission and 1x recovery, "
-        "stability bits (0x8 rejected), xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
+        "sessionVersion={2,3,4,99}, backend=5 and retired {1,2,4}, dedupMode=99, liveAnchor=2, "
+        "reserved PushFlow/ANR words, XeFG admission and 1x recovery, stability bits (0x8 rejected), "
+        "xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
 }
 
 void reject_parent_options()
@@ -159,17 +146,6 @@ void reject_parent_options()
         }
         throw std::runtime_error("parent accepted malformed launch");
     };
-    LaunchOptions opts{};
-    opts.backend = Backend::AnrExperimental;
-    opts.anrDllPath = L"unused.dll";
-    reject(opts, "VFG invalid session header");
-    opts.experimentalAnrOptIn = 1;
-    opts.anrDllPath.assign(520, L'x');
-    reject(opts, "VFG runtime path too long");
-    opts.anrDllPath.clear();
-    opts.backend = Backend::PushFlow;
-    opts.pushflowRuntimeDir.assign(520, L'x');
-    reject(opts, "VFG runtime path too long");
     LaunchOptions badDedup{};
     badDedup.dedupMode = 99;
     reject(badDedup, "VFG invalid session header");
@@ -183,30 +159,6 @@ void reject_parent_options()
     xeFgLong.backend = Backend::XeFg;
     xeFgLong.xessRuntimeDir.assign(520, L'x');
     reject(xeFgLong, "VFG runtime path too long");
-    LaunchOptions xeMfgNoOptIn{};
-    xeMfgNoOptIn.backend = Backend::XeMfg;
-    xeMfgNoOptIn.xessRuntimeDir = L"unused-xess";
-    xeMfgNoOptIn.xemfgDllPath = L"unused.dll";
-    reject(xeMfgNoOptIn, "VFG invalid session header");
-    LaunchOptions xeMfgLong{};
-    xeMfgLong.backend = Backend::XeMfg;
-    xeMfgLong.xemfgDllPath.assign(520, L'x');
-    reject(xeMfgLong, "VFG runtime path too long");
-}
-
-void runtime_contract(const fs::path& scratch)
-{
-    const auto runtime = (scratch / L"runtime with spaces").lexically_normal();
-    fs::create_directories(runtime / L"models");
-    SetEnvironmentVariableW(L"OBS_NR_PUSHFLOW_RUNTIME", runtime.c_str());
-    std::ofstream(runtime / L"onnxruntime.dll") << "discovery only";
-    std::ofstream(runtime / L"DirectML.dll") << "discovery only";
-    std::ofstream(runtime / L"models" / L"pushflow-fast.onnx") << "discovery only";
-    expect(Controller::find_pushflow_dir(PushFlowTier::Fast) == runtime.wstring(), "discover complete Fast tier");
-    expect(Controller::find_pushflow_dir(PushFlowTier::Quality) != runtime.wstring(), "wrong tier cannot satisfy runtime gate");
-    fs::remove(runtime / L"DirectML.dll");
-    expect(Controller::find_pushflow_dir(PushFlowTier::Fast) != runtime.wstring(), "incomplete PushFlow runtime not admitted");
-    fs::remove_all(runtime);
 }
 
 void runtime_version_order(const fs::path& scratch)
@@ -245,32 +197,30 @@ void fallback_live_settings_survive(const fs::path& exe, const fs::path& scratch
     SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", exe.c_str());
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", (scratch / L"live-settings.log").c_str());
     LaunchOptions opts{};
-    opts.backend = Backend::PushFlow;
+    opts.backend = Backend::XeFg;
     opts.multiplier = 2;
-    opts.experimentalXeMfgOptIn = 1;
     opts.xefgStabilityMask = 3;
     opts.sharedNvofEnabled = 1;
     opts.xessRuntimeDir = L"unused-xess";
-    opts.xemfgDllPath = L"unused.dll";
     Controller ctrl(opts);
     ctrl.set_dedup_mode(5);
     ctrl.set_live_anchor(1);
     ctrl.set_dedup_mode(99); // invalid live input must not perturb the session
     const auto applied = ctrl.live_settings();
-    expect(applied.dedupMode == 5 && applied.liveAnchor == 1 && applied.experimentalXeMfgOptIn == 1 &&
-        applied.xefgStabilityMask == 0 && applied.sharedNvofEnabled == 1 &&
-        std::wstring(applied.xessRuntimeDir) == L"unused-xess" && std::wstring(applied.xemfgDllPath) == L"unused.dll",
-        "live setters publish the XeFG/XeMFG launch contract to the running session (non-XeFG mask forced to 0)");
+    expect(applied.dedupMode == 5 && applied.liveAnchor == 1 &&
+        applied.xefgStabilityMask == 3 && applied.sharedNvofEnabled == 1 &&
+        std::wstring(applied.xessRuntimeDir) == L"unused-xess",
+        "live setters publish the XeFG launch contract to the running session");
     expect(ctrl.begin_async_fallback_relaunch(true), "simulated fallback relaunch begins");
     expect(ctrl.await_async_fallback_relaunch(8000), "simulated fallback relaunch settles");
     expect(ctrl.poll_async_fallback_relaunch() == RelaunchState::Ready, "simulated fallback relaunch reaches Ready");
     const auto recovered = ctrl.live_settings();
-    expect(recovered.dedupMode == 5 && recovered.liveAnchor == 1 && recovered.experimentalXeMfgOptIn == 1 &&
-        recovered.xefgStabilityMask == 0 && recovered.sharedNvofEnabled == 1 &&
-        std::wstring(recovered.xessRuntimeDir) == L"unused-xess" && std::wstring(recovered.xemfgDllPath) == L"unused.dll",
-        "dedupMode, liveAnchor, and the XeFG/XeMFG launch contract survive the fallback relaunch");
-    std::printf("PASS vfg_session_controller: live_settings_survive_fallback dedup=5 anchor=1 xemfg_optin=1 "
-        "stability=0(forced) shared_nvof=1 (invalid dedup=99 ignored)\n");
+    expect(recovered.dedupMode == 5 && recovered.liveAnchor == 1 &&
+        recovered.xefgStabilityMask == 3 && recovered.sharedNvofEnabled == 1 &&
+        std::wstring(recovered.xessRuntimeDir).empty(),
+        "dedupMode and liveAnchor survive the fallback relaunch; a 1x XeFG recovery clears the runtime path");
+    std::printf("PASS vfg_session_controller: live_settings_survive_fallback dedup=5 anchor=1 "
+        "stability=3 shared_nvof=1 runtime_cleared_by_1x (invalid dedup=99 ignored)\n");
     ctrl.stop(true);
     expect(ctrl.await_exit_cleanup(2000), "fallback live settings cleanup");
     fs::remove_all(localApp);
@@ -348,7 +298,7 @@ void malformed_child(const fs::path& exe, const fs::path& log)
         text.find("event=initialized ") == std::string::npos, "malformed child rejects before backend init");
 }
 
-void cancel_io_ex_and_marker_fallback_contract(const fs::path& exe, const fs::path& scratch)
+void cancel_io_contract(const fs::path& scratch)
 {
     const std::string bigPayload(262144, 'X');
 
@@ -508,279 +458,8 @@ void cancel_io_ex_and_marker_fallback_contract(const fs::path& exe, const fs::pa
             "repeated diagnostic write_event_bounded calls must not leak OS handles");
     }
 
-    const auto localApp = scratch / L"ctrl-localapp";
-    const auto marks = localApp / L"obs-nr-native-filter";
-    fs::remove_all(localApp);
-    fs::create_directories(marks);
-    SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", exe.c_str());
-    {
-        // Unset LOCALAPPDATA so PushFlow Controller observer deterministically fails marker cleanup
-        // and invokes detail::write_event_bounded(s->logPath, diag, 150) on stop(true).
-        SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
-        const auto diagLog = scratch / L"ctrl-controller-stall.log";
-        fs::remove(diagLog);
-        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", diagLog.c_str());
-        const auto stallName = LR"(Local\obs-nr-diag-stall-)" + std::to_wstring(GetCurrentProcessId());
-        const auto reapName = LR"(Local\obs-nr-diag-reap-)" + std::to_wstring(GetCurrentProcessId());
-        const Handle stallEv{CreateEventW(nullptr, TRUE, FALSE, stallName.c_str())};
-        const Handle reapEv{CreateEventW(nullptr, TRUE, FALSE, reapName.c_str())};
-        expect(stallEv.value && reapEv.value, "create 1d controller diag stall events");
-        struct EnvClear {
-            HANDLE ev{};
-            ~EnvClear()
-            {
-                if (ev) SetEvent(ev);
-                SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_STALL_EVENT", nullptr);
-                SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_REAPED_EVENT", nullptr);
-            }
-        } envClear{stallEv.value};
-        SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_STALL_EVENT", stallName.c_str());
-        SetEnvironmentVariableW(L"OBS_NR_TEST_DIAG_REAPED_EVENT", reapName.c_str());
-
-        const auto t0 = clock_ns();
-        {
-            LaunchOptions opts{};
-            opts.backend = Backend::PushFlow;
-            opts.multiplier = 2;
-            auto ctrl = std::make_unique<Controller>(opts);
-            ctrl->stop(true);
-            expect(ctrl->await_exit_cleanup(1800), "1d: await_exit_cleanup must remain bounded while diag open/write stalls");
-            const auto tDestroy0 = clock_ns();
-            ctrl.reset();
-            const auto destroyMs = (clock_ns() - tDestroy0) / 1'000'000ULL;
-            expect(destroyMs < 600, "1d: Controller destruction must not block on stalled diag open/write");
-        }
-        expect(WaitForSingleObject(reapEv.value, 20) == WAIT_TIMEOUT,
-            "1d: observer diagnostic TP_WORK state stays retained while stalled");
-        SetEnvironmentVariableW(L"LOCALAPPDATA", localApp.c_str());
-        {
-            const auto tReopen0 = clock_ns();
-            LaunchOptions reopenOpts{};
-            reopenOpts.backend = Backend::PushFlow;
-            reopenOpts.multiplier = 2;
-            Controller reopenCtrl(reopenOpts);
-            const auto reopenMs = (clock_ns() - tReopen0) / 1'000'000ULL;
-            expect(reopenMs < 600, "1d: new preview Controller launch must remain bounded while prior diag write is stalled");
-            reopenCtrl.stop(true);
-            expect(reopenCtrl.await_exit_cleanup(1500), "1d: reopen cleanup");
-        }
-        SetEvent(stallEv.value);
-        expect(WaitForSingleObject(reapEv.value, 2000) == WAIT_OBJECT_0,
-            "1d: observer diag TP_WORK must finish and release module/state once stall clears");
-        const auto diagText = [&] { std::ifstream s(diagLog); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(diagText.find("event=pushflow_marker_cleanup_failed") != std::string::npos,
-            "1d: deferred observer diag write completed cleanly to log after stall cleared");
-        const auto totalMs = (clock_ns() - t0) / 1'000'000ULL;
-        expect(totalMs < 10000, "1d total bounded");
-    }
-    SetEnvironmentVariableW(L"LOCALAPPDATA", localApp.c_str());
-
-    // Kernel-object cross-host token isolation check:
-    // While another host holds Local\obs-nr-pf-tok-<extTok>, our Controller MUST preserve its starting marker;
-    // once that external mutex closes (host died), the next Controller MUST treat it as a crash marker and consume it.
-    {
-        constexpr uint64_t extTok = 0x0000FEDCBA987654ULL;
-        const auto extMarker = marks / nr::fg::vfg::starting_marker_filename(extTok);
-        const auto extMutexName = nr::fg::vfg::marker_mutex_name(extTok);
-        const auto xlog = scratch / L"ctrl-xhost.log";
-        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", xlog.c_str());
-        {
-            Handle extLock{CreateMutexW(nullptr, FALSE, extMutexName.c_str())};
-            expect(extLock.value != nullptr, "create simulated external host mutex");
-            std::ofstream(extMarker) << "pushflow_start_or_teardown\n";
-            fs::remove(xlog);
-            LaunchOptions opts{};
-            opts.backend = Backend::PushFlow;
-            opts.multiplier = 2;
-            Controller ctrl(opts);
-            expect(fs::exists(extMarker), "live external host starting marker must NOT be deleted by Controller");
-            const auto logTxt = [&] { std::ifstream s(xlog); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-            expect(logTxt.find("event=pushflow_previous_crash_detected") == std::string::npos,
-                "live external host marker must NOT trigger crash degradation in our Controller");
-            ctrl.stop(true);
-            expect(ctrl.await_exit_cleanup(1500), "cleanup after live external marker check");
-        }
-        // extLock is now closed (external host exited without cleaning extMarker) -> next Controller must detect crash & consume extMarker.
-        {
-            fs::remove(xlog);
-            LaunchOptions opts{};
-            opts.backend = Backend::PushFlow;
-            opts.multiplier = 2;
-            Controller ctrl(opts);
-            expect(!fs::exists(extMarker), "dead external host starting marker must be consumed on crash detection");
-            const auto logTxt = [&] { std::ifstream s(xlog); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-            expect(logTxt.find("event=pushflow_previous_crash_detected") != std::string::npos,
-                "dead external host starting marker must trigger crash degradation");
-            ctrl.stop(true);
-            expect(ctrl.await_exit_cleanup(1500), "cleanup after dead external marker check");
-        }
-    }
-
-    // 2. Pending vs Succeeded marker status, cross-token fallback isolation, and fail-closed markers.
-    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", (scratch / L"ctrl-marker.log").c_str());
-    {
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        expect(!ctrl.user_close_marker_cleaned(), "active PushFlow cleanup status must start Pending, not Succeeded");
-        ctrl.stop(true);
-        expect(ctrl.await_exit_cleanup(1500) && ctrl.user_close_marker_cleaned(),
-            "UserClosed PushFlow settles cleanup status to Succeeded");
-    }
-    // Cross-token isolation: fallback for token 0000000000001234 must NOT remove token 0000000000005678's marker.
-    const auto tok1234 = marks / L"pushflow-starting-0000000000001234.txt";
-    const auto tok5678 = marks / L"pushflow-starting-0000000000005678.txt";
-    const auto fallback = marks / L"pushflow-user-closed.txt";
-    {
-        std::ofstream(tok1234) << "token=0000000000001234\n";
-        std::ofstream(tok5678) << "token=0000000000005678\n";
-        std::ofstream(fallback) << "token=0000000000001234\n";
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        expect(!fs::exists(tok1234) && !fs::exists(tok5678) && !fs::exists(fallback),
-            "dead unowned token 5678 triggers crash handling while token 1234 is cleared");
-        const auto ctrlText = [&] { std::ifstream s(scratch / L"ctrl-marker.log"); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(ctrlText.find("event=pushflow_previous_crash_detected") != std::string::npos,
-            "cross-token leftover starting marker must still trigger crash degradation");
-        ctrl.stop(true);
-    }
-    // Stage token=0000000000001234 fallback + locked tok1234 -> next Controller must NOT drop fallback when remove fails.
-    {
-        std::ofstream(tok1234) << "token=0000000000001234\n";
-        std::ofstream(fallback) << "token=0000000000001234\n";
-    }
-    {
-        const Handle locked{CreateFileW(tok1234.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, nullptr)};
-        expect(locked.value != INVALID_HANDLE_VALUE, "lock starting marker without FILE_SHARE_DELETE");
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        expect(fs::exists(fallback), "fallback marker must remain if starting marker removal failed");
-        ctrl.stop(true);
-    }
-    // Unlock and let next Controller consume both markers cleanly.
-    {
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        expect(!fs::exists(tok1234) && !fs::exists(fallback),
-            "next Controller consumes user-closed fallback and matching starting marker together");
-        ctrl.stop(true);
-    }
-    // Corrupt/truncated fallback must NOT clear starting marker and must degrade to 1x.
-    const auto starting = marks / L"pushflow-starting.txt";
-    {
-        std::ofstream(starting) << "real_crash_marker\n";
-        std::ofstream(fallback) << "reason=trunc";
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        expect(!fs::exists(fallback), "corrupt fallback marker is discarded");
-        const auto ctrlText = [&] { std::ifstream s(scratch / L"ctrl-marker.log"); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(ctrlText.find("event=pushflow_fallback_corrupt") != std::string::npos &&
-            ctrlText.find("event=pushflow_previous_crash_detected") != std::string::npos,
-            "corrupt fallback triggers crash degradation instead of clearing starting marker");
-        ctrl.stop(true);
-    }
-    // Locked fallback (remove failure) must degrade to 1x instead of launching 2x PushFlow with stale fallback.
-    {
-        std::ofstream(starting) << "prior_starting\n";
-        std::ofstream(fallback) << "reason=user_closed_marker_cleanup_failed\n";
-        const Handle lockedFb{CreateFileW(fallback.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, nullptr)};
-        expect(lockedFb.value != INVALID_HANDLE_VALUE, "lock fallback marker without FILE_SHARE_DELETE");
-        LaunchOptions opts{};
-        opts.backend = Backend::PushFlow;
-        opts.multiplier = 2;
-        Controller ctrl(opts);
-        const auto ctrlText = [&] { std::ifstream s(scratch / L"ctrl-marker.log"); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(ctrlText.find("event=pushflow_fallback_remove_failed") != std::string::npos &&
-            ctrlText.find("event=pushflow_previous_crash_detected") != std::string::npos,
-            "unremovable fallback marker forces 1x degradation");
-        ctrl.stop(true);
-    }
-
-    // 3. Persistent CreateMutexW failure or bounded collision exhaustion must NOT spin indefinitely or launch unprotected 2x:
-    //    must degrade explicitly to 1x original mode in bounded time with zero OS handle leak.
-    {
-        static std::atomic_int mutexCalls{0};
-        struct MutexHookGuard {
-            ~MutexHookGuard() { nr::fg::vfg::detail::set_marker_mutex_create_fn_for_test(nullptr); }
-        } hookGuard;
-
-        // 3a. Non-collision failure (nullptr + ERROR_NO_SYSTEM_RESOURCES) must break immediately on attempt 1 (no retry spin).
-        mutexCalls.store(0);
-        nr::fg::vfg::detail::set_marker_mutex_create_fn_for_test([](LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR) -> HANDLE {
-            mutexCalls.fetch_add(1, std::memory_order_relaxed);
-            SetLastError(ERROR_NO_SYSTEM_RESOURCES);
-            return nullptr;
-        });
-        const auto failLog = scratch / L"ctrl-mutex-fail.log";
-        fs::remove(failLog);
-        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", failLog.c_str());
-        {
-            const auto t0 = clock_ns();
-            LaunchOptions opts{};
-            opts.backend = Backend::PushFlow;
-            opts.multiplier = 2;
-            Controller ctrl(opts);
-            const auto ms = (clock_ns() - t0) / 1'000'000ULL;
-            expect(mutexCalls.load() == 1 && ms < 1000,
-                "3a: non-collision CreateMutexW failure must stop immediately without retry spin");
-            expect(ctrl.alive(), "3a: fallback 1x presenter launched cleanly");
-            ctrl.stop(true);
-            expect(ctrl.await_exit_cleanup(1500), "3a: controller cleanup after 1x fallback");
-        }
-        const auto failTxt = [&] { std::ifstream s(failLog); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(failTxt.find("event=pushflow_marker_lock_failed_fallback_1x") != std::string::npos &&
-            failTxt.find("event=session_started backend=pushflow") != std::string::npos &&
-            failTxt.find("mode=2x") == std::string::npos,
-            "3a: CreateMutexW failure degrades explicitly to 1x without starting unprotected 2x");
-
-        // 3b. Persistent ERROR_ALREADY_EXISTS collision must be bounded at 64 retries, close duplicate handles, and degrade to 1x.
-        mutexCalls.store(0);
-        DWORD handlesBefore = 0, handlesAfter = 0;
-        expect(GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE, "query handles before 3b");
-        nr::fg::vfg::detail::set_marker_mutex_create_fn_for_test([](LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR) -> HANDLE {
-            mutexCalls.fetch_add(1, std::memory_order_relaxed);
-            const HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            SetLastError(ERROR_ALREADY_EXISTS);
-            return h;
-        });
-        const auto collLog = scratch / L"ctrl-mutex-collision.log";
-        fs::remove(collLog);
-        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", collLog.c_str());
-        {
-            const auto t0 = clock_ns();
-            LaunchOptions opts{};
-            opts.backend = Backend::PushFlow;
-            opts.multiplier = 2;
-            Controller ctrl(opts);
-            const auto ms = (clock_ns() - t0) / 1'000'000ULL;
-            expect(mutexCalls.load() == 64 && ms < 1000,
-                "3b: ERROR_ALREADY_EXISTS retry loop must be bounded at 64 attempts");
-            expect(ctrl.alive(), "3b: fallback 1x presenter launched cleanly");
-            ctrl.stop(true);
-            expect(ctrl.await_exit_cleanup(1500), "3b: controller cleanup after collision exhaustion");
-        }
-        expect(GetProcessHandleCount(GetCurrentProcess(), &handlesAfter) != FALSE, "query handles after 3b");
-        expect(handlesAfter <= handlesBefore + 2,
-            "3b: bounded collision retries must close existing handles without leaking");
-        const auto collTxt = [&] { std::ifstream s(collLog); return std::string(std::istreambuf_iterator<char>(s), {}); }();
-        expect(collTxt.find("event=pushflow_marker_lock_failed_fallback_1x") != std::string::npos &&
-            collTxt.find("event=session_started backend=pushflow") != std::string::npos &&
-            collTxt.find("mode=2x") == std::string::npos,
-            "3b: collision exhaustion degrades explicitly to 1x without starting unprotected 2x");
-    }
-    fs::remove_all(localApp);
 }
+
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -794,14 +473,13 @@ int wmain(int argc, wchar_t** argv)
         check_header();
         SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", (scratch / L"must-not-run.exe").c_str());
         reject_parent_options();
-        runtime_contract(scratch);
         runtime_version_order(scratch);
         malformed_child(exe, log);
-        cancel_io_ex_and_marker_fallback_contract(exe, scratch);
+        cancel_io_contract(scratch);
         fallback_live_settings_survive(exe, scratch);
         xefg_stability_mask_transport(exe, scratch);
         std::puts("PASS vfg_session_controller: v5 defaults, malformed header and paths, parent and child admission, "
-            "numeric runtime order, overlapped cancel & marker fallback, live dedup/anchor/XeFG/XeMFG across fallback, "
+            "numeric runtime order, overlapped cancel contract, live dedup/anchor/XeFG across fallback, "
             "XeFG opt-in mask transport");
         return 0;
     } catch (const std::exception& e) {

@@ -77,67 +77,56 @@ int main(int argc, char** argv)
 
     using namespace nr::fg::vfg::ui;
     if (defaults.backend != backend_native_vfg || defaults.multiplier != 2 || !defaults.low_latency ||
-        defaults.xemfg_opt_in || !defaults.shared_nvof)
+        !defaults.shared_nvof)
         return fail("UI defaults");
 
-    const auto xefg = policy(Selection{backend_xefg, 4, false, false, true, false});
+    const auto xefg = policy(Selection{backend_xefg, 4, true, false});
     if (xefg.multiplier_limit != 2 || xefg.effective_multiplier != 2 || !xefg.can_launch ||
         xefg.split_compare_enabled || xefg.hud_lock_enabled || !xefg.split_reason_key ||
         !xefg.hud_lock_reason_key || !xefg.multiplier_reason_key || !xefg.low_latency_reason_key ||
         xefg.reported_low_latency != 1)
         return fail("XeFG 2x clamp, split/HUD gating, or forced low latency");
-    const auto xefg1x = policy(Selection{backend_xefg, 1, false, false, true, true});
+    const auto xefg1x = policy(Selection{backend_xefg, 1, true, true});
     if (xefg1x.effective_multiplier != 1 || xefg1x.reported_low_latency != 0)
         return fail("XeFG 1x must not report low_latency=1");
-    const auto xefgMissing = policy(Selection{backend_xefg, 2, false, false, false, true});
+    const auto xefgMissing = policy(Selection{backend_xefg, 2, false, true});
     if (xefgMissing.reported_low_latency != 0 || !xefgMissing.low_latency_reason_key)
         return fail("XeFG without the runtime reports no running low latency");
-    const auto xemfgOptOut = policy(Selection{backend_xemfg, 4, false, false, true, true});
-    if (xemfgOptOut.can_launch || xemfgOptOut.refusal != Refusal::xemfg_opt_in || !xemfgOptOut.refusal_key ||
-        xemfgOptOut.reported_low_latency != 0)
-        return fail("XeMFG opt-in refusal");
-    const auto xemfgPath = policy(Selection{backend_xemfg, 4, true, false, true, true});
-    if (xemfgPath.can_launch || xemfgPath.refusal != Refusal::xemfg_path || !xemfgPath.refusal_key)
-        return fail("XeMFG DLL path refusal");
-    const auto xemfgReady = policy(Selection{backend_xemfg, 4, true, true, true, true});
-    if (!xemfgReady.can_launch || xemfgReady.effective_multiplier != 4 || !xemfgReady.split_compare_enabled ||
-        !xemfgReady.hud_lock_enabled || xemfgReady.reported_low_latency != 0)
-        return fail("XeMFG 4x keeps split compare and HUD lock but reports no Reflex");
 
     // The 2x..6x list is a capability claim: both switches and the runtime must
     // be present, a 2x sample proves nothing above 2, and a refused 6x keeps
     // its request while the sheet reports what actually ran.
-    const auto xefgUnlockOff = policy(Selection{backend_xefg, 6, false, false, true, true, false, false});
+    const auto xefgUnlockOff = policy(Selection{backend_xefg, 6, true, true, false, false});
     if (xefgUnlockOff.multiplier_limit != 2 || xefgUnlockOff.effective_multiplier != 2 ||
         xefgUnlockOff.keep_saved_request || !xefgUnlockOff.multiplier_reason_key ||
         std::string_view(xefgUnlockOff.multiplier_reason_key) != "VFG.Status.XeFg.UnlockOff" ||
         std::string_view(xefgUnlockOff.multiplier_hint_key) != "VFG.Hint.MultiplierXeFg")
         return fail("unlock off must offer 2x only and name the unlock");
-    const auto xefgUnlocked = policy(Selection{backend_xefg, 6, false, false, true, true, true, true});
+    const auto xefgUnlocked = policy(Selection{backend_xefg, 6, true, true, true, true});
     if (xefgUnlocked.multiplier_limit != 6 || xefgUnlocked.effective_multiplier != 6 ||
         xefgUnlocked.multiplier_reason_key || !xefgUnlocked.keep_saved_request ||
         xefgUnlocked.proven_multiplier != 2 ||
         std::string_view(xefgUnlocked.multiplier_hint_key) != "VFG.Hint.MultiplierXeFgUnlocked")
         return fail("both switches plus the runtime must offer 2x..6x without claiming proof");
-    const auto xefgPacingOff = policy(Selection{backend_xefg, 6, false, false, true, true, true, false});
+    const auto xefgPacingOff = policy(Selection{backend_xefg, 6, true, true, true, false});
     if (xefgPacingOff.multiplier_limit != 2 || xefgPacingOff.keep_saved_request ||
         std::string_view(xefgPacingOff.multiplier_reason_key ? xefgPacingOff.multiplier_reason_key : "") !=
             "VFG.Status.XeFg.PacingOff")
         return fail("unlock on + pacing off must offer 2x and name the pacing reason");
-    const auto xefgNoRuntime = policy(Selection{backend_xefg, 6, false, false, false, true, true, true});
+    const auto xefgNoRuntime = policy(Selection{backend_xefg, 6, false, true, true, true});
     if (xefgNoRuntime.multiplier_limit != 2 || xefgNoRuntime.keep_saved_request)
         return fail("the unlock cannot offer 6x without the XeSS runtime");
-    const auto xefgNonXefg = policy(Selection{backend_native_vfg, 4, false, false, true, true, true, true});
+    const auto xefgNonXefg = policy(Selection{backend_native_vfg, 4, true, true, true, true});
     if (xefgNonXefg.multiplier_limit != 4 || xefgNonXefg.effective_multiplier != 4 ||
         xefgNonXefg.xefg_toggles_visible || xefgNonXefg.proven_multiplier != 4)
         return fail("XeFG switches must not change another backend");
-    const auto proven4 = policy(Selection{backend_xefg, 4, false, false, true, true, true, true, Telemetry{4, 4, 4, 0}});
+    const auto proven4 = policy(Selection{backend_xefg, 4, true, true, true, true, Telemetry{4, 4, 4, 0}});
     if (proven4.multiplier_limit != 6 || proven4.proven_multiplier != 4 || proven4.effective_multiplier != 4)
         return fail("a 4x run leaves 6x offered but unproven");
-    const auto proven2 = policy(Selection{backend_xefg, 2, false, false, true, true, true, true, Telemetry{2, 2, 2, 0}});
+    const auto proven2 = policy(Selection{backend_xefg, 2, true, true, true, true, Telemetry{2, 2, 2, 0}});
     if (proven2.proven_multiplier != 2)
         return fail("a 2x run proves nothing above 2");
-    const auto failed6 = policy(Selection{backend_xefg, 6, false, false, true, true, true, true,
+    const auto failed6 = policy(Selection{backend_xefg, 6, true, true, true, true,
         Telemetry{6, 2, 2, 1}});
     if (failed6.multiplier_limit != 6 || failed6.proven_multiplier != 2 || failed6.requested_multiplier != 6 ||
         !failed6.keep_saved_request ||
@@ -165,16 +154,13 @@ int main(int argc, char** argv)
         if (!en.contains(key) || value.empty())
             return fail(key.c_str());
     }
-    for (const char* key : {"VFG.Backend.XeFg", "VFG.Backend.XeMfg", "VFG.XeMfg.OptIn", "VFG.XeMfg.DllPath",
-             "VFG.XeMfg.Warning", "VFG.SharedNvof", "VFG.SharedNvof.Status", "VFG.SharedNvof.FromNr",
+    for (const char* key : {"VFG.Backend.XeFg", "VFG.SharedNvof", "VFG.SharedNvof.Status", "VFG.SharedNvof.FromNr",
              "VFG.SharedNvof.LocalFallback", "VFG.SharedNvof.Unavailable", "VFG.SharedNvof.Pending",
              "VFG.XessRuntimeInfo", "VFG.Status.XeFg.Ready", "VFG.Status.XeFg.RuntimeMissing",
-             "VFG.Status.XeMfg.OptInRequired", "VFG.Status.XeMfg.Select", "VFG.Status.XeMfg.Missing",
-             "VFG.Status.XeMfg.InvalidPath",
-             "VFG.Status.XeMfg.Ready", "VFG.Status.SplitCompareXeFg", "VFG.Status.HudLockXeFg",
+             "VFG.Status.SplitCompareXeFg", "VFG.Status.HudLockXeFg",
              "VFG.Status.MultiplierCapped", "VFG.Status.LowLatencyForced", "VFG.Status.NextOpen",
              "VFG.Status.PreviewOpen", "VFG.Status.Refused", "VFG.Status.Requested", "VFG.Status.FallbackNote",
-             "VFG.Status.NoPresenterAbove1x", "VFG.Hint.MultiplierXeFg", "VFG.Hint.LowLatencyXeFg",
+             "VFG.Hint.MultiplierXeFg", "VFG.Hint.LowLatencyXeFg",
              "VFG.Status.XeFg.UnlockOff", "VFG.Status.XeFg.PacingOff", "VFG.Status.XeFg.ExtFailed",
              "VFG.Hint.MultiplierXeFgUnlocked", "VFG.Hint.MultiplierXeFgPacingOff",
              "VFG.Hint.MultiplierXeFgRuntimeMissing", "VFG.Status.Configured", "VFG.Status.ProviderReported",
@@ -183,8 +169,7 @@ int main(int argc, char** argv)
         if (!en.contains(key) || !ko.contains(key)) return fail(key);
     }
     // The XeFG backend label is reviewed prose; only its presence is a contract.
-    if (en.at("VFG.Backend.XeMfg") != "XeMFG (3x/4x Opt-in)" ||
-        en.at("VFG.SharedNvof.FromNr") != "Shared from NR (OFA 0 local)" ||
+    if (en.at("VFG.SharedNvof.FromNr") != "Shared from NR (OFA 0 local)" ||
         en.at("VFG.SharedNvof.LocalFallback") != "Local NVOF fallback" ||
         !contains(en.at("VFG.SharedNvof.Unavailable"), "Unavailable") ||
         !contains(en.at("VFG.Status.LowLatencyForced"), "forced"))
@@ -210,9 +195,9 @@ int main(int argc, char** argv)
     const auto extFailure = multiplier_telemetry_text(Telemetry{6, 2, 2, 1}, locale_text);
     if (!contains(extFailure, en.at("VFG.Status.XeFg.ExtFailed")))
         return fail("a refused run must name the extension failure");
-    const auto pacingFailure = policy(Selection{backend_xefg, 6, false, false, true, true, true, false,
+    const auto pacingFailure = policy(Selection{backend_xefg, 6, true, true, true, false,
         Telemetry{6, 2, 2, 1}});
-    const auto extFailurePolicy = policy(Selection{backend_xefg, 6, false, false, true, true, true, true,
+    const auto extFailurePolicy = policy(Selection{backend_xefg, 6, true, true, true, true,
         Telemetry{6, 2, 2, 1}});
     if (!pacingFailure.multiplier_reason_key || !extFailurePolicy.multiplier_reason_key ||
         std::string_view(pacingFailure.multiplier_reason_key) == extFailurePolicy.multiplier_reason_key)

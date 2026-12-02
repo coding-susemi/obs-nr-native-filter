@@ -35,13 +35,12 @@ inline std::string wide_to_utf8(const wchar_t* s)
 // The OBS property sheet and its contract tests share one pure UI policy. The
 // backend numbers mirror Backend in fg_vfg_session.h; fg_tap.cpp proves that
 // mapping with static_assert so the UI can never silently target another
-// backend when the enum moves.
+// backend when the enum moves. NativeVfg=0 and XeFg=3 are the only selectable
+// values; a persisted 1/2/4 from a retired backend is normalized to Native at
+// the settings boundary before it reaches this policy.
 namespace ui {
 inline constexpr uint32_t backend_native_vfg = 0;
-inline constexpr uint32_t backend_pushflow = 1;
-inline constexpr uint32_t backend_anr = 2;
 inline constexpr uint32_t backend_xefg = 3;
-inline constexpr uint32_t backend_xemfg = 4;
 inline constexpr uint32_t multiplier_min = 2;
 inline constexpr uint32_t multiplier_max = 4;
 // XeFG's unlocked ceiling. session.max_multiplier stays 4; the 6 ceiling lives
@@ -52,7 +51,6 @@ struct Defaults {
     uint32_t backend = backend_native_vfg;
     uint32_t multiplier = multiplier_min;
     bool low_latency = true;
-    bool xemfg_opt_in = false;
     bool shared_nvof = true;
 };
 inline constexpr Defaults defaults{};
@@ -72,8 +70,6 @@ struct Telemetry {
 struct Selection {
     uint32_t backend = backend_native_vfg;
     uint32_t requested_multiplier = multiplier_min;
-    bool xemfg_opt_in = false;
-    bool xemfg_path = false;
     bool xess_runtime = false;
     bool low_latency = true;
     bool xefg_unlock = false;
@@ -81,23 +77,19 @@ struct Selection {
     Telemetry xefg_telemetry{};
 };
 
-enum class Refusal : uint32_t { none = 0, xemfg_opt_in, xemfg_path };
-
 struct Policy {
     uint32_t multiplier_limit = multiplier_max;
     uint32_t effective_multiplier = multiplier_min;
     bool can_launch = true;
     bool split_compare_enabled = true;
     bool hud_lock_enabled = true;
-    bool xemfg_opt_in_visible = false;
-    bool xemfg_path_visible = false;
     // Property-sheet gates. Each flag follows the code that actually consumes
     // the value so a control whose consumer never runs on the selected backend
     // is hidden instead of silently doing nothing.
     bool quality_visible = true;        // native_vfg.cpp is the only session.quality reader
     bool low_latency_visible = true;    // Reflex gets a device only for NativeVfg
     bool shared_nvof_visible = false;   // no presenter reads session.sharedNvofEnabled
-    bool xess_runtime_visible = false;  // the XeSS runtime row only applies to XeFG/XeMFG
+    bool xess_runtime_visible = false;  // the XeSS runtime row only applies to XeFG
     bool xefg_toggles_visible = false;  // the two opt-in rows only exist for XeFG
     bool xefg_unlock = false;
     bool xefg_pacing = false;
@@ -108,14 +100,12 @@ struct Policy {
     uint32_t requested_multiplier = multiplier_min;
     uint32_t proven_multiplier = multiplier_max;
     Telemetry xefg_telemetry{};
-    Refusal refusal = Refusal::none;
     uint32_t reported_low_latency = 0;
     const char* multiplier_hint_key = "VFG.Hint.Multiplier";
     const char* multiplier_reason_key = nullptr;
     const char* split_reason_key = nullptr;
     const char* hud_lock_reason_key = nullptr;
     const char* low_latency_reason_key = nullptr;
-    const char* refusal_key = nullptr;
 };
 
 inline uint32_t clamp_multiplier(uint32_t requested, uint32_t limit) noexcept
@@ -143,15 +133,12 @@ inline const char* xefg_refusal_key(uint32_t refusal) noexcept
 inline Policy policy(const Selection& selection) noexcept
 {
     Policy result;
-    result.xemfg_opt_in_visible = selection.backend == backend_xemfg;
-    result.xemfg_path_visible = result.xemfg_opt_in_visible && selection.xemfg_opt_in;
     result.xefg_toggles_visible = selection.backend == backend_xefg;
     result.xefg_unlock = selection.xefg_unlock;
     result.xefg_pacing = selection.xefg_pacing;
     result.xefg_telemetry = selection.xefg_telemetry;
     result.requested_multiplier = selection.requested_multiplier ? selection.requested_multiplier : multiplier_min;
-    switch (selection.backend) {
-    case backend_xefg: {
+    if (selection.backend == backend_xefg) {
         // The official 2x presenter owns a proxy swapchain: no post-compose
         // HUD lock, no split compare, and no UI value can disable XeLL sleep.
         // 2x..6x is offered only while the unlock, the pacing switch and the
@@ -190,35 +177,8 @@ inline Policy policy(const Selection& selection) noexcept
         // FPS overlay.
         result.quality_visible = false;
         result.xess_runtime_visible = true;
-        break;
-    }
-    case backend_xemfg:
-        if (!selection.xemfg_opt_in) {
-            result.refusal = Refusal::xemfg_opt_in;
-            result.refusal_key = "VFG.Status.XeMfg.OptInRequired";
-        } else if (!selection.xemfg_path) {
-            result.refusal = Refusal::xemfg_path;
-            result.refusal_key = "VFG.Status.XeMfg.Select";
-        }
-        // XeMfgBackend takes quality from its own provider and uses no Reflex.
-        result.quality_visible = false;
-        result.low_latency_visible = false;
-        result.xess_runtime_visible = true;
-        break;
-    case backend_pushflow:
-    case backend_anr:
-        // Both providers ignore session.quality, and ReflexContext is built
-        // with a null device for every backend except NativeVfg.
-        result.quality_visible = false;
-        result.low_latency_visible = false;
-        break;
-    case backend_native_vfg:
-        break;
-    default:
-        break;
     }
     result.effective_multiplier = clamp_multiplier(selection.requested_multiplier, result.multiplier_limit);
-    result.can_launch = result.refusal == Refusal::none;
     if (selection.backend != backend_xefg)
         result.proven_multiplier = result.multiplier_limit;
     if (selection.backend == backend_xefg) {
@@ -239,10 +199,7 @@ inline Policy policy(const Selection& selection) noexcept
 inline const char* backend_key(uint32_t backend) noexcept
 {
     switch (backend) {
-    case backend_pushflow: return "VFG.Backend.PushFlow";
-    case backend_anr: return "VFG.Backend.ANR";
     case backend_xefg: return "VFG.Backend.XeFg";
-    case backend_xemfg: return "VFG.Backend.XeMfg";
     case backend_native_vfg:
     default: return "VFG.Backend.Native";
     }
