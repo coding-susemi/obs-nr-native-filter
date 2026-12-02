@@ -4,9 +4,17 @@
 #include <dxgi1_5.h>
 #include <intrin.h>
 #include "vfg_content_compare_shader.h"
+#include "vfg_flip_scale_vs.h"
+#include "vfg_flip_scale_ps.h"
 
 namespace nr::fg::vfg {
 namespace {
+bool flip_legacy_requested() noexcept
+{
+    wchar_t setting[2]{};
+    return GetEnvironmentVariableW(L"OBS_NR_VFG_FLIP_LEGACY", setting, ARRAYSIZE(setting)) == 1 && setting[0] == L'1';
+}
+
 D3D12_HEAP_PROPERTIES gpu_heap(D3D12_HEAP_TYPE type = D3D12_HEAP_TYPE_DEFAULT)
 {
     D3D12_HEAP_PROPERTIES p{};
@@ -88,6 +96,23 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
         swap.BufferCount = 3;
         swap.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swap.Scaling = DXGI_SCALING_STRETCH;
+        if (!flip_legacy_requested() && window) {
+            MONITORINFOEXW monitor{};
+            monitor.cbSize = sizeof(monitor);
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            RECT client{};
+            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) &&
+                EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+                mode.dmPelsWidth && mode.dmPelsHeight &&
+                GetClientRect(window, &client) &&
+                static_cast<DWORD>(client.right - client.left) == mode.dmPelsWidth &&
+                static_cast<DWORD>(client.bottom - client.top) == mode.dmPelsHeight) {
+                swap.Width = flipWidth_ = mode.dmPelsWidth;
+                swap.Height = flipHeight_ = mode.dmPelsHeight;
+                swap.Scaling = DXGI_SCALING_NONE;
+            }
+        }
         swap.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
         ComPtr<IDXGISwapChain1> base;
         check(factory_->CreateSwapChainForHwnd(drawQueue.Get(), window, &swap, nullptr, nullptr, &base), "flip swapchain");
@@ -102,6 +127,11 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     desc_.Width = s.width; desc_.Height = s.height;
     desc_.DepthOrArraySize = desc_.MipLevels = 1;
     desc_.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc_.SampleDesc.Count = 1;
+    if (flipWidth_ && (flipWidth_ != s.width || flipHeight_ != s.height)) {
+        DXGI_SWAP_CHAIN_DESC1 matched{};
+        check(swap_->GetDesc1(&matched), "flip swapchain descriptor");
+        init_flip_scale(matched.BufferCount);
+    }
     const auto heap = gpu_heap();
     for (auto& t : input)
         check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc_,
@@ -572,13 +602,99 @@ void Gpu::record_present_copy(ID3D12GraphicsCommandList* cmd, const PresentCopy&
     cmd->ResourceBarrier(2, b);
 }
 
+void Gpu::init_flip_scale(UINT count)
+{
+    const auto heap = gpu_heap(D3D12_HEAP_TYPE_DEFAULT);
+    check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc_, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(&flipIntermediate_)), "flip scaling intermediate");
+    const D3D12_DESCRIPTOR_HEAP_DESC srv{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    const D3D12_DESCRIPTOR_HEAP_DESC rtv{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    check(device_->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&flipSrv_)), "flip scaling SRV heap");
+    check(device_->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&flipRtv_)), "flip scaling RTV heap");
+    device_->CreateShaderResourceView(flipIntermediate_.Get(), nullptr, flipSrv_->GetCPUDescriptorHandleForHeapStart());
+    auto rtvHandle = flipRtv_->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<ID3D12Resource> buffer;
+        check(swap_->GetBuffer(i, IID_PPV_ARGS(&buffer)), "flip scaling backbuffer");
+        device_->CreateRenderTargetView(buffer.Get(), nullptr, rtvHandle);
+        rtvHandle.ptr += device_->GetDescriptorHandleIncrementSize(rtv.Type);
+    }
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable = {1, &range};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const D3D12_ROOT_SIGNATURE_DESC signature{1, &parameter, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> bytes;
+    check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, nullptr),
+        "flip scaling root signature");
+    check(device_->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+        IID_PPV_ARGS(&flipRoot_)), "flip scaling root object");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = flipRoot_.Get();
+    pipeline.VS = {vfg_flip_scale_vs, sizeof(vfg_flip_scale_vs)};
+    pipeline.PS = {vfg_flip_scale_ps, sizeof(vfg_flip_scale_ps)};
+    pipeline.BlendState.RenderTarget[0] = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+    pipeline.SampleMask = UINT_MAX;
+    pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pipeline.RasterizerState.DepthClipEnable = TRUE;
+    pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pipeline.NumRenderTargets = 1;
+    pipeline.RTVFormats[0] = desc_.Format;
+    pipeline.SampleDesc.Count = 1;
+    check(device_->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&flipPipeline_)), "flip scaling pipeline");
+}
+
+void Gpu::record_flip_scale(ID3D12GraphicsCommandList* cmd, ID3D12Resource* buffer, UINT index)
+{
+    D3D12_RESOURCE_BARRIER b[]{
+        transition(buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        transition(flipIntermediate_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+    };
+    cmd->ResourceBarrier(2, b);
+    auto rtv = flipRtv_->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += size_t{index} * device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(flipWidth_), static_cast<float>(flipHeight_), 0, 1};
+    const D3D12_RECT rect{0, 0, static_cast<LONG>(flipWidth_), static_cast<LONG>(flipHeight_)};
+    cmd->RSSetViewports(1, &viewport);
+    cmd->RSSetScissorRects(1, &rect);
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cmd->SetGraphicsRootSignature(flipRoot_.Get());
+    cmd->SetPipelineState(flipPipeline_.Get());
+    ID3D12DescriptorHeap* heaps[]{flipSrv_.Get()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootDescriptorTable(0, flipSrv_->GetGPUDescriptorHandleForHeapStart());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->DrawInstanced(3, 1, 0, 0);
+    for (auto& barrier : b) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    cmd->ResourceBarrier(2, b);
+}
+
 UINT Gpu::present_ready(ID3D12Resource* source, bool synthetic, int beforeIndex, uint32_t splitPercent, bool splitSwap)
 {
     if (!swap_) throw ipc::Error(ipc::Status::ProtocolError, E_UNEXPECTED, "swapchain-less Gpu cannot present");
     latencyReady_ = false;
     ComPtr<ID3D12Resource> dst;
-    check(swap_->GetBuffer(swap_->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&dst)), "back buffer");
-    record_present_copy(ring_[ringIdx_].list.Get(), {source, dst.Get(), beforeIndex, splitPercent, splitSwap});
+    const UINT bufferIndex = swap_->GetCurrentBackBufferIndex();
+    check(swap_->GetBuffer(bufferIndex, IID_PPV_ARGS(&dst)), "back buffer");
+    auto* list = ring_[ringIdx_].list.Get();
+    if (flipIntermediate_) {
+        record_present_copy(list, {source, flipIntermediate_.Get(), beforeIndex, splitPercent, splitSwap});
+        record_flip_scale(list, dst.Get(), bufferIndex);
+    } else {
+        record_present_copy(list, {source, dst.Get(), beforeIndex, splitPercent, splitSwap});
+    }
     const auto submitted = finish(false);
     if (!synthetic) {
         for (unsigned i = 0; i < input.size(); ++i)

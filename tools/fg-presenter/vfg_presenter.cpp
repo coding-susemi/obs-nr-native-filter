@@ -335,6 +335,17 @@ void frames(Feed& f)
     if (splitRequested && !split) fprintf(f.log, "event=xefg_split_compare_unsupported requested=1\n");
     f.split.reset(split);
     Gpu gpu(f.view, f.window, mult, !xeFgOwnsPresent);
+    if (auto* swap = gpu.swapchain()) {
+        DXGI_SWAP_CHAIN_DESC1 descriptor{};
+        if (SUCCEEDED(swap->GetDesc1(&descriptor))) {
+            RECT client{};
+            GetClientRect(f.window, &client);
+            fprintf(f.log, "event=swapchain_mode width=%u height=%u input=%ux%u client=%ldx%ld scaling=%u buffer_count=%u flags=0x%X\n",
+                descriptor.Width, descriptor.Height, f.view.width, f.view.height,
+                client.right - client.left, client.bottom - client.top,
+                static_cast<unsigned>(descriptor.Scaling), descriptor.BufferCount, descriptor.Flags);
+        }
+    }
     ReflexContext reflex(f.view.backend == Backend::NativeVfg ? gpu.d3d_device() : nullptr,
         f.view.backend == Backend::NativeVfg ? gpu.drawQueue.Get() : nullptr, f.log);
     LONG lastReflex = -1;
@@ -1209,8 +1220,8 @@ int wmain(int argc, wchar_t** argv)
     while (state(*view) == 0 && WaitForSingleObject(parent.h, 0) == WAIT_TIMEOUT) Sleep(2);
     if (state(*view) < 0) return 0;
 
-    if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
-        // Ignore if already set
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        (void)SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     MonitorPick target{};
 #ifdef OBS_NR_VFG_QA_ACTION
@@ -1368,6 +1379,7 @@ int wmain(int argc, wchar_t** argv)
         return 2;
     }
     std::thread worker([&] {
+        (void)SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         try {
             while (!feed.stopped()) {
                 const auto current = state(*view);

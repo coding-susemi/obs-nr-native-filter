@@ -41,6 +41,7 @@ set(VFG_PRESENTER_SOURCES
 function(nr_fg_presenter name)
   add_executable(${name} ${VFG_PRESENTER_SOURCES})
   target_sources(${name} PRIVATE "${VFG_CONTENT_HEADER}"
+    ${VFG_FLIP_SCALE_HEADERS}
     "${PUSHFLOW_PACK_HEADER}" "${PUSHFLOW_UNPACK_HEADER}" "${PUSHFLOW_RECONSTRUCT_HEADER}")
   target_sources(${name} PRIVATE ${ANR_BACKEND_SOURCES})
   add_dependencies(${name} vfg_presenter_shaders nr_guides_shaders)
@@ -81,6 +82,15 @@ foreach(STAGE vs ps)
     DEPENDS "${ANR_BGRA_SHADER}" VERBATIM)
   list(APPEND ANR_BGRA_HEADERS "${BGRA_HEADER}")
 endforeach()
+set(VFG_FLIP_SCALE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter/vfg_flip_scale.hlsl")
+foreach(STAGE vs ps)
+  set(FLIP_HEADER "${CMAKE_CURRENT_BINARY_DIR}/vfg_flip_scale_${STAGE}.h")
+  add_custom_command(OUTPUT "${FLIP_HEADER}"
+    COMMAND "${NR_FXC}" /nologo /WX /Ges /T "${STAGE}_5_0" /E "${STAGE}_main" /Fh "${FLIP_HEADER}"
+      /Vn "vfg_flip_scale_${STAGE}" "${VFG_FLIP_SCALE_SHADER}"
+    DEPENDS "${VFG_FLIP_SCALE_SHADER}" VERBATIM)
+  list(APPEND VFG_FLIP_SCALE_HEADERS "${FLIP_HEADER}")
+endforeach()
 add_custom_command(OUTPUT "${VFG_CONTENT_HEADER}"
   COMMAND "${NR_FXC}" /nologo /WX /Ges /T cs_5_0 /E main /Fh "${VFG_CONTENT_HEADER}"
     /Vn vfg_content_shader "${VFG_CONTENT_SHADER}"
@@ -111,6 +121,7 @@ add_custom_command(OUTPUT "${SHARED_FLOW_SCALE_HEADER}"
   DEPENDS "${SHARED_FLOW_SCALE_SHADER}" VERBATIM)
 add_custom_target(vfg_presenter_shaders DEPENDS
   ${ANR_BGRA_HEADERS}
+  ${VFG_FLIP_SCALE_HEADERS}
   "${VFG_CONTENT_HEADER}" "${VFG_SHOT_HEADER}" "${PUSHFLOW_PACK_HEADER}"
   "${PUSHFLOW_UNPACK_HEADER}" "${PUSHFLOW_RECONSTRUCT_HEADER}"
   "${SHARED_FLOW_SCALE_HEADER}"

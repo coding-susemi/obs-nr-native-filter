@@ -68,6 +68,13 @@ class Gpu final {
     bool allowTearing_{};
     DWORD waitMs_{5000};
     D3D12_RESOURCE_DESC desc_{};
+    UINT flipWidth_{}, flipHeight_{};
+    ComPtr<ID3D12Resource> flipIntermediate_;
+    ComPtr<ID3D12DescriptorHeap> flipSrv_, flipRtv_;
+    ComPtr<ID3D12RootSignature> flipRoot_;
+    ComPtr<ID3D12PipelineState> flipPipeline_;
+    void init_flip_scale(UINT count);
+    void record_flip_scale(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT index);
     ComPtr<ID3D12Resource> hudUpload_;
     ComPtr<ID3D12Resource> dividerUpload_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT dividerFp_{};
