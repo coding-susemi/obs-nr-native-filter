@@ -27,7 +27,7 @@ param(
     [string]$StateDir = ''
 )
 $ErrorActionPreference = 'Stop'
-$Version = '0.3.2'
+$Version = '0.3.3'
 $RuntimeRel = 'bin\64bit\nvngx_dlssnr.dll'
 function Get-AllowedRuntimeShas {
     return @{
