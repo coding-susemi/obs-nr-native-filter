@@ -232,7 +232,7 @@ struct PendingPair {
     std::optional<FgPairTicket> ticket{};
     unsigned nextSub{1}, shotParity{};
     bool repeat{}, updateHud{true}, resetHud{}, discontinuity{};
-    // Split repeats own a presentation slot, never the unique-content anchor.
+    // Repeats own a presentation slot, never the unique-content anchor.
     const ContentFrame& anchor() const { return repeat ? prevFrame : currFrame; }
     uint64_t due() const {
         return ticket && nextSub <= ticket->lastSubmittedSub ? plan.target(nextSub) : plan.originalNs;
@@ -526,7 +526,7 @@ void frames(Feed& f)
     AdaptiveMultiplierGate multiplierGate;
     uint64_t previousRepairedPtsNs{}, uniqueOrdinal{}, lastChangedNs{}, previousObsTick{};
     int64_t transportNs = TransportIntervalEstimator::kDefaultNs;
-    bool staticHold = false, wasRepairing = false, wasAdaptive = false, backendFault = false;
+    bool staticHold = false, menuHold = false, wasRepairing = false, wasAdaptive = false, backendFault = false;
     bool hudEnabled = false, hudReset = true;
     uint64_t hudEpoch = 0;
     bool hudUnsupportedLogged = false;
@@ -630,7 +630,7 @@ void frames(Feed& f)
         cadence.reset(); repair.reset(); rate.reset(); liveClock.reset(); halfRate = {};
         transport.reset(); previousObsTick = 0;
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
-        sawRepeat = staticHold = false;
+        sawRepeat = staticHold = menuHold = false;
         validSharedChain = false;
     };
     const auto recover_late = [&](uint64_t overdueNs) {
@@ -814,8 +814,8 @@ void frames(Feed& f)
     const auto admit = [&](bool canQueue) {
         const auto b = incoming->copy.frame;
         const auto index = incoming->index;
-        const auto continuous = incoming->continuous;
-        const auto anchor = queue.empty() ? history.anchor() : std::optional{queue.back().anchor()};
+        auto continuous = incoming->continuous;
+        auto anchor = queue.empty() ? history.anchor() : std::optional{queue.back().anchor()};
         auto telemetry = incoming->telemetry;
         telemetry.hudLock &= hudEnabled;
         const bool adaptive = telemetry.adaptiveFg, repairing = telemetry.pacingRepair;
@@ -823,9 +823,9 @@ void frames(Feed& f)
         const auto mode = incoming->mode;
         uint64_t comparedNs{}, compareWorkNs{};
         uint32_t shotParity = 0;
-        const auto record_input = [&](const char* comparison = "content_changed") {
+        const auto record_input = [&, comparedAnchor = anchor](const char* comparison = "content_changed") {
             record(f, "input", b, nullptr, 0, telemetry, 0, incoming->receivedNs);
-            if (comparedNs) record(f, comparison, b, &anchor->frame, 0, telemetry, compareWorkNs, comparedNs);
+            if (comparedNs) record(f, comparison, b, &comparedAnchor->frame, 0, telemetry, compareWorkNs, comparedNs);
             incoming.reset();
         };
         const auto now = clock_ns();
@@ -874,11 +874,22 @@ void frames(Feed& f)
             if (!canQueue) return false;
             if (incoming->compareStart) gpu.discard_compare();
         }
-        previousObsTick = tick;
         if (fixed) same |= nrDedupReused;
+        // Resume on this original, not on the fixed phase or synthesis anchor
+        // from before the hold. observe() still owns this transport input.
+        if (menuHold && !same) {
+            reset("menu_resume");
+            originalLateness = {};
+            multiplierGate.reset();
+            continuous = false;
+            anchor.reset();
+        }
+        previousObsTick = tick;
+        const bool held = interpolate && !split && same && lastChangedNs && b.timestampNs >= lastChangedNs &&
+            b.timestampNs - lastChangedNs >= 120 * ms;
         const bool skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
         ++dedupSamples;
-        if (skip && anchor) {
+        if ((skip || held) && anchor) {
             if (same) { ++repeats; ++summary.repeats; }
             else { ++decimated; ++summary.decimated; }
             if (lastChangedNs && b.timestampNs >= lastChangedNs && b.timestampNs - lastChangedNs >= 500 * ms) staticHold = true;
@@ -886,9 +897,10 @@ void frames(Feed& f)
             sawRepeat = true;
             if (!continuous || telemetry.shotCut) validSharedChain = false;
             record_input(same ? "repeat_input" : "decimate_input");
-            if (!interpolate || split) {
+            if (!interpolate || split || held) {
                 auto& p = queue.emplace_back(PendingPair{*anchor, {b, index}, telemetry, {}, b.arrivalNs + 50 * ms});
                 p.repeat = true;
+                menuHold |= held;
             }
             if (dedupSamples % 30 == 0) log_dedup();
             return true;
@@ -908,7 +920,7 @@ void frames(Feed& f)
                 imported[index].provenance = ipc::FlowProvenance::Reset;
         }
         staticHold = false;
-        lastChangedNs = b.timestampNs;
+        if (!same) lastChangedNs = b.timestampNs;
         if (repairing != wasRepairing) {
             cadence.reset();
             repair.reset();

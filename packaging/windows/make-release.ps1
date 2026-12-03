@@ -7,7 +7,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
     [string]$OutDir = '',
-    [string]$Version = '0.3.5',
+    [string]$Version = '0.3.6',
     [string]$Configuration = 'Release',
     [string]$BundleNrDll = '',
     [switch]$NoBundleNrDll

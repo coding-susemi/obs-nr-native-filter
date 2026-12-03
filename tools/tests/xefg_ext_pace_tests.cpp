@@ -321,12 +321,61 @@ void stats()
         expect(std::count(line.begin(), line.end(), '=') == 15 &&
             std::count(line.begin(), line.end(), ' ') == 14, "fifteen fields");
     expect(e.render_ms() == 10, "render time excludes blocking");
-    // One long frame cannot move the median of fifteen established periods.
+    // A long frame doesn't disturb the established cadence.
     f.t += 300;
     const auto before = f.t;
     b.present(e, 1);
     expect(f.t == before + 10, "median resists a hitch");
     std::printf("windows=2 fields=15 median_after_hitch=40 %s\n", f.reports.back().c_str());
+}
+
+void repeated_stalls()
+{
+    for (const int64_t stall_ms : {533, 2000}) {
+        Fake f;
+        Burst b;
+        PaceEngine e(f.clock(), {});
+        const auto present_burst = [&] {
+            const auto start = f.t;
+            const auto waits = f.waits.size();
+            for (unsigned i = 1; i <= 3; ++i) {
+                b.present(e, i);
+                expect(f.t == start + 10 * i && f.waits.size() == waits + i,
+                    "generated frames keep 10 ms spacing from each burst start");
+            }
+        };
+        b.present(e, 1);
+        int64_t start = 0;
+        for (int i = 0; i < 15; ++i) {
+            f.t = start += 40;
+            present_burst();
+        }
+        expect(e.render_ms() == 10, "steady 40 ms cadence excludes 30 ms of blocking");
+        for (int i = 0; i < 10; ++i) {
+            f.t = start += stall_ms;
+            present_burst();
+            expect(e.render_ms() == 10, "stall leaves render estimate unchanged");
+        }
+        f.t = start + 40;
+        present_burst();
+    }
+}
+
+void startup_stall()
+{
+    Fake f;
+    Burst b;
+    PaceEngine e(f.clock(), {});
+    for (const int64_t start : {0, 533, 2533}) {
+        f.t = start;
+        for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
+        expect(f.t == start && f.waits.empty() && e.render_ms() == 0,
+            "startup stalls do not seed pacing");
+    }
+    f.t = 2573;
+    for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
+    expect(f.waits == std::vector<int64_t>({2583, 2593, 2603}),
+        "first valid sample after startup stalls seeds 10 ms pacing");
 }
 } // namespace
 
@@ -338,7 +387,8 @@ int main()
         {"altered-byte", [] { refusal(0x1020, true, "thunk_mismatch"); }},
         {"outside-text", [] { refusal(0x2000, false, "target_outside_text"); }},
         {"4x-stepping", stepping}, {"scheduler-gate", gated}, {"limiter-last", limiter},
-        {"scheduler-deadlines", scheduled}, {"stats-and-median", stats}
+        {"scheduler-deadlines", scheduled}, {"stats-and-median", stats},
+        {"repeated-stalls", repeated_stalls}, {"startup-stall", startup_stall}
     };
     unsigned passed{};
     for (const auto& c : cases) {

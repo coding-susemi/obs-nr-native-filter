@@ -87,8 +87,10 @@ double PaceEngine::render_ms() const noexcept { return ms(render_); }
 
 void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
 {
-    if (burst_start_ >= 0 && now > burst_start_) {
-        periods_[pos_] = now - burst_start_;
+    // Long gaps are stalls, not cadence samples.
+    const auto dt = burst_start_ >= 0 ? now - burst_start_ : 0;
+    if (dt > 0 && dt <= clock_.ticks_per_second / 8) {
+        periods_[pos_] = dt;
         pos_ = (pos_ + 1) % periods_.size();
         samples_ = std::min(samples_ + 1, periods_.size());
         auto sorted = periods_;
@@ -96,6 +98,7 @@ void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
         period_ = sorted[samples_ / 2];
         render_ = std::max<int64_t>(0, period_ - blocked_);
     }
+    // Even after a stall, start the next burst on the current clock.
     blocked_ = 0;
     burst_start_ = now;
     interval_ = period_ / multiplier;

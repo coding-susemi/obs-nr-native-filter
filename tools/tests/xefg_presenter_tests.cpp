@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -636,10 +637,11 @@ struct ProducerFixture {
     {
         return ipc::FrameKey{0x51u, static_cast<uint32_t>(producer->generation()), frame, tick, 1, 2};
     }
-    void publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667,
-        ipc::FlowProvenance provenance = ipc::FlowProvenance::Valid, uint64_t arrivalAgeNs = 0)
+    ipc::Status publish(uint64_t frame, uint64_t tick, bool shotCut, uint64_t intervalNs = 16'666'667,
+        ipc::FlowProvenance provenance = ipc::FlowProvenance::Valid, uint64_t arrivalAgeNs = 0,
+        uint64_t picture = 0)
     {
-        const uint32_t bar = static_cast<uint32_t>((frame * 40) % (shape.width - 64));
+        const uint32_t bar = static_cast<uint32_t>(((picture ? picture : frame) * 40) % (shape.width - 64));
         std::fill(pixels.begin(), pixels.end(), 0xFF102030u);
         for (uint32_t y = 100; y < 164; ++y)
             for (uint32_t x = bar; x < bar + 64; ++x)
@@ -687,6 +689,7 @@ struct ProducerFixture {
                 static_cast<unsigned long long>(flow.pairCurrTick));
             throw std::runtime_error(message);
         }
+        return status;
     }
 };
 
@@ -2016,6 +2019,74 @@ void dedup_reused_bridged_4x_child(const fs::path& extDir, const fs::path& prese
     std::printf("PASS xefg_presenter: dedup_reused_bridged_4x unique_presented=6 observed=4\n");
 }
 
+void menu_hold_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"menu-hold", runtimeDir, presenterExe, scratch, 50);
+    session.env->set(L"OBS_NR_VFG_TRACE", L"1");
+    constexpr uint64_t intervalNs = 16'666'667;
+    constexpr uint64_t lastMoving = 16, resume = 41, end = resume + 9;
+    auto opts = session.options(2, false);
+    opts.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+    opts.transportIntervalNs = intervalNs;
+    opts.hideFromCapture = 1;
+    opts.fpsOverlay = 0;
+    session.controller = std::make_unique<Controller>(opts);
+    const auto offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid), "XeFG menu hold offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0 &&
+        session.fixture->producer->status() == ipc::Status::Ok, "XeFG menu hold handshake");
+    session.await_initialized(1);
+    const auto start = clock_ns();
+    for (uint64_t frame = 1; frame <= end; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        // Keep the same pixels, but keep transport and shared-flow keys contiguous.
+        const auto picture = frame < resume ? (std::min)(frame, lastMoving) : frame - (resume - lastMoving - 1);
+        expect(session.fixture->publish(frame, tick, false, intervalNs, ipc::FlowProvenance::Valid, 0, picture) ==
+            ipc::Status::Ok, "XeFG menu hold fixture must not lose a transport tick");
+    }
+    Sleep(300);
+    session.stop();
+    const auto log = session.log();
+    const auto calls = session.calls();
+    std::map<uint64_t, std::string> presents;
+    std::map<uint64_t, unsigned> repeats;
+    std::string proxyFrame;
+    for (const auto& line : split_lines(log)) {
+        if (line.starts_with("event=repeat_input ")) {
+            ++repeats[std::stoull(field_of(line, " b="))];
+        } else if (line.starts_with("event=xefg_frame ")) {
+            expect(proxyFrame.empty(), "each successful XeFG proxy Present must map to one input");
+            proxyFrame = line;
+        } else if (line.starts_with("event=present_original ") || line.starts_with("event=present_repeat_original ")) {
+            expect(!proxyFrame.empty(), "XeFG input present must follow a successful proxy Present");
+            const auto serial = std::stoull(field_of(line, " b="));
+            expect(presents.emplace(serial, std::exchange(proxyFrame, {})).second, "duplicate XeFG present for input");
+        }
+    }
+    expect(proxyFrame.empty(), "unexpected unmapped XeFG proxy Present");
+    for (uint64_t frame = lastMoving + 1; frame < resume; ++frame) {
+        const bool due = (frame - lastMoving) * intervalNs >= 120'000'000;
+        expect(repeats[frame] == 1, "each identical XeFG menu input must reach dedup");
+        expect(presents.contains(frame) == due, "XeFG must present each held input once from 120ms, never sooner");
+        if (due) expect(field_of(presents.at(frame), " repeat=") == "1", "held XeFG proxy Present must be a repeat");
+    }
+    const auto check_reset = [&](uint64_t serial, bool reset) {
+        expect(presents.contains(serial), "XeFG must present the first and second changed inputs after the hold");
+        const auto& line = presents.at(serial);
+        expect(field_of(line, " repeat=") == "0" && field_of(line, " reset=") == (reset ? "1" : "0"),
+            "XeFG must reset on the first changed frame and resume normal interpolation on the next");
+        expect(field_of(line, " discontinuity=") == (reset ? "1" : "0"), "XeFG must break history only on the first change");
+        if (!reset) expect(field_of(line, " shared_mv=") == "1", "XeFG interpolation must resume with shared motion");
+        const auto id = field_of(line, " present_id=");
+        expect(calls.find("xefg_tag_constants present_id=" + id + (reset ? " reset=1 " : " reset=0 ")) != std::string::npos,
+            "mock provider must receive the expected resetHistory flag");
+    };
+    check_reset(resume, true);
+    check_reset(resume + 1, false);
+    std::printf("PASS xefg_presenter: menu hold proxy presents and immediate interpolation recovery\n");
+}
+
 void default_log_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     CountSession session(L"default-log", runtimeDir, presenterExe, scratch, 79, false);
@@ -2177,6 +2248,11 @@ int main(int argc, char** argv)
         }
     }
     try {
+        if (argc == 4 && std::string(argv[3]) == "--menu-hold") {
+            menu_hold_child(runtimeDir, presenterExe, scratch);
+            finalize();
+            return 0;
+        }
         if (argc >= 4 && std::string(argv[3]) == "--default-log") {
             default_log_child(runtimeDir, presenterExe, scratch);
             finalize();

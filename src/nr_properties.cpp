@@ -35,7 +35,7 @@ void defaults(obs_data_t* data)
     // Composition is a 0..1 blend; model intensity is a separate 0..2 control.
     obs_data_set_default_double(data,"nr_strength",0.85);
     obs_data_set_default_int(data,"nr_passes",1);
-    obs_data_set_default_int(data,"nr_work_scale",100);
+    obs_data_set_default_int(data,"nr_work_scale",75);
     obs_data_set_default_bool(data,"nr_perf_model",false);
     obs_data_set_default_bool(data,"nr_dedup_reuse",true);
     obs_data_set_default_int(data,"nr_preset",tuning.preset);

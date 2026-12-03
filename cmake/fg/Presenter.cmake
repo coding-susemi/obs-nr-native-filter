@@ -156,6 +156,10 @@ add_test(NAME xefg_presenter COMMAND xefg_presenter_tests
   "$<TARGET_FILE_DIR:xefg_presenter_tests>/xess-fg"
   "$<TARGET_FILE:obs-nr-fg-presenter-xefg-mock>")
 set_tests_properties(xefg_presenter PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE LABELS gpu)
+add_test(NAME xefg_menu_hold COMMAND xefg_presenter_tests
+  "$<TARGET_FILE_DIR:xefg_presenter_tests>/xess-fg"
+  "$<TARGET_FILE:obs-nr-fg-presenter-xefg-mock>" --menu-hold)
+set_tests_properties(xefg_menu_hold PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS gpu)
 
 # Read-only provider identity probe: maps libxess_fg.dll as data, validates the
 # DOS/NT headers and reports the family stamp/size, the bytes at the five

@@ -47,7 +47,7 @@ std::wstring secondary_monitor_id()
     return found;
 }
 
-enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary };
+enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary, MenuHold };
 
 void wait_initialized(const std::wstring& logPath, Controller& controller)
 {
@@ -70,7 +70,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const bool hotfix = fixture == Fixture::Hotfix, wiring = fixture == Fixture::PacingAdaptive;
     const bool resync = fixture == Fixture::NrFixedResync, summaryOnly = fixture == Fixture::FrameSummary;
     const bool slow4x = summaryOnly && mult == 4;
-    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly;
+    const bool menuHold = fixture == Fixture::MenuHold;
+    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
@@ -83,7 +84,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         expect(SetEnvironmentVariableW(L"TEMP", dir.c_str()) && SetEnvironmentVariableW(L"TMP", dir.c_str()),
             "isolate default presenter log from live OBS");
     }
-    if (resync || summaryOnly)
+    if (resync || summaryOnly || menuHold)
         SetEnvironmentVariableW(L"OBS_NR_VFG_TRACE", summaryOnly ? L"0" : L"1");
     SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr); // Verify auto-discovery of Veyra 2.1.9 runtime!
 
@@ -160,7 +161,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 
     std::vector<uint32_t> row(shape.width * 64, 0xFF2080FFu);
     std::vector<uint32_t> background;
-    if (cadence || parity) {
+    if (cadence || parity || menuHold) {
         background.resize(static_cast<size_t>(shape.width) * shape.height, 0xFF202020u);
         ctx->UpdateSubresource(tex.Get(), 0, nullptr, background.data(), shape.width * 4, 0);
     }
@@ -168,16 +169,19 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     uint32_t last = UINT32_MAX, accepted = 0, repeated = 0;
     const uint32_t warmupCount = parity ? 16 : 0;
     constexpr uint32_t phaseFlip = 24;
-    const uint32_t count = slow4x ? 660 : summaryOnly ? 340 :
+    constexpr uint32_t lastMoving = 15, resume = 40; // Zero-based input ticks.
+    // The explicit pre-hold boundary skips one IPC serial, not an input tick.
+    const auto menuSerial = [](uint32_t tick) { return tick + (tick >= lastMoving ? 2u : 1u); };
+    const uint32_t count = menuHold ? resume + 10 : slow4x ? 660 : summaryOnly ? 340 :
         parity ? (warmupCount + 120) : hotfix ? 360 : wiring ? 180 : cadence ? 96 : 45;
     uint64_t measureStartNs = 0;
-    HANDLE paceTimer = (parity || slow4x)
+    HANDLE paceTimer = (parity || slow4x || menuHold)
         ? CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
         : nullptr;
     struct TimerClose { HANDLE h; ~TimerClose() { if (h) CloseHandle(h); } } paceTimerGuard{paceTimer};
     for (uint32_t f = 0; f < count; ++f) {
         const auto ts = start + uint64_t{f} * 1'000'000'000 / transportHz;
-        if (cadence || parity) {
+        if (cadence || parity || menuHold) {
             while (clock_ns() < ts) {
                 const auto rem = ts - (std::min)(ts, clock_ns());
                 if (paceTimer) {
@@ -197,13 +201,13 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
             std::printf("PARITY_WINDOW mult=%ux start_ns=%llu first_serial=%u last_serial=%u\n",
                 mult, static_cast<unsigned long long>(measureStartNs), warmupCount + 1, count);
         }
-        // Extend the preceding picture to a third transport tick once. Leave
-        // transport serials contiguous; only the movie's unique phase changes.
-        const uint32_t unique = resync ? (f - (f >= phaseFlip ? 1u : 0u)) / 2 :
+        // NrFixedResync extends one picture to a third tick without an IPC gap.
+        const uint32_t unique = menuHold ? (f < resume ? (std::min)(f, lastMoving) : f - (resume - lastMoving - 1)) :
+            resync ? (f - (f >= phaseFlip ? 1u : 0u)) / 2 :
             wiring ? (f / 4 * 2 + (f % 4 != 0)) : cadence ? f * cadence / 60 : f;
         const bool repeat = unique == last;
         if (!repeat) {
-            if ((cadence || parity) && last != UINT32_MAX) {
+            if ((cadence || parity || menuHold) && last != UINT32_MAX) {
                 const uint32_t oldX = (last * 40) % (shape.width - 128);
                 const D3D11_BOX oldBox{oldX, 200, 0, oldX + 64, 264, 1};
                 ctx->UpdateSubresource(tex.Get(), 0, &oldBox, background.data(), 64 * 4, 0);
@@ -212,12 +216,12 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
             const D3D11_BOX box{x, 200, 0, x + 64, 264, 1};
             ctx->UpdateSubresource(tex.Get(), 0, &box, row.data(), 64 * 4, 0);
         }
-        if (nrDedup && repeat) {
+        if (nrDedup && !menuHold && repeat) {
             // Deliberately change a visible patch so pixel compare cannot
             // replace the assertion that the presenter honors NR provenance.
             const D3D11_BOX drift{1100, 350, 0, 1164, 414, 1};
             ctx->UpdateSubresource(tex.Get(), 0, &drift, row.data(), 64 * 4, 0);
-        } else if (nrDedup && f) {
+        } else if (nrDedup && !menuHold && f) {
             const D3D11_BOX drift{1100, 350, 0, 1164, 414, 1};
             ctx->UpdateSubresource(tex.Get(), 0, &drift, background.data(), 64 * 4, 0);
         }
@@ -242,19 +246,24 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
                 key(0x1000, 0x1000ull * 16'666'667ull);
             flow.color = pair.currColor;
             if (!repeat) flow.motion = motion.Get();
-        } else if (nrDedup) {
+        } else if (nrDedup && !menuHold) {
             flow.pair.owner = repeat ? ipc::FlowOwner::NrOwned : ipc::FlowOwner::ConsumerFallback;
             flow.pair.provenance = repeat ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Unknown;
         }
-        const auto pub = producer.publish(tex.Get(), ts, now, !hotfix && !wiring && !parity && !nrDedup && cadence && f == 48,
-            cadence ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
+        // Seed the held picture as a fresh original. A late warm-up pair must
+        // not leave the first identical tick responsible for establishing it.
+        const bool discontinuity = menuHold ? f == lastMoving :
+            !hotfix && !wiring && !parity && !nrDedup && cadence && f == 48;
+        const auto pub = producer.publish(tex.Get(), ts, now, discontinuity,
+            cadence || menuHold ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
         expect(pub == ipc::Status::Ok || pub == ipc::Status::Dropped, "publish");
         if (resync && f <= phaseFlip + 4) expect(pub == ipc::Status::Ok, "phase flip fixture must not lose a transport tick");
+        if (menuHold) expect(pub == ipc::Status::Ok, "menu hold fixture must not lose a transport tick");
         if (pub == ipc::Status::Ok) {
             ++accepted;
             if (repeat) ++repeated;
         }
-        if (!cadence && !parity) Sleep(16);
+        if (!cadence && !parity && !menuHold) Sleep(16);
     }
     if (parity || nrDedup) Sleep(300);
 
@@ -275,6 +284,58 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (menuHold) {
+        struct Tick {
+            unsigned same{}, original{}, repeat{}, synthetic{}, discontinuity{};
+            unsigned long samePrev{}, syntheticPrev{};
+        };
+        std::vector<Tick> ticks(menuSerial(count - 1) + 1);
+        for (std::istringstream in(content); in.good();) {
+            std::string line;
+            std::getline(in, line);
+            const bool same = line.starts_with("event=repeat_input ");
+            const bool original = line.starts_with("event=present_original ");
+            const bool repeat = line.starts_with("event=present_repeat_original ");
+            const bool synthetic = line.starts_with("event=present_vfg_subframe ");
+            const bool discontinuity = line.starts_with("event=drop_vfg_discontinuity ");
+            if (!same && !original && !repeat && !synthetic && !discontinuity) continue;
+            const auto serial = std::stoul(line.substr(line.find(" b=") + 3));
+            expect(serial > 0 && serial < ticks.size() && serial != lastMoving + 1,
+                "menu hold trace has a valid input serial");
+            auto& tick = ticks[serial];
+            if (same) {
+                ++tick.same;
+                tick.samePrev = std::stoul(line.substr(line.find(" a=") + 3));
+            }
+            if (original) ++tick.original;
+            if (repeat) ++tick.repeat;
+            if (discontinuity) ++tick.discontinuity;
+            if (synthetic) {
+                ++tick.synthetic;
+                tick.syntheticPrev = std::stoul(line.substr(line.find(" a=") + 3));
+            }
+        }
+        const auto seed = menuSerial(lastMoving);
+        expect(ticks[seed].original == 1 && ticks[seed].discontinuity == 1 && !ticks[seed].synthetic,
+            "menu hold fixture must establish its anchor independently of warm-up");
+        for (uint32_t f = lastMoving + 1; f < resume; ++f) {
+            const auto elapsed = uint64_t{f} * 1'000'000'000 / transportHz -
+                uint64_t{lastMoving} * 1'000'000'000 / transportHz;
+            const auto& tick = ticks[menuSerial(f)];
+            expect(tick.same == 1 && tick.samePrev == seed && !tick.original && !tick.synthetic,
+                "identical menu tick must stay deduplicated against the seeded original");
+            expect(tick.repeat == (elapsed >= 120'000'000 ? 1u : 0u),
+                "menu must present exactly once per input tick at or after 120ms, and never earlier");
+        }
+        const auto& first = ticks[menuSerial(resume)];
+        const auto& next = ticks[menuSerial(resume + 1)];
+        expect(first.discontinuity == 1 && first.original == 1 && !first.repeat && !first.synthetic,
+            "first changed frame must present only the reset original");
+        expect(next.original == 1 && next.synthetic == 1 && next.syntheticPrev == menuSerial(resume),
+            "the following input must interpolate from the new original, not the pre-hold anchor");
+        std::printf("PASS VFG menu hold: 60Hz repeats and immediate interpolation recovery\n");
+        return;
+    }
     if (resync) {
         const auto has = [&](std::string_view event, uint32_t serial) {
             for (std::istringstream in(content); in.good();) {
@@ -493,6 +554,8 @@ int wmain(int argc, wchar_t** argv)
             for (const auto fps : {30u, 40u})
                 run_multiplier(2, presenter, (logDir / (L"nr-auto-" + std::to_wstring(fps) + L".log")).wstring(),
                     monId, fps, Quality::Medium, Fixture::NrAutoDedup);
+            run_multiplier(2, presenter, (logDir / (L"menu-hold-" + std::to_wstring(GetCurrentProcessId()) + L".log")).wstring(),
+                monId, 0, Quality::Medium, Fixture::MenuHold);
             return 0;
         }
         if (batch || hz120) {

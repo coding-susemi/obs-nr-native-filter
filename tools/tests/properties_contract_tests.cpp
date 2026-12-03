@@ -270,13 +270,13 @@ void multipass_controls(const std::shared_ptr<const nr::Settings>& initial)
 {
     // Given: legacy OBS data without either new key, even without registered defaults.
     auto* data=obs_data_create();defaults(data);
-    expect(obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==100,"multipass defaults");
+    expect(obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==75,"multipass defaults");
     obs_data_unset_default_value(data,"nr_passes");obs_data_unset_default_value(data,"nr_work_scale");
     // When: decoding the legacy data.
     const auto legacy=decode(data,default_runtime,initial->runtimePath);
     // Then: old settings retain the default path.
     expect(legacy.reason.empty() && legacy.passes==1 && legacy.workScale==100,"legacy multipass defaults");
-    for(const auto& values:std::array<std::array<uint32_t,2>,3>{{{2,100},{1,75},{2,50}}}) {
+    for(const auto& values:std::array<std::array<uint32_t,2>,3>{{{2,100},{1,100},{2,50}}}) {
         // Given: independently changed pass/scale values, including simultaneous changes.
         obs_data_set_int(data,"nr_passes",values[0]);obs_data_set_int(data,"nr_work_scale",values[1]);
         const auto decoded=decode(data,default_runtime,initial->runtimePath);
@@ -294,9 +294,9 @@ void multipass_controls(const std::shared_ptr<const nr::Settings>& initial)
         // When: decoding it.
         const auto refused=decode(invalid,default_runtime,initial->runtimePath);
         // Then: the reason is specific and safe defaults remain, without rewriting user data.
-        expect(refused.reason==edge.reason && refused.passes==1 && refused.workScale==100 &&
+        expect(refused.reason==edge.reason && refused.passes==1 && refused.workScale==75 &&
             obs_data_get_int(invalid,edge.key)==edge.value,"invalid multipass rejected with defaults");
-        if(edge.value==3)std::puts("invalid obs_data nr_passes=3: reason=invalidPasses decoded=1/100 user_value=3");
+        if(edge.value==3)std::puts("invalid obs_data nr_passes=3: reason=invalidPasses decoded=1/75 user_value=3");
         obs_data_release(invalid);
     }
     auto* props=controls({"priming","awaitingSample"});

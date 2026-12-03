@@ -302,11 +302,12 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
                  {"vfg_backend", 0}, {"vfg_adaptive_target_fps", 0},
                  {"cas_strength", 35}, {"scaling_backend", 0}, {"dlss_model", 1}, {"split_compare_position", 50}})
             expect(obs_data_get_int(saved.get(), key) == expected, key);
-        for (const auto* key : {"vfg_low_latency", "vfg_gpu_priority", "vfg_live_anchor", "vfg_shared_nvof"})
+        for (const auto* key : {"vfg_low_latency", "vfg_gpu_priority", "vfg_live_anchor", "vfg_shared_nvof",
+                 "vfg_pacing_repair"})
             expect(obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_hide_from_capture", "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
                  "split_compare_enabled", "vfg_hud_lock",
-                 "vfg_gpu_shot_change", "vfg_pacing_repair", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
+                 "vfg_gpu_shot_change", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
                  "vfg_xefg_pacing"})
             expect(!obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_monitor", "dlss_runtime_path"})

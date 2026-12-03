@@ -11,7 +11,7 @@ inline constexpr char runtime_sha256[]="e67dee209320cdafe0e93e45675d7aa34323a53a
 // tuning is decoded from the seven nr_* model controls; ranges follow OptiScaler [DlssNr]
 // (preset 0..3, style 0..2, intensity/localStructure/localTone 0..2, skinStructure -1..2).
 struct Values { bool enabled;std::string runtimePath;CompositionStrength strength;std::string reason;ModelTuning tuning;
-    uint32_t passes=1,workScale=100;std::optional<ModelTuning> pass2Tuning{};StabilizeSettings stabilize{};
+    uint32_t passes=1,workScale=75;std::optional<ModelTuning> pass2Tuning{};StabilizeSettings stabilize{};
     bool perfModel=false,dedupReuse=false;std::string runtimeSha256;bool runtimeSupportsModelB=false; };
 struct StatusSnapshot {std::string state,reason;};
 std::optional<unsigned> deadline_warning(uint32_t total,uint32_t late);

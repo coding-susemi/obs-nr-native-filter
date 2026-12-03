@@ -1620,7 +1620,7 @@ extern "C" void nr_register_vfg_tap()
         obs_data_set_default_bool(settings, "vfg_shared_nvof", ui::defaults.shared_nvof);
         obs_data_set_default_bool(settings, "vfg_hud_lock", false);
         obs_data_set_default_bool(settings, "vfg_gpu_shot_change", false);
-        obs_data_set_default_bool(settings, "vfg_pacing_repair", false);
+        obs_data_set_default_bool(settings, "vfg_pacing_repair", true);
         obs_data_set_default_bool(settings, "vfg_adaptive_fg", false);
         obs_data_set_default_int(settings, "vfg_adaptive_target_fps", 0);
         obs_upscale::defaults(settings);

@@ -21,6 +21,12 @@ Put it on a capture card, game capture, window or media source. No ReShade, no i
 > [!NOTE]
 > Community project, not affiliated with NVIDIA or the OBS Project. The full Windows release ZIP bundles the hash-pinned `nvngx_dlssnr.dll` model (310.9.16.0 Model B) so a clean machine can install Native NR offline; `install.bat` verifies it before copying. The optional DLSS 4.5 SR, NVIDIA VFG, and Intel XeSS 3.0.2 runtimes are **not** bundled and are downloaded & verified by `install.bat` from NVIDIA's and Intel's official servers.
 
+## What's new in 0.3.6
+
+- **No more 1 fps freeze on static / menu screens:** When Frame Generation (`NVIDIA VFG` or `Intel XeFG`) is active and identical frames repeat for 120 ms or longer (e.g., game menus or paused screens), the presenter now keeps outputting at 60 fps passthrough instead of dropping all duplicates, and resets cleanly (`menu_resume`) on the first new motion frame before resuming interpolation.
+- **XeFG pacing stall isolation:** `PaceEngine` now excludes gaps longer than 125 ms (< 8 fps) from its median cadence sample window so returning from a menu/pause never poisons XeFG pacing into a ~2 fps sleep cadence.
+- **Optimal defaults out of the box:** **NR Working Scale** defaults to **75%** (leaving GPU headroom for 4× FG at 1440p without saturation hitches) and **Frame Pacing Repair** defaults to **On**.
+
 ## What's new in 0.3.5
 
 - **Only two frame-generation backends:** The unused PushFlow (ONNX Runtime/DirectML RIFE), experimental ANR (`nvngx_dlssg.dll`), and XeMFG (`MFGUnlocker.dll`) paths are gone. **NVIDIA VFG** and **Intel XeFG** remain; saved scenes that still name a removed backend load as NVIDIA VFG.
@@ -112,7 +118,7 @@ Tested on an RTX 4090 with driver 617.14 on Windows 11. Other RTX cards should w
 
 ### The NR model file
 
-The full 0.3.5 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
+The full 0.3.6 Windows ZIP bundles `nvngx_dlssnr.dll` **310.9.16.0 Model B** (SHA-256 `cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed`). `install.bat` verifies the bundled file and installs it to `bin\64bit` with no prompt, so a clean offline machine needs no separate download. The 310.8.0.0 compatibility build (165,840,496 bytes, SHA-256 `e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a`) is also accepted, and both support RTX 20, 30, 40 and 50 cards.
 
 **Lightweight packages without the bundle**
 
@@ -124,7 +130,7 @@ If the ZIP does not contain `files\bin\64bit\nvngx_dlssnr.dll`, the installer re
 
 ## Install
 
-1. Download `obs-nr-native-filter-0.3.5-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.5 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.5).
+1. Download `obs-nr-native-filter-0.3.6-windows-x64.zip` and `SHA256SUMS.txt` from the [v0.3.6 release](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.6).
 2. Close OBS completely (including tray icon).
 3. Extract the entire zip and double-click **`install.bat`**.
 4. Pick your language (`1` Korean, `2` English) and confirm the detected OBS folder.
@@ -138,10 +144,11 @@ Illustrated one-click setup: [docs/INSTALL-ONECLICK.md](docs/INSTALL-ONECLICK.md
 
 | Group | Key Settings | Default | Notes |
 |---|---|---|---|
-| **Basic / Preset** | Quick preset, Composition strength, NR passes (1–2), Working scale (50–100%), Reuse duplicate frames | 0.85, 1 pass, 100%, Dedup **On** | Composition strength is a 0–1 blend; model intensity is a separate 0–2 control. Duplicate-frame reuse lets downstream FG detect true 30 fps / variable source rates. |
+| **Basic / Preset** | Quick preset, Composition strength, NR passes (1–2), Working scale (50–100%), Reuse duplicate frames | 0.85, 1 pass, 75%, Dedup **On** | Composition strength is a 0–1 blend; model intensity is a separate 0–2 control. 75% working scale keeps GPU headroom for 4× FG while duplicate-frame reuse lets downstream FG detect true 30 fps / variable source rates. |
 | **1st / 2nd Pass** | Preset (0–3), Style (Standard/Natural/Cinematic), Intensity, Local structure, Local tone, Skin structure, Auto mask | Local tone **0** | Independent 2nd pass styles supported when passes = 2 and Custom 2nd pass is checked. |
 | **Anti-flicker** | Temporal stability (0–1), Static hold strength, Tolerance, Motion mode | 0.15, Off (0.25, 0.015), Refined | Lower temporal weight eliminates pan lag while keeping steady details clean. |
 | **FPS HUD / Status** | Pre/Post FPS overlay (Off / Top-Left / Top-Right), Status & Reason | Off | Shows live `IN -> NR FPS` on output. |
+| **Frame Generation** | Backend, Multiplier, Quality, Dedup, Low latency, GPU priority, Shared NVOF, Pacing repair | NVIDIA VFG, 2×, Medium, Auto, All **On** | Pacing repair smooths uneven capture-card ticks out of the box; menu screens stay at 60 fps passthrough after 120 ms. |
 
 ### XeFG MFG unlock (experimental, off by default)
 
@@ -198,7 +205,7 @@ OBS 소스에 NVIDIA DLSS NR(뉴럴 렌더링), 2패스 조합, Veyra 방식 안
 
 **설치 방법 (원클릭)**
 
-1. [v0.3.5 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.5)에서 `obs-nr-native-filter-0.3.5-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
+1. [v0.3.6 릴리스](https://github.com/coding-susemi/obs-nr-native-filter/releases/tag/v0.3.6)에서 `obs-nr-native-filter-0.3.6-windows-x64.zip`과 `SHA256SUMS.txt`를 내려받아 체크섬을 확인한 뒤 압축을 풉니다.
 2. OBS를 완전히 끕니다.
 3. **`install.bat`** 을 더블클릭하고 Enter(한국어) → OBS 폴더 확인을 누릅니다.
 4. `nvngx_dlssnr.dll`(310.9.16.0 Model B)은 ZIP에 동봉되어 있어 SHA-256 검증 후 자동 설치됩니다. 동봉되지 않은 경량 패키지에서만 창에 끌어다 놓고 Enter를 누릅니다. (RenoDX 디스코드: https://discord.gg/F6AUTeWJHM)
