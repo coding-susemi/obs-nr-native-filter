@@ -2019,6 +2019,57 @@ void dedup_reused_bridged_4x_child(const fs::path& extDir, const fs::path& prese
     std::printf("PASS xefg_presenter: dedup_reused_bridged_4x unique_presented=6 observed=4\n");
 }
 
+void held_then_dedup_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    CountSession session(L"held-then-dedup", extDir, presenterExe, scratch, 55);
+    session.env->set(L"OBS_NR_VFG_TRACE", L"1");
+    auto options = session.options(4, true);
+    options.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+    session.controller = std::make_unique<Controller>(options);
+    auto offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid), "held-dedup offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0,
+        "held-dedup handshake");
+    session.await_initialized(1);
+    const auto start = clock_ns();
+    constexpr uint64_t intervalNs = 33'333'333;
+    for (uint64_t frame = 1; frame <= 11; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        const auto provenance = frame == 5 || frame == 8 ? ipc::FlowProvenance::HeldPrevious :
+            frame == 6 || frame == 9 ? ipc::FlowProvenance::DedupReused : ipc::FlowProvenance::Valid;
+        expect(session.fixture->publish(frame, tick, false, intervalNs, provenance, 0, frame == 6 ? 5 : frame) ==
+            ipc::Status::Ok, "held-dedup input published");
+    }
+    session.await_frames(9);
+    session.stop();
+    std::map<uint64_t, std::string> presents;
+    std::string proxyFrame;
+    for (const auto& line : split_lines(session.log())) {
+        if (line.starts_with("event=xefg_frame ")) proxyFrame = line;
+        else if (line.starts_with("event=present_original ")) {
+            expect(!proxyFrame.empty(), "provider frame precedes original trace");
+            presents.emplace(std::stoull(field_of(line, " b=")), std::exchange(proxyFrame, {}));
+        }
+    }
+    expect(!presents.contains(6) && !presents.contains(9), "NR dedup inputs do not replace the presented anchor");
+    const auto calls = session.calls();
+    const auto check = [&](uint64_t frame, bool reset) {
+        expect(presents.contains(frame), "held/recovery original reached the provider");
+        const auto& line = presents.at(frame);
+        const auto id = field_of(line, " present_id=");
+        expect(field_of(line, " shared_mv=") == (reset ? "0" : "1"), "held-dedup shared guide decision");
+        expect(calls.find("xefg_tag_constants present_id=" + id + (reset ? " reset=1 " : " reset=0 ")) !=
+            std::string::npos, "mock provider received held-dedup reset decision");
+    };
+    check(5, true);  // Never use unavailable motion.
+    check(7, false); // The skipped repeat matched the held original.
+    check(8, true);
+    check(10, true); // Distinct pixels on the skipped repeat: retain the reset.
+    check(11, false);
+    std::puts("PASS xefg_presenter: held_then_dedup matching_recovery=7 unmatched_reset=10 shared_recovery=11");
+}
+
 void menu_hold_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
 {
     CountSession session(L"menu-hold", runtimeDir, presenterExe, scratch, 50);
@@ -2204,6 +2255,7 @@ void run_all(const fs::path& runtimeDir, const fs::path& presenterExe, const fs:
     count_output_guard_child(extDir, presenterExe, scratch);
     dedup_reused_presents_original_child(extDir, presenterExe, scratch);
     dedup_reused_bridged_4x_child(extDir, presenterExe, scratch);
+    held_then_dedup_child(extDir, presenterExe, scratch);
     default_log_child(runtimeDir, presenterExe, scratch);
     unlocked_cadence_history_child(runtimeDir, presenterExe, scratch);
     missed_cutoff_history_child(runtimeDir, presenterExe, scratch);

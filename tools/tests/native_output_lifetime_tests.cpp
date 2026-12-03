@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "obs_native_output.h"
+#include "nr_reuse_diagnostics.h"
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
@@ -163,6 +164,14 @@ int main(int argc,char** argv)
             return 0;
         }
         if(argc!=1)throw std::runtime_error("unknown native lifetime invocation");
+        nr::obs_adapter::ReuseDiagnostics reuse;
+        unsigned logLines=0;
+        for (uint64_t epoch : {4u,4u,4u,5u,4u,5u}) {
+            bool counted=false;
+            logLines+=reuse.first_in_epoch(epoch,counted);
+            logLines+=reuse.first_in_epoch(epoch,counted); // Same ready record observed again.
+        }
+        if(logLines!=2 || reuse.total!=6)throw std::runtime_error("reuse epoch log or per-record total");
         nr::obs_adapter::NativeOutput output(71,nr::model::Config{},{},{},{},true);
         if(output.worker_exit().valid() || output.worker_exit_signal() || output.context() || output.transport())
             throw std::runtime_error("control-thread construction acquired graphics or worker ownership");

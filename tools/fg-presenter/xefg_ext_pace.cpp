@@ -87,9 +87,15 @@ double PaceEngine::render_ms() const noexcept { return ms(render_); }
 
 void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
 {
-    // Long gaps are stalls, not cadence samples.
     const auto dt = burst_start_ >= 0 ? now - burst_start_ : 0;
-    if (dt > 0 && dt <= clock_.ticks_per_second / 8) {
+    const bool plausible = dt > 0 && dt <= clock_.ticks_per_second / 8;
+    const bool slow = period_ > 0 && dt > period_ + period_ / 2;
+    // A callback hitch shorter than the absolute stall limit can still be
+    // several source frames late. Let a sustained new cadence in, not one spike.
+    if (slow || (dt > 0 && !plausible)) ++hitches_;
+    if (!slow || !plausible) slow_bursts_ = 0;
+    else if (slow_bursts_ < 3) ++slow_bursts_;
+    if (plausible && (!slow || slow_bursts_ >= 3)) {
         periods_[pos_] = dt;
         pos_ = (pos_ + 1) % periods_.size();
         samples_ = std::min(samples_ + 1, periods_.size());
@@ -103,10 +109,15 @@ void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
     burst_start_ = now;
     interval_ = period_ / multiplier;
     target_ = now;
+    last_index_ = 0;
+    last_gap_at_ = -1;
+    last_gap_index_ = 0;
 }
-void PaceEngine::record_gap(int64_t now, uint32_t multiplier)
+void PaceEngine::record_gap(int64_t now, uint32_t index, uint32_t multiplier)
 {
-    if (last_gap_at_ >= 0) {
+    // The detour does not see the original or the provider-paced final slot.
+    // Only adjacent measured slots within a burst form a one-frame gap.
+    if (last_gap_at_ >= 0 && index == last_gap_index_ + 1) {
         const auto gap = now - last_gap_at_;
         gap_min_ = gaps_ ? std::min(gap_min_, gap) : gap;
         gap_max_ = gaps_ ? std::max(gap_max_, gap) : gap;
@@ -114,21 +125,24 @@ void PaceEngine::record_gap(int64_t now, uint32_t multiplier)
         ++gaps_;
     }
     last_gap_at_ = now;
+    last_gap_index_ = index;
     if ((now - window_start_) / clock_.ticks_per_second < 5) return;
-    if (report_ && gaps_) {
+    if (report_) {
         char line[768];
         const int n = std::snprintf(line, sizeof line,
             "multiplier=%u frame_ms=%.2f fps=%.1f target_ms=%.2f gap_avg_ms=%.2f "
-            "gap_min_ms=%.2f gap_max_ms=%.2f frames=%llu scheduler_calls=%llu refused=%llu "
-            "inside_ms=%.2f deadline_calls=%llu rebased=%llu clamped=%llu render_est_ms=%.2f",
+            "gap_min_ms=%.2f gap_max_ms=%.2f gap_samples=%llu scheduler_calls=%llu refused=%llu "
+            "inside_ms=%.2f deadline_calls=%llu rebased=%llu clamped=%llu render_est_ms=%.2f "
+            "hitches=%llu unobserved_last=%llu",
             multiplier, ms(period_), period_ ? 1000.0 / ms(period_) : 0.0, ms(interval_),
-            1000.0 * gap_sum_ / clock_.ticks_per_second / gaps_, ms(gap_min_), ms(gap_max_),
+            gaps_ ? 1000.0 * gap_sum_ / clock_.ticks_per_second / gaps_ : 0.0,
+            gaps_ ? ms(gap_min_) : 0.0, gaps_ ? ms(gap_max_) : 0.0,
             gaps_, counters_.calls, counters_.refused,
             counters_.calls ? 1000.0 * inside_sum_ / clock_.ticks_per_second / counters_.calls : 0.0,
-            counters_.deadlines, counters_.rebased, counters_.clamped, render_ms());
+            counters_.deadlines, counters_.rebased, counters_.clamped, render_ms(), hitches_, unobserved_last_);
         if (n > 0 && size_t(n) < sizeof line) report_(report_user_, {line, size_t(n)});
     }
-    gaps_ = 0;
+    gaps_ = hitches_ = unobserved_last_ = 0;
     gap_sum_ = 0;
     window_start_ = now;
 }
@@ -155,7 +169,10 @@ void PaceEngine::before_present(uint32_t caller, void* ctx, void* arg5, void* ar
     }
     const bool sched = native_.schedule && native_.snapshot && scheduler_usable(ctx);
     if (last && (sched || (count > 2 && load<uint8_t>(ctx, 0x340) &&
-            load<uint32_t>(burst, 0x28) == 0))) return;
+            load<uint32_t>(burst, 0x28) == 0))) {
+        ++unobserved_last_;
+        return;
+    }
     const auto now = clock_.now(clock_.user);
     if (index == 1) note_burst(now, multiplier);
     if (sched) {
@@ -170,13 +187,16 @@ void PaceEngine::before_present(uint32_t caller, void* ctx, void* arg5, void* ar
         if (!ok) ++counters_.refused;
         inside_sum_ += static_cast<double>(end - start);
         blocked_ = plus(blocked_, end - start);
-        record_gap(end, multiplier);
+        record_gap(end, index, multiplier);
     } else if (interval_ > 0 && clock_.wait_until) {
         target_ = std::min(plus(target_, interval_), plus(now, period_));
+        // Don't bunch the remaining slots to catch up after an in-burst stall.
+        if (now > target_ && now - target_ >= interval_)
+            target_ = plus(now, interval_);
         if (target_ > now) clock_.wait_until(clock_.user, target_);
         const auto end = clock_.now(clock_.user);
         blocked_ = plus(blocked_, end - now);
-        record_gap(end, multiplier);
+        record_gap(end, index, multiplier);
     }
 }
 
@@ -184,19 +204,32 @@ void PaceEngine::adjust_deadline(int64_t* out, const void* timing, uint32_t inde
 {
     if (!out || !timing || !index || index >= multiplier || multiplier < 3 || multiplier > 6)
         return;
-    const auto unit = load<int64_t>(timing, 8) / multiplier;
-    if (unit <= 0) return;
+    const auto snapshot_unit = load<int64_t>(timing, 8) / multiplier;
+    if (snapshot_unit <= 0) return;
     ++counters_.deadlines;
-    if (index == 1 || index <= last_index_ || multiplier != last_multiplier_) {
-        auto native_unit = unit;
+    if (!last_index_ || index <= last_index_ || multiplier != last_multiplier_) {
+        auto native_unit = snapshot_unit;
         if (ring_) {
             float measured = load<float>(ring_, 0x1b8);
             if (!(measured >= 0.125f && measured <= 500.0f)) measured = 500.0f;
-            native_unit = std::min(unit, static_cast<int64_t>(measured * 1000000.0f) / multiplier);
-            if (native_unit < unit) ++counters_.clamped;
+            native_unit = std::min(snapshot_unit, static_cast<int64_t>(measured * 1000000.0f) / multiplier);
         }
+        auto unit = snapshot_unit;
+        if (period_ > 0) {
+            // The provider's own median may lag recovery. Keep its deadline
+            // origin, but don't use a much slower stale snapshot for spacing.
+            const auto observed_unit = static_cast<int64_t>(ms(period_) * 1'000'000.0) / multiplier;
+            if (observed_unit > 0 && snapshot_unit > observed_unit + observed_unit / 2)
+                unit = observed_unit;
+        }
+        if (native_unit != snapshot_unit || unit != snapshot_unit) ++counters_.clamped;
         step_ = unit;
-        deadline_ = plus(*out, index * (unit - native_unit));
+        if (unit >= native_unit) deadline_ = plus(*out, index * (unit - native_unit));
+        else {
+            constexpr auto limit = std::numeric_limits<int64_t>::min();
+            const auto correction = index * (native_unit - unit);
+            deadline_ = *out < limit + correction ? limit : *out - correction;
+        }
         ++counters_.rebased;
     } else {
         deadline_ = plus(deadline_, (index - last_index_) * step_);

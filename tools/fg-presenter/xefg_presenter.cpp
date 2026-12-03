@@ -1065,13 +1065,12 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
     const float renderTimeMs = s.lastPresentNs && now > s.lastPresentNs
         ? static_cast<float>(static_cast<double>(now - s.lastPresentNs) / 1e6) : 0.0f;
     s.lastPresentNs = now;
-    const bool reset = original.discontinuity || original.shotCut || original.repeat || flow.shotCut ||
-        flow.reset || !shared;
     const XeFgFrameInput input{original.shotCut || flow.shotCut,
         original.discontinuity || original.repeat, flow.reset || !shared,
         sanitized_scale(flow.mvScaleX), sanitized_scale(flow.mvScaleY), renderTimeMs,
         s.session.width, s.session.height};
     const auto constants = xefg_frame_constants(input);
+    const bool reset = constants.resetHistory != 0;
     uint32_t presentId = ++s.presentId;
     if (!presentId) presentId = s.presentId = 1;
     ComPtr<ID3D12Resource> backbuffer;

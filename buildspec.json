@@ -1,7 +1,7 @@
 {
   "name": "obs-nr-filter",
   "displayName": "Native NR",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "dependencies": {
     "obs-studio": {
       "version": "32.2.2",

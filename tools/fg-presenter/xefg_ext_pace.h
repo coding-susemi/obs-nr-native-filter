@@ -72,7 +72,7 @@ public:
 
 private:
     void note_burst(int64_t now, uint32_t multiplier);
-    void record_gap(int64_t now, uint32_t multiplier);
+    void record_gap(int64_t now, uint32_t index, uint32_t multiplier);
     double ms(int64_t ticks) const noexcept;
     PaceClock clock_;
     PaceNative native_;
@@ -81,13 +81,15 @@ private:
     PaceCounters counters_{};
     std::array<int64_t, 15> periods_{};
     size_t samples_{}, pos_{};
+    unsigned slow_bursts_{};
     int64_t burst_start_{-1}, period_{}, interval_{}, target_{}, blocked_{}, render_{};
     const uint8_t* ring_{};
     int64_t deadline_{}, step_{};
     uint32_t last_index_{}, last_multiplier_{};
     int64_t last_gap_at_{-1}, window_start_{}, gap_min_{}, gap_max_{};
     double gap_sum_{}, inside_sum_{};
-    uint64_t gaps_{};
+    uint32_t last_gap_index_{};
+    uint64_t gaps_{}, hitches_{}, unobserved_last_{};
     bool presenting_{};
 };
 

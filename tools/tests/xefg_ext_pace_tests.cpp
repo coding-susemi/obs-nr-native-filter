@@ -318,15 +318,81 @@ void stats()
         expect(f.reports.size() == static_cast<size_t>(frame / 125), "one line per 5000 ticks");
     }
     for (const auto& line : f.reports)
-        expect(std::count(line.begin(), line.end(), '=') == 15 &&
-            std::count(line.begin(), line.end(), ' ') == 14, "fifteen fields");
+        expect(std::count(line.begin(), line.end(), '=') == 17 &&
+            std::count(line.begin(), line.end(), ' ') == 16, "seventeen fields");
     expect(e.render_ms() == 10, "render time excludes blocking");
     // A long frame doesn't disturb the established cadence.
     f.t += 300;
     const auto before = f.t;
     b.present(e, 1);
     expect(f.t == before + 10, "median resists a hitch");
-    std::printf("windows=2 fields=15 median_after_hitch=40 %s\n", f.reports.back().c_str());
+    std::printf("windows=2 fields=17 median_after_hitch=40 %s\n", f.reports.back().c_str());
+}
+
+void scheduled_hitch()
+{
+    struct Probe {
+        Fake f;
+        Burst b;
+        int64_t start{}, snapshot_ns{40'000'000};
+        PaceEngine e;
+        static Probe*& active() { static Probe* value{}; return value; }
+        static void* snapshot(void*, void* timing)
+        {
+            *static_cast<PaceTiming*>(timing) = {9, active()->snapshot_ns};
+            return timing;
+        }
+        static bool schedule(void*, void*, uint8_t, void* timing, uint32_t index)
+        {
+            auto& p = *active();
+            auto deadline = p.snapshot_ns / 4 * index;
+            p.e.adjust_deadline(&deadline, timing, index, 4);
+            expect(deadline == 10'000'000LL * index, "90 ms snapshot must not stretch the 4x slots");
+            p.f.t = p.start + deadline / 1'000'000;
+            return true;
+        }
+        Probe() : e(f.clock(), {nullptr, schedule, nullptr, snapshot}, Fake::report, &f)
+        {
+            active() = this;
+            b.ctx[0x341] = 1;
+        }
+        ~Probe() { active() = nullptr; }
+        void present(int64_t at)
+        {
+            f.t = start = at;
+            store(b.ctx, 0x168 + 0x1b8, static_cast<float>(snapshot_ns / 1'000'000));
+            for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
+            expect(f.t == start + 20, "native-owned last is not paced twice");
+        }
+    } p;
+    for (int64_t at = 0; at <= 400; at += 40) p.present(at);
+    p.snapshot_ns = 90'000'000;
+    p.present(490);
+    p.present(530); // The native timing snapshot can still contain the hitch.
+    p.snapshot_ns = 40'000'000;
+    for (int64_t at = 570; at <= 5010; at += 40) p.present(at);
+    expect(p.e.counters().clamped == 2, "only stale hitch snapshots clamped");
+    expect(p.f.reports.size() == 1, "one scheduler reporting window");
+    const auto& line = p.f.reports.front();
+    expect(line.find("gap_avg_ms=10.00 gap_min_ms=10.00 gap_max_ms=10.00 gap_samples=") != std::string::npos,
+        "gap stats don't span missing last/original slots or the inter-burst hitch");
+    expect(line.find("hitches=1 unobserved_last=124") != std::string::npos,
+        "the window reports the hitch and excluded final slots explicitly");
+}
+
+void wall_hitch()
+{
+    Fake f;
+    Burst b;
+    PaceEngine e(f.clock(), {});
+    b.present(e, 1);
+    f.t = 40;
+    b.present(e, 1);
+    f.t = 90;
+    b.present(e, 2);
+    b.present(e, 3);
+    expect(f.waits == std::vector<int64_t>({50, 100, 110}),
+        "after an in-burst hitch the remaining slots do not bunch together");
 }
 
 void repeated_stalls()
@@ -388,6 +454,7 @@ int main()
         {"outside-text", [] { refusal(0x2000, false, "target_outside_text"); }},
         {"4x-stepping", stepping}, {"scheduler-gate", gated}, {"limiter-last", limiter},
         {"scheduler-deadlines", scheduled}, {"stats-and-median", stats},
+        {"scheduled-hitch", scheduled_hitch}, {"wall-hitch", wall_hitch},
         {"repeated-stalls", repeated_stalls}, {"startup-stall", startup_stall}
     };
     unsigned passed{};

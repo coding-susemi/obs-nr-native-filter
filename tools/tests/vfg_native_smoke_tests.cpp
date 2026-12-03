@@ -47,7 +47,7 @@ std::wstring secondary_monitor_id()
     return found;
 }
 
-enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary, MenuHold };
+enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary, MenuHold, LowRateMeasurement, Jitter30Measure, Steady60Measure };
 
 void wait_initialized(const std::wstring& logPath, Controller& controller)
 {
@@ -69,9 +69,12 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 {
     const bool hotfix = fixture == Fixture::Hotfix, wiring = fixture == Fixture::PacingAdaptive;
     const bool resync = fixture == Fixture::NrFixedResync, summaryOnly = fixture == Fixture::FrameSummary;
-    const bool slow4x = summaryOnly && mult == 4;
+    const bool jitter30 = fixture == Fixture::Jitter30Measure;
+    const bool ab = jitter30 || fixture == Fixture::Steady60Measure;
+    const bool measure = fixture == Fixture::LowRateMeasurement || ab;
+    const bool slow4x = (summaryOnly || measure) && mult == 4;
     const bool menuHold = fixture == Fixture::MenuHold;
-    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold;
+    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold || measure;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
@@ -86,7 +89,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     }
     if (resync || summaryOnly || menuHold)
         SetEnvironmentVariableW(L"OBS_NR_VFG_TRACE", summaryOnly ? L"0" : L"1");
-    SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr); // Verify auto-discovery of Veyra 2.1.9 runtime!
+    if (!ab)
+        SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr); // Verify auto-discovery of Veyra 2.1.9 runtime!
 
     const auto rtDir = Controller::find_runtime_dir();
     expect(!rtDir.empty(), "Controller::find_runtime_dir() returned empty");
@@ -141,7 +145,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         opts.hideFromCapture = 1;
     }
     if (scheduler) { opts.lowLatency = 0; opts.transportIntervalNs = 1'000'000'000 / transportHz; }
-    opts.pacingRepair = wiring;
+    opts.pacingRepair = wiring || ab;
+    if (ab) opts.fpsOverlay = 0;
     opts.adaptiveFg = wiring;
     opts.adaptiveTargetFps = wiring ? 60u : 0u;
     Controller controller(opts);
@@ -175,12 +180,26 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const uint32_t count = menuHold ? resume + 10 : slow4x ? 660 : summaryOnly ? 340 :
         parity ? (warmupCount + 120) : hotfix ? 360 : wiring ? 180 : cadence ? 96 : 45;
     uint64_t measureStartNs = 0;
+    uint32_t nextUniqueTick = 0, jitterUnique = 0;
+    struct InputSample { uint64_t target, arrival; bool repeat, accepted; };
+    std::vector<InputSample> inputSamples;
+    if (ab) inputSamples.reserve(count);
     HANDLE paceTimer = (parity || slow4x || menuHold)
         ? CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
         : nullptr;
     struct TimerClose { HANDLE h; ~TimerClose() { if (h) CloseHandle(h); } } paceTimerGuard{paceTimer};
     for (uint32_t f = 0; f < count; ++f) {
-        const auto ts = start + uint64_t{f} * 1'000'000'000 / transportHz;
+        uint64_t jitterOffset = 0;
+        if (jitter30 && f == nextUniqueTick) {
+            if (f) ++jitterUnique;
+            const auto phase = jitterUnique % 60;
+            // At 60 Hz transport: 3 ticks then 1 tick, and two nearby 1-tick gaps.
+            // During measurement delay the 3-tick original another 100 us.
+            nextUniqueTick += f < 120 ? 2u : phase == 24 ? 3u :
+                (phase == 25 || phase == 44 || phase == 45) ? 1u : 2u;
+            if (f >= 120 && phase == 25) jitterOffset = 100'000;
+        }
+        const auto ts = start + uint64_t{f} * 1'000'000'000 / transportHz + jitterOffset;
         if (cadence || parity || menuHold) {
             while (clock_ns() < ts) {
                 const auto rem = ts - (std::min)(ts, clock_ns());
@@ -202,7 +221,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
                 mult, static_cast<unsigned long long>(measureStartNs), warmupCount + 1, count);
         }
         // NrFixedResync extends one picture to a third tick without an IPC gap.
-        const uint32_t unique = menuHold ? (f < resume ? (std::min)(f, lastMoving) : f - (resume - lastMoving - 1)) :
+        const uint32_t unique = jitter30 ? jitterUnique : menuHold ? (f < resume ? (std::min)(f, lastMoving) : f - (resume - lastMoving - 1)) :
             resync ? (f - (f >= phaseFlip ? 1u : 0u)) / 2 :
             wiring ? (f / 4 * 2 + (f % 4 != 0)) : cadence ? f * cadence / 60 : f;
         const bool repeat = unique == last;
@@ -257,6 +276,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         const auto pub = producer.publish(tex.Get(), ts, now, discontinuity,
             cadence || menuHold ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
         expect(pub == ipc::Status::Ok || pub == ipc::Status::Dropped, "publish");
+        if (ab) inputSamples.push_back({ts, now, repeat, pub == ipc::Status::Ok});
         if (resync && f <= phaseFlip + 4) expect(pub == ipc::Status::Ok, "phase flip fixture must not lose a transport tick");
         if (menuHold) expect(pub == ipc::Status::Ok, "menu hold fixture must not lose a transport tick");
         if (pub == ipc::Status::Ok) {
@@ -284,6 +304,65 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (ab) {
+        expect(content.find("pacing_repair=1 adaptive_fg=0") != std::string::npos, "missing pacing repair configuration");
+        expect(content.find("fallback_1x") == std::string::npos, "backend fell back to 1x");
+        std::printf("VFG_AB workload=%s mult=4 transport_hz=60 size=2560x1440 first_serial=121 last_serial=600 accepted=%u repeated=%u\n",
+            jitter30 ? "jitter30" : "steady60", accepted, repeated);
+        for (size_t i = 0; i < inputSamples.size(); ++i) {
+            const auto& s = inputSamples[i];
+            std::printf("INPUT serial=%zu target_ns=%llu arrival_ns=%llu repeat=%d accepted=%d\n",
+                i + 1, static_cast<unsigned long long>(s.target), static_cast<unsigned long long>(s.arrival),
+                s.repeat ? 1 : 0, s.accepted ? 1 : 0);
+        }
+        return;
+    }
+    if (measure) {
+        // Same post-acquisition input serials on both executables, not two
+        // independently aligned wall-clock summary windows. Log both drops
+        // and output volume so dropping whole pairs cannot look like success.
+        const auto field = [](const std::string& line, const char* key) {
+            const auto at = line.find(key);
+            expect(at != std::string::npos, "missing low-rate trace field");
+            return std::stoull(line.substr(at + std::strlen(key)));
+        };
+        std::vector<uint64_t> latency, stageDelay;
+        unsigned ok{}, late{}, busy{}, originalLate{}, pairDrop{}, overlaps{};
+        unsigned lastPresented{};
+        std::istringstream lines(content);
+        for (std::string line; std::getline(lines, line);) {
+            if (!line.starts_with("event=") || line.find(" b=") == std::string::npos) continue;
+            const auto b = field(line, " b=");
+            const bool original = line.starts_with("event=present_original ");
+            if (original) lastPresented = static_cast<unsigned>(b);
+            if (b < 301 || b > 600) continue;
+            if (original || line.starts_with("event=stage_queued ")) {
+                const auto delta = field(line, " qpc_ns=") - field(line, " b_arrival_ns=");
+                if (original) latency.push_back(delta);
+                else {
+                    stageDelay.push_back(delta);
+                    if (field(line, " a=") > lastPresented) ++overlaps;
+                }
+            } else if (line.starts_with("event=present_vfg_subframe ")) ++ok;
+            else if (line.starts_with("event=drop_vfg_subframe_late ")) ++late;
+            else if (line.starts_with("event=drop_vfg_present_busy ")) ++busy;
+            else if (line.starts_with("event=drop_original_late ")) ++originalLate;
+            else if (line.starts_with("event=drop_vfg_")) ++pairDrop;
+        }
+        expect(latency.size() >= 100 && stageDelay.size() >= 100 && ok > 250, "insufficient low-rate measurement samples");
+        std::sort(latency.begin(), latency.end());
+        std::sort(stageDelay.begin(), stageDelay.end());
+        const auto msAt = [](const auto& v, size_t percentile) {
+            return static_cast<double>(v[(v.size() * percentile + 99) / 100 - 1]) / 1e6;
+        };
+        std::printf("VFG_30HZ_4X first_serial=301 last_serial=600 originals=%zu staged=%zu sub_ok=%u sub_late=%u "
+            "sub_busy=%u drop_orig_late=%u pair_drop=%u stage_before_predecessor_original=%u "
+            "arrival_to_original_p50_ms=%.3f arrival_to_original_p95_ms=%.3f arrival_to_original_max_ms=%.3f "
+            "arrival_to_stage_p50_ms=%.3f arrival_to_stage_p95_ms=%.3f\n", latency.size(), stageDelay.size(), ok, late,
+            busy, originalLate, pairDrop, overlaps, msAt(latency, 50), msAt(latency, 95), msAt(latency, 100),
+            msAt(stageDelay, 50), msAt(stageDelay, 95));
+        return;
+    }
     if (menuHold) {
         struct Tick {
             unsigned same{}, original{}, repeat{}, synthetic{}, discontinuity{};
@@ -374,6 +453,9 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         if (slow4x) {
             expect(content.find("size=2560x1440 quality=1 ") != std::string::npos &&
                 content.find("batch_capacity=1") != std::string::npos, "1440p Medium 4x GPU fixture initialized");
+            const auto tail = line.find(" tail_enqueues=");
+            expect(tail != std::string::npos && std::stoull(line.substr(tail + std::strlen(" tail_enqueues="))) > 0,
+                "locked 30 Hz must enqueue a successor before its predecessor's original");
             expect(subOk >= originals * 5 / 2 && subLate <= 3 && dropLate == 0 && resets == 0,
                 "30 Hz 4x keeps synthetic slots on time (at most one pair of host jitter per window)");
         }
@@ -528,13 +610,16 @@ int wmain(int argc, wchar_t** argv)
         const bool resync = argc == 4 && std::wstring_view(argv[3]) == L"--nr-fixed-resync";
         const bool summary = argc == 4 && std::wstring_view(argv[3]) == L"--frame-summary";
         const bool slow4x = argc == 4 && std::wstring_view(argv[3]) == L"--30fps-1440p-4x";
+        const bool measure = argc == 4 && std::wstring_view(argv[3]) == L"--30fps-1440p-4x-measure";
+        const bool jitter30 = argc == 4 && std::wstring_view(argv[3]) == L"--jitter30-4x-measure";
+        const bool steady60 = argc == 4 && std::wstring_view(argv[3]) == L"--steady60-4x-measure";
 #ifdef OBS_NR_VFG_QA_ACTION
         constexpr bool allowPrimary = false;
 #else
         const bool allowPrimary = (argc == 4 && std::wstring_view(argv[3]) == L"--allow-primary") ||
             (parity && argc == 5 && std::wstring_view(argv[4]) == L"--allow-primary");
 #endif
-        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x ||
+        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x || measure || jitter30 || steady60 ||
             (parity && (argc == 4 || allowPrimary)) || (allowPrimary && argc == 4),
             "usage: vfg_native_smoke_tests <presenter.exe> <log_dir> [--cadence|--pacing-adaptive|--split-telemetry|--1440p-4x|--1440p-4x-high|--parity [--allow-primary]|--allow-primary]");
         const std::wstring presenter = argv[1];
@@ -543,10 +628,19 @@ int wmain(int argc, wchar_t** argv)
         expect(allowPrimary || !monId.empty(), "no active secondary display");
         expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", monId.empty() ? nullptr : monId.c_str()) != FALSE,
             "set QA monitor override");
-        if (resync || summary || slow4x) {
+        if (jitter30 || steady60) {
+            const auto dir = std::filesystem::absolute(logDir);
+            std::filesystem::create_directories(dir);
+            expect(SetEnvironmentVariableW(L"TEMP", dir.c_str()) && SetEnvironmentVariableW(L"TMP", dir.c_str()),
+                "isolate A/B presenter TEMP");
+            run_multiplier(4, presenter, (dir / L"obs-nr-vfg-presenter.log").wstring(), monId,
+                jitter30 ? 30u : 60u, Quality::Medium, jitter30 ? Fixture::Jitter30Measure : Fixture::Steady60Measure);
+            return 0;
+        }
+        if (resync || summary || slow4x || measure) {
             std::filesystem::create_directories(logDir);
-            run_multiplier(slow4x ? 4 : 2, presenter, (logDir / (resync ? L"nr-fixed-resync.log" : L"obs-nr-vfg-presenter.log")).wstring(),
-                monId, 30, Quality::Medium, resync ? Fixture::NrFixedResync : Fixture::FrameSummary);
+            run_multiplier(slow4x || measure ? 4 : 2, presenter, (logDir / (resync ? L"nr-fixed-resync.log" : L"obs-nr-vfg-presenter.log")).wstring(),
+                monId, 30, Quality::Medium, measure ? Fixture::LowRateMeasurement : resync ? Fixture::NrFixedResync : Fixture::FrameSummary);
             return 0;
         }
         if (nrDedup) {

@@ -478,7 +478,8 @@ void frames(Feed& f)
     // second pair while the current one presents pushes that pair's subframes
     // past their cutoffs: +0.6..+2.3 ms original latency and late drops against
     // the single-pair baseline. 2x's ~8.3 ms windows absorb the overlap, so
-    // only the 4x path stays single-pair.
+    // 4x stays single-pair by default. The locked 30/24 Hz tail below is
+    // the only exception; it never runs a second CUDA enqueue on this CPU.
     const size_t backendCapacity = vfg ? vfg->max_in_flight_pairs() : 1;
     const size_t batchCapacity = mult == max_multiplier ? 1 : backendCapacity;
     const LONG reportedHudLock = hudLockSupported ? InterlockedCompareExchange(&f.view.hudLock, 0, 0) : 0;
@@ -513,7 +514,7 @@ void frames(Feed& f)
         }
     }
     bool shown = false;
-    bool validSharedChain = false;
+    bool validSharedChain = false, xefgHeldAnchor = false;
     ContentHistory history;
     PresenterCadence cadence;
     OriginalLateness originalLateness;
@@ -558,7 +559,7 @@ void frames(Feed& f)
     bool wasLive = false;
     uint64_t dedupSamples = 0, repeats = 0, decimated = 0;
     struct FrameSummary {
-        uint64_t originals{}, repeats{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropOrigLate{}, dropFlow{}, resets{};
+        uint64_t originals{}, repeats{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropOrigLate{}, dropFlow{}, resets{}, tailEnqueues{};
     } summary;
     const bool summarizeFrames = vfg && !vfg->owns_presentation();
     uint64_t summaryStart = clock_ns();
@@ -632,6 +633,7 @@ void frames(Feed& f)
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
         sawRepeat = staticHold = menuHold = false;
         validSharedChain = false;
+        xefgHeldAnchor = false;
     };
     const auto recover_late = [&](uint64_t overdueNs) {
         if (originalLateness.requires_reset(overdueNs)) {
@@ -646,6 +648,7 @@ void frames(Feed& f)
         if (incoming) incoming->compareStart = 0;
         hudReset = true;
         validSharedChain = false;
+        xefgHeldAnchor = false;
         lastOriginalTarget = 0;
     };
     const auto ingest = [&] {
@@ -811,7 +814,15 @@ void frames(Feed& f)
             static_cast<unsigned>(lastMode), dedupSamples, repeats, decimated, contentFps, int(halfRate.first.has_value()),
             flowUnavailable);
     };
-    const auto admit = [&](bool canQueue) {
+    const auto overlap_tail = [&] {
+        if (f.view.backend != Backend::NativeVfg || mult != max_multiplier || backendCapacity < 2 ||
+            queue.size() != 1 || lastLockedPeriod < period_30hz) return false;
+        const auto& p = queue.front();
+        // Check the time *after* servicing any prior slot. Don't spend even
+        // the staging/driver dispatch cost in the last millisecond before N.
+        return p.ticket && p.plan.can_stage_tail(lastLockedPeriod, p.nextSub, clock_ns());
+    };
+    const auto admit = [&](bool canQueue, bool overlap) {
         const auto b = incoming->copy.frame;
         const auto index = incoming->index;
         auto continuous = incoming->continuous;
@@ -848,12 +859,12 @@ void frames(Feed& f)
             previousObsTick && tick > previousObsTick ? tick - previousObsTick : 0;
         const bool transport60 = interval >= 16'393'443 && interval <= 16'949'152;
         const bool fixed = transport60 && mode == DedupMode::Fixed60To30;
-        bool same = false;
+        const bool xefg = f.view.backend == Backend::XeFg;
+        bool same = false, comparedSame = false;
         if ((interpolate || telemetry.hudLock) && anchor) {
             if (!incoming->compareStart) {
-                // At 30/24 Hz 4x, the previous original still owns the only
-                // synthesis batch slot. Run the next comparison while it
-                // waits to present, without starting a second CUDA batch.
+                // Compare into a separate shot slot even when synthesis
+                // must wait for the current pair's tail.
                 while (std::any_of(queue.begin(), queue.end(), [&](const auto& p) {
                     return p.ticket && p.shotParity == shotParity;
                 })) ++shotParity;
@@ -864,12 +875,13 @@ void frames(Feed& f)
                     shotParity, anchor->index)) return false;
                 incoming->compareStart = clock_ns();
             }
-            if (!canQueue) return false;
+            if (!canQueue || (overlap && !overlap_tail())) return false;
             const auto compared = gpu.compare_result();
             if (!compared) return false;
             comparedNs = clock_ns(); compareWorkNs = comparedNs - incoming->compareStart;
             telemetry.shotSlot = shotParity = compared->parity; telemetry.shotCut = compared->cut;
-            same = compared->same || (mode != DedupMode::OffExact && nrDedupReused);
+            comparedSame = compared->same;
+            same = comparedSame || (mode != DedupMode::OffExact && nrDedupReused);
         } else {
             if (!canQueue) return false;
             if (incoming->compareStart) gpu.discard_compare();
@@ -889,13 +901,33 @@ void frames(Feed& f)
             b.timestampNs - lastChangedNs >= 120 * ms;
         const bool skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
         ++dedupSamples;
-        if ((skip || held) && anchor) {
+        const auto& flow = imported[index];
+        const bool flowCut = telemetry.shotCut || flow.shotCut;
+        const bool hardFlowBreak = flowCut || flow.provenance == ipc::FlowProvenance::Reset ||
+            flow.provenance == ipc::FlowProvenance::Discontinuity ||
+            (flow.provenance == ipc::FlowProvenance::Valid && (flow.reset || !rawValidFlow));
+        if ((skip || held) && anchor && !(xefg && hardFlowBreak)) {
             if (same) { ++repeats; ++summary.repeats; }
             else { ++decimated; ++summary.decimated; }
             if (lastChangedNs && b.timestampNs >= lastChangedNs && b.timestampNs - lastChangedNs >= 500 * ms) staticHold = true;
             contentFps = rate.observe(b.timestampNs, uniqueOrdinal, staticHold);
             sawRepeat = true;
             if (!continuous || telemetry.shotCut) validSharedChain = false;
+            if (xefg && continuous) {
+                const bool adjacentToAnchor = b.serial - anchor->frame.serial == 1;
+                const bool heldPrevious = flow.owner == ipc::FlowOwner::NrOwned &&
+                    flow.provenance == ipc::FlowProvenance::HeldPrevious;
+                // HeldPrevious can also mean a failed import. Its original
+                // still resets XeFG; let the next fresh guide recover only
+                // across one skipped NR repeat proven to match that anchor.
+                if (anchor->frame.flow.owner == ipc::FlowOwner::NrOwned &&
+                    anchor->frame.flow.provenance == ipc::FlowProvenance::HeldPrevious) {
+                    validSharedChain = xefgHeldAnchor && !held && nrDedupReused && comparedSame && adjacentToAnchor;
+                } else if (!nrDedupReused && !(heldPrevious && comparedSame && adjacentToAnchor) &&
+                        (!comparedSame || (flow.owner == ipc::FlowOwner::NrOwned && !rawValidFlow))) {
+                    validSharedChain = false;
+                }
+            }
             record_input(same ? "repeat_input" : "decimate_input");
             if (!interpolate || split || held) {
                 auto& p = queue.emplace_back(PendingPair{*anchor, {b, index}, telemetry, {}, b.arrivalNs + 50 * ms});
@@ -909,9 +941,12 @@ void frames(Feed& f)
         // so, therefore an unmatched/held pair must show the original frame with
         // reset history rather than duplicating its device analysis locally.
         FlowRouting routing = flow_routing(imported[index]);
-        const bool bridgedDedupPair = rawValidFlow && continuous && validSharedChain && anchor.has_value();
+        const bool bridgedDedupPair = rawValidFlow && continuous && validSharedChain && anchor.has_value() &&
+            !(xefg && (flowCut || flow.reset));
         if (routing == FlowRouting::Shared && !incoming->sharedPair && !bridgedDedupPair)
             routing = FlowRouting::NrUnavailable;
+        xefgHeldAnchor = xefg && anchor && validSharedChain && continuous && !flowCut &&
+            flow.owner == ipc::FlowOwner::NrOwned && flow.provenance == ipc::FlowProvenance::HeldPrevious;
         validSharedChain = (routing == FlowRouting::Shared) || (rawValidFlow && (!anchor || continuous));
         if (routing == FlowRouting::NrUnavailable) {
             ++flowUnavailable;
@@ -954,9 +989,12 @@ void frames(Feed& f)
         // A live-anchor session accepts the 24 Hz band's alternating 33/50 ms
         // transport ticks; liveAnchor=0 keeps the pre-v5 gate so a 17/50 ms
         // dedup burst is a discontinuity, not a 30 Hz cadence lock.
-        const auto lockedPeriod = interpolate ? cadence.observe(timestamp,
-            live ? cadence_max_interval_live_ns : cadence_max_interval_legacy_ns,
-            continuous && !repairing && mode != DedupMode::OffExact && !telemetry.shotCut) : 0;
+        const auto intervalLimit = live ? cadence_max_interval_live_ns : cadence_max_interval_legacy_ns;
+        const bool cleanDedup = continuous && mode != DedupMode::OffExact && !telemetry.shotCut;
+        const bool repairTail = repairing && live && cleanDedup && mult == 4 && f.view.backend == Backend::NativeVfg;
+        const auto lockedPeriod = !interpolate ? 0 : repairTail ?
+            cadence.observe_repaired(timestamp, b.timestampNs, intervalLimit) :
+            cadence.observe(timestamp, intervalLimit, cleanDedup && !repairing);
         if (lockedPeriod && lockedPeriod != lastLockedPeriod) {
             trace(f, "event=cadence_locked period_ns=%llu repairing=%d\n",
                 static_cast<unsigned long long>(lockedPeriod), repairing ? 1 : 0);
@@ -1019,8 +1057,8 @@ void frames(Feed& f)
         }
         // A bunched callback can reseed the cadence estimator before the front
         // original. Never schedule its successor's first slot in that old pair.
-        if (!queue.empty() && plan.originalNs && plan.target(1) <= predecessor)
-            plan.originalNs = predecessor + plan.periodNs;
+        if (!queue.empty())
+            plan.follow_queued(predecessor, repairTail && lockedPeriod >= period_30hz && activeMult == 4 && !adaptive);
         record_input();
         if (dedupSamples % 30 == 0) log_dedup();
         const auto fid = ++reflexFrameId;
@@ -1030,7 +1068,9 @@ void frames(Feed& f)
         pending.resetHud = hudReset || telemetry.shotCut || !anchor;
         pending.discontinuity = !continuous;
         if (telemetry.hudLock) hudReset = false;
-        reflex.sleep(clock_ns(), clock_ns);
+        // Reflex sleep is a pacing wait, not a submission dependency. The
+        // queued predecessor already paces this overlap; never sleep across it.
+        if (!overlap) reflex.sleep(clock_ns(), clock_ns);
         reflex.marker(ReflexMarker::SimulationStart, fid);
         reflex.marker(ReflexMarker::SimulationEnd, fid);
         reflex.marker(ReflexMarker::RenderSubmitStart, fid);
@@ -1043,12 +1083,27 @@ void frames(Feed& f)
             const auto& a = anchor->frame;
             const auto stageStart = clock_ns();
             const bool pairLate = stageStart >= plan.synthetic_cutoff(activeMult - 1);
-            const FgPairDesc pair{gpu.input[anchor->index].Get(), gpu.input[index].Get(), a.serial, b.serial, activeMult,
+            FgPairDesc pair{gpu.input[anchor->index].Get(), gpu.input[index].Get(), a.serial, b.serial, activeMult,
                 !continuous, telemetry.shotCut, imported[index],
                 [&] { record(f, "stage_queued", b, &a, 0, telemetry, clock_ns() - stageStart); },
-                [&](uint64_t workNs) { record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs); }};
+                {}, overlap};
+            if (f.trace.enabled && overlap) {
+                pair.onEnqueued = [&f, b, a, telemetry](uint64_t workNs, uint64_t endNs) {
+                    record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs, endNs);
+                };
+            } else if (f.trace.enabled) {
+                pair.onEnqueued = [&](uint64_t workNs, uint64_t endNs) {
+                    record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs, endNs);
+                };
+            }
             if (const auto ticket = pairLate ? std::nullopt : vfg->try_submit_pair(pair, anchor->index, index)) {
                 pending.ticket.emplace(*ticket);
+                if (overlap) {
+                    ++summary.tailEnqueues;
+                    trace(f, "event=tail_staged b=%llu predecessor_b=%llu stage_start_ns=%llu stage_return_ns=%llu "
+                        "predecessor_due_ns=%llu\n", b.serial, queue.front().currFrame.frame.serial, stageStart,
+                        clock_ns(), queue.front().plan.originalNs);
+                }
                 retired[ticket->slotParity].reset(); // The backend proved both GPU timelines complete.
                 trace(f, "event=pair_admitted b=%llu bank=%u shot_slot=%u depth=%zu prior_fence=%llu completed=%llu\n",
                     b.serial, ticket->slotParity, shotParity, queue.size(), lastRetire[ticket->slotParity], pairRetireFence->GetCompletedValue());
@@ -1079,9 +1134,10 @@ void frames(Feed& f)
         const auto now = clock_ns();
         if (summarizeFrames && now - summaryStart >= 5000 * ms) {
             fprintf(f.log, "event=vfg_frame_summary window_ms=%llu backend=%s originals=%llu repeats=%llu decimated=%llu "
-                "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f\n",
+                "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f tail_enqueues=%llu\n",
                 (now - summaryStart) / ms, vfg->name(), summary.originals, summary.repeats, summary.decimated,
-                summary.subOk, summary.subLate, summary.subBusy, summary.dropOrigLate, summary.dropFlow, summary.resets, contentFps);
+                summary.subOk, summary.subLate, summary.subBusy, summary.dropOrigLate, summary.dropFlow, summary.resets, contentFps,
+                summary.tailEnqueues);
             summary = {};
             summaryStart = now;
         }
@@ -1112,12 +1168,13 @@ void frames(Feed& f)
             if (!incoming) ingest();
             if (!f.active()) break;
             const bool advanced = !queue.empty() && advance(wake);
-            const bool canQueue = queue.size() < batchCapacity;
-            const bool canCompareAhead = incoming && !canQueue && vfg && !vfg->owns_presentation() &&
+            const bool overlap = incoming && overlap_tail();
+            const bool canQueue = queue.size() < batchCapacity || overlap;
+            const bool canCompareAhead = incoming && !canQueue && queue.size() == 1 && vfg && !vfg->owns_presentation() &&
                 lastPeriod >= period_30hz && mult == max_multiplier && !incoming->compareStart;
-            const bool admitted = incoming && (canQueue || canCompareAhead) && admit(canQueue);
+            const bool admitted = incoming && (canQueue || canCompareAhead) && admit(canQueue, overlap);
             if (advanced || admitted) { f.beat(); continue; }
-            if (incoming && queue.size() < batchCapacity) wake = std::min(wake, clock_ns() + 350'000);
+            if (incoming && canQueue) wake = std::min(wake, clock_ns() + 350'000);
         }
         f.beat();
         scheduler_wait(wake, paceTimer.h, {f.parent, consumer.frame_event(), compareReady.h});

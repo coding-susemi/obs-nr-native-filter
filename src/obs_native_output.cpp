@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "obs_native_output.h"
 #include "nr_flow_broker.h"
+#include "nr_reuse_diagnostics.h"
 #include <obs.h>
 #include <algorithm>
 #include <list>
@@ -18,7 +19,7 @@ struct Record {
     std::shared_ptr<interop::Bridge> bridge;
     bool timelineLogged=false;
     bool warmupObserved=false;
-    bool reuseLogged=false;
+    bool reuseCounted=false;
 };
 unsigned long long u64(uint64_t x) { return static_cast<unsigned long long>(x); }
 long long qpc(int64_t x) { return static_cast<long long>(x); }
@@ -234,6 +235,7 @@ struct NativeOutput::Impl {
     std::optional<FrameKey> previousKey;
     ID3D11Texture2D* nrTarget=nullptr; // output texture whose content is an NR frame (deadline-miss hold)
     uint64_t nrTargetTick=0;unsigned nrHeld=0;uint64_t heldFrames=0;
+    ReuseDiagnostics reuse;
     int64_t lastArrival=0,lastNr=0;
     uint32_t requestedPasses=1;
     bool workBlocked=false;
@@ -348,8 +350,7 @@ struct NativeOutput::Impl {
             }
             const auto physical=r.bridge->ownership(r.ticket.slot);
             if(!physical.key || *physical.key!=r.ticket.key) continue;
-            if(r.job->reused && r.job->eligible && !r.reuseLogged) {
-                r.reuseLogged=true;
+            if(r.job->reused && r.job->eligible && reuse.first_in_epoch(r.ticket.key.historyEpoch,r.reuseCounted)) {
                 blog(LOG_INFO,"[obs-nr-filter] nr_reused instance=%llu serial=%llu ingress=%llu history=%llu",
                     u64(instance),u64(r.ticket.key.submissionSerial),u64(r.ticket.key.frame.ingressSequence),u64(r.ticket.key.historyEpoch));
             }
@@ -845,6 +846,7 @@ model::PassStatus NativeOutput::pass_status() const {
 std::string NativeOutput::diag() const {
     const auto& p=*impl_;const auto c=p.pipeline?p.pipeline->counters():pipeline::Counters{};
     std::string s=" diag adm="+std::to_string(p.diagAdmit)+" refused="+std::to_string(p.diagRefused)+" noadm="+std::to_string(p.diagNoAdmit)+" disp="+std::to_string(c.dispatches)+" sel="+std::to_string(c.selections);
+    s+=" reused_total="+std::to_string(p.reuse.total);
     for(size_t i=0;i<32;++i)if(p.diagReason[i])s+=" r"+std::to_string(i)+"="+std::to_string(p.diagReason[i]);
     if(p.active && p.active->model)s+=p.active->model->diag();
     return s;

@@ -231,6 +231,14 @@ void cadence_schedule(){
  expect(!plan_cadence(start,0,0,4).target(1)&&!plan_cadence(start,0,20'500'000,4).target(1),
   "unacquired or unsupported cadence creates no synthetic slot");
  const auto tight=plan_cadence(start,0,period_60hz,4);
+  for(const auto period:{period_60hz,period_40hz,period_30hz,period_24hz}){
+   const auto plan=plan_cadence(start,0,period,4);
+   const auto early=plan.originalNs-5'000'000;
+   expect(plan.can_stage_tail(period,4,early)==(period>=period_30hz),"only 30/24 Hz have a native 4x staging tail");
+   expect(!plan.can_stage_tail(0,4,early)&&!plan.can_stage_tail(period,3,early)&&
+    !plan.can_stage_tail(period,4,plan.originalNs-1'000'000)&&!plan.can_stage_tail(period,4,plan.originalNs+1),
+    "no speculative enqueue with an unconfirmed cadence, an outstanding subframe, or an imminent original");
+  }
  constexpr std::array<uint64_t,5> targets{0,1'009'166'666,1'013'333'333,1'017'500'000,1'021'666'667};
  constexpr std::array<uint64_t,5> cutoffs{0,1'013'083'333,1'017'250'000,1'021'416'667,0};
  for(uint32_t slot=0;slot<=4;++slot)

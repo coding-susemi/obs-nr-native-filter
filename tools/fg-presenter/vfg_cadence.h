@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -71,6 +72,8 @@ class PresenterCadence {
     UniqueCadence estimator_;
     uint64_t last_{}, locked_{};
     bool bridged_{};
+    uint64_t lastRaw_{}, stableRawBand_{};
+    unsigned rawRun_{}, earlyHistory_{};
 public:
     void reset() noexcept { *this = {}; }
 
@@ -85,6 +88,44 @@ public:
         }
         bridged_ = false;
         return locked_ = estimator_.observe(timestampNs, intervalLimit);
+    }
+
+    // The fit can lag a real rate change, or move several corrected PTS after
+    // just one noisy arrival. Count independent evidence on the source clock;
+    // keep feeding the corrected estimator so quantized 17/33 and 33/50
+    // patterns can still establish their own cadence.
+    [[nodiscard]] uint64_t observe_repaired(uint64_t pts, uint64_t raw, uint64_t limit) noexcept
+    {
+        const auto gap = raw > lastRaw_ ? raw - lastRaw_ : 0;
+        const auto previous = locked_;
+        if (!lastRaw_ || gap < 6'000'000 || gap > 90'000'000 || (gap > limit && bridged_)) {
+            reset();
+            lastRaw_ = raw;
+            return observe(pts, limit, false);
+        }
+        lastRaw_ = raw;
+        uint64_t band = 0;
+        for (const auto [period, tolerance] : detail::cadence_bands) {
+            if (gap >= period - tolerance && gap <= period + tolerance) { band = period; break; }
+        }
+        rawRun_ = band == stableRawBand_ ? std::min(rawRun_ + 1, 4u) : 1;
+        stableRawBand_ = band;
+        const auto estimated = observe(pts, limit, previous >= period_30hz);
+        bridged_ = gap > limit;
+        if (rawRun_ == 4 && band) {
+            earlyHistory_ = 0;
+            return locked_ = band;
+        }
+        if (previous >= period_30hz) {
+            // A third short interval in six unique frames is not isolated.
+            // Counting a window (not a streak) also releases a 30->40 Hz
+            // transition represented by alternating short and normal ticks.
+            earlyHistory_ = ((earlyHistory_ << 1) | (gap + 2'750'000 < previous)) & 0x3f;
+            if (std::popcount(earlyHistory_) <= 2 &&
+                (gap <= previous + 2'750'000 || bridged_ || estimated == previous))
+                return locked_ = previous;
+        } else earlyHistory_ = 0;
+        return estimated;
     }
 };
 
@@ -107,10 +148,31 @@ public:
 struct CadencePlan {
     uint64_t originalNs{}, periodNs{};
     uint32_t multiplier{};
+    uint64_t spanNs{}; // Only compressed during recovery from bunched originals.
+    void follow_queued(uint64_t predecessor, bool recoverSlowTail) noexcept
+    {
+        if (!originalNs || target(1) > predecessor) return;
+        if (recoverSlowTail) {
+            // Advancing by a full locked period here permanently carries an
+            // early original's phase debt forward. Recover at most one slot
+            // per pair, keeping all four deadlines ordered after the front.
+            const auto available = originalNs > predecessor ? originalNs - predecessor : 0;
+            spanNs = std::max(3 * periodNs / 4, available);
+        }
+        originalNs = predecessor + (spanNs ? spanNs : periodNs);
+    }
+    // The slow 4x tail can stage a successor, but never while a synthetic
+    // slot remains, on a provisional/40 Hz cadence, or just before Present.
+    [[nodiscard]] bool can_stage_tail(uint64_t lockedPeriod, unsigned nextSub, uint64_t now) const noexcept
+    {
+        return multiplier == 4 && nextSub == multiplier && lockedPeriod >= period_30hz && periodNs >= period_30hz &&
+            originalNs > now && originalNs - now > 1'000'000;
+    }
     // Slots 1..multiplier-1 are synthetic; multiplier is the original.
     [[nodiscard]] uint64_t target(uint32_t slot) const noexcept
     {
-        return slot && slot <= multiplier ? originalNs - periodNs + periodNs * slot / multiplier : 0;
+        const auto span = spanNs ? spanNs : periodNs;
+        return slot && slot <= multiplier ? originalNs - span + span * slot / multiplier : 0;
     }
 
     [[nodiscard]] uint64_t synthetic_cutoff(uint32_t slot) const noexcept

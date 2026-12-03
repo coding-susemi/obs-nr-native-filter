@@ -76,10 +76,11 @@ struct FgPairDesc {
     // Shared NVOF pair routed to this backend. Defaults to a legacy consumer
     // fallback so backends that ignore the field keep their previous behaviour.
     ImportedFlow flow{};
-    // Optional synchronous notifications at staging admission and backend
-    // enqueue completion. Enqueue time excludes staging and its notification.
+    // Staging and completion notifications both run on the presenter. A
+    // deferred completion reports the worker's actual end time, not poll time.
     std::function<void()> onStageQueued{};
-    std::function<void(uint64_t workNs)> onEnqueued{};
+    std::function<void(uint64_t workNs, uint64_t endNs)> onEnqueued{};
+    bool deferNativeEnqueue{};
 };
 
 // One original frame that a presentation-owning backend must display. The

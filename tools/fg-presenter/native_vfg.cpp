@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <intrin.h>
 #include <string>
 #include <vector>
@@ -193,6 +194,22 @@ struct NativeVfg::Impl {
     uint64_t nextPairId{};
     bool failed{}, pending{};
     unsigned version{};
+    struct EnqueueTimes { uint64_t workNs, endNs; };
+    std::future<EnqueueTimes> enqueue;
+    size_t enqueueBank{};
+    decltype(FgPairDesc::onEnqueued) notifyEnqueued;
+
+    // One effect and one CUDA stream: even a synchronous submission must not
+    // rebind the effect while the prior CPU enqueue is still issuing commands.
+    bool finish_enqueue(bool wait = false)
+    {
+        if (!enqueue.valid()) return true;
+        if (!wait && enqueue.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return false;
+        const auto times = enqueue.get();
+        if (notifyEnqueued) notifyEnqueued(times.workNs, times.endNs);
+        notifyEnqueued = {};
+        return true;
+    }
 
     Impl(Gpu& owner, uint32_t limit) : gpu(owner), ceiling(limit), activeMultiplier(limit) {}
 
@@ -261,6 +278,9 @@ struct NativeVfg::Impl {
 
     ~Impl()
     {
+        // Fault unwinding can bypass synchronize(). Never release a live CPU
+        // job's owner; the existing pending-work fail-fast still covers GPU use.
+        if (enqueue.valid()) enqueue.wait();
         if (retained && cuCtxPushCurrent && cuCtxPopCurrent) {
             CUcontext prev{};
             if (cuCtxPushCurrent(cudaContext) == CUDA_SUCCESS) {
@@ -477,6 +497,7 @@ std::optional<FgPairTicket> NativeVfg::submit_pair(const FgPairDesc& pair, unsig
     auto& p = *impl_;
     if (pair.effectiveMultiplier < 2 || pair.effectiveMultiplier > p.ceiling)
         check(E_INVALIDARG, "Native VFG pair multiplier");
+    if (!p.finish_enqueue()) return {};
     size_t bankIndex = p.banks.size();
     for (size_t b = 0; b < p.banks.size(); ++b) {
         if (p.bank_available(b)) {
@@ -498,29 +519,42 @@ std::optional<FgPairTicket> NativeVfg::submit_pair(const FgPairDesc& pair, unsig
     p.failed = true;
     check(p.gpu.drawQueue->Signal(p.stageFence.Get(), stageFence), "CUDA staging fence signal");
     if (pair.onStageQueued) pair.onStageQueued();
-    const auto enqueueStart = clock_ns();
-    {
-        Impl::CtxGuard ctx(p);
-        CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
-        wait.params.fence.value = stageFence;
-        p.cu_check(p.cuWaitExternalSemaphoresAsync(&p.stageSemaphore, &wait, 1, p.stream), "cuWaitExternalSemaphoresAsync");
-        p.cv_check(p.setImage(p.effect, "SrcImage0", bank.mapped[0].image), "SetImage SrcImage0");
-        p.cv_check(p.setImage(p.effect, "SrcImage1", bank.mapped[1].image), "SetImage SrcImage1");
-        if (p.activeMultiplier != pair.effectiveMultiplier) {
-            p.cv_check(p.setU32(p.effect, "FrameMultiplier", pair.effectiveMultiplier), "FrameMultiplier");
-            p.activeMultiplier = pair.effectiveMultiplier;
+    // Only value-owned job inputs cross threads. D3D staging, ticket/bank
+    // ownership, telemetry and all presentation remain on the scheduler.
+    const auto issue = [&p, &bank, stageFence, mult = pair.effectiveMultiplier, cut = pair.shotCut] {
+        const auto enqueueStart = clock_ns();
+        {
+            Impl::CtxGuard ctx(p);
+            CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
+            wait.params.fence.value = stageFence;
+            p.cu_check(p.cuWaitExternalSemaphoresAsync(&p.stageSemaphore, &wait, 1, p.stream), "cuWaitExternalSemaphoresAsync");
+            p.cv_check(p.setImage(p.effect, "SrcImage0", bank.mapped[0].image), "SetImage SrcImage0");
+            p.cv_check(p.setImage(p.effect, "SrcImage1", bank.mapped[1].image), "SetImage SrcImage1");
+            if (p.activeMultiplier != mult) {
+                p.cv_check(p.setU32(p.effect, "FrameMultiplier", mult), "FrameMultiplier");
+                p.activeMultiplier = mult;
+            }
+            p.cv_check(p.setU32(p.effect, "ShotChange", cut ? 1u : 0u), "SetU32 ShotChange");
+            for (uint32_t sub = 1; sub < p.activeMultiplier; ++sub) {
+                p.cv_check(p.setImage(p.effect, "DstImage0", bank.mapped[1 + sub].image), "SetImage DstImage0");
+                p.cv_check(p.setU32(p.effect, "FrameIndex", sub), "SetU32 FrameIndex");
+                p.cv_check(p.runEffect(p.effect, 1), "NvVFX_Run");
+                p.cu_check(p.cuEventRecord(bank.subEvents[sub], p.stream), "cuEventRecord");
+            }
         }
-        p.cv_check(p.setU32(p.effect, "ShotChange", pair.shotCut ? 1u : 0u), "SetU32 ShotChange");
-        for (uint32_t sub = 1; sub < p.activeMultiplier; ++sub) {
-            p.cv_check(p.setImage(p.effect, "DstImage0", bank.mapped[1 + sub].image), "SetImage DstImage0");
-            p.cv_check(p.setU32(p.effect, "FrameIndex", sub), "SetU32 FrameIndex");
-            p.cv_check(p.runEffect(p.effect, 1), "NvVFX_Run");
-            p.cu_check(p.cuEventRecord(bank.subEvents[sub], p.stream), "cuEventRecord");
-        }
+        const auto end = clock_ns();
+        return Impl::EnqueueTimes{end - enqueueStart, end};
+    };
+    if (pair.deferNativeEnqueue) {
+        p.notifyEnqueued = pair.onEnqueued;
+        p.enqueueBank = bankIndex;
+        p.enqueue = std::async(std::launch::async, issue);
+    } else {
+        const auto times = issue();
+        if (pair.onEnqueued) pair.onEnqueued(times.workNs, times.endNs);
     }
-    if (pair.onEnqueued) pair.onEnqueued(clock_ns() - enqueueStart);
     const auto id = ++p.nextPairId;
-    bank.activePair.emplace(FgPairTicket{id, prevIndex, currIndex, p.activeMultiplier, p.activeMultiplier - 1,
+    bank.activePair.emplace(FgPairTicket{id, prevIndex, currIndex, pair.effectiveMultiplier, pair.effectiveMultiplier - 1,
         static_cast<uint32_t>(bankIndex)});
     bank.retired = false;
     bank.consumeFence.Reset();
@@ -533,6 +567,9 @@ bool NativeVfg::subframe_ready(const FgPairTicket& ticket, uint32_t subIndex)
 {
     auto& p = *impl_;
     if (p.failed || ticket.slotParity >= p.banks.size()) return false;
+    // Until the worker has recorded this job's events they still describe the
+    // previous occupant of the bank (and can already be signaled).
+    if (p.enqueueBank == ticket.slotParity && !p.finish_enqueue()) return false;
     auto& bank = p.banks[ticket.slotParity];
     if (!bank.activePair || ticket != *bank.activePair || !subIndex || subIndex > ticket.lastSubmittedSub)
         return false;
@@ -569,6 +606,7 @@ void NativeVfg::retire_pair(const FgPairTicket& ticket, ID3D12Fence* consumeFenc
 void NativeVfg::synchronize()
 {
     auto& p = *impl_;
+    p.finish_enqueue(true);
     Impl::CtxGuard ctx(p);
     const auto expiry = clock_ns() + 5'000'000'000;
     auto status = p.cuStreamQuery(p.stream);

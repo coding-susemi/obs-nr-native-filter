@@ -293,6 +293,74 @@ void presenter_resets_only_on_sustained_or_severe_lateness()
     late.presented();
     expect(late.requires_reset(30'000'000), "one severe late original resets the pipeline");
 }
+
+void repaired_slow_tail_and_rate_change()
+{
+    for (const auto slow : {period_30hz, period_24hz}) {
+        for (const auto fast : {period_60hz, period_40hz}) {
+            PushPacingRepair repair;
+            PresenterCadence cadence;
+            uint64_t raw = 1'000'000'000;
+            auto tick = [&](uint64_t gap) {
+                raw += gap;
+                const auto r = repair.apply(raw / 100, raw / 100, t60, false);
+                const auto times = repaired_times(raw, raw, r).value();
+                return cadence.observe_repaired(times.repairedContentPtsNs, raw, cadence_max_interval_live_ns);
+            };
+            uint64_t lock = 0;
+            for (unsigned i = 0; i < 24; ++i) lock = tick(slow);
+            expect(lock == slow, "warm cadence comes from repaired unique originals");
+            for (const uint64_t gap : std::array<uint64_t, 8>{50'100'000, slow, slow, 90'000'000,
+                     period_60hz, period_60hz, slow, slow}) {
+                lock = tick(gap);
+                const auto plan = plan_cadence(raw, 0, lock, 4);
+                expect(lock == slow && plan.can_stage_tail(lock, 4, plan.target(3)),
+                    "isolated late and two early originals keep the slow 4x tail eligible");
+            }
+            for (unsigned i = 0; i < 16; ++i) {
+                lock = tick(fast);
+                if (i >= 3) expect(lock == fast, "sustained faster input relocks within four raw intervals");
+            }
+        }
+    }
+}
+
+void repaired_transport_pattern_change()
+{
+    PushPacingRepair repair;
+    PresenterCadence cadence;
+    uint64_t raw = 1'000'000'000;
+    auto tick = [&](uint64_t gap) {
+        raw += gap;
+        const auto r = repair.apply(raw / 100, raw / 100, t60, false);
+        return cadence.observe_repaired(repaired_times(raw, raw, r)->repairedContentPtsNs,
+            raw, cadence_max_interval_live_ns);
+    };
+    for (unsigned i = 0; i < 48; ++i) {
+        const auto lock = tick(i % 2 ? 3 * period_60hz : period_60hz);
+        if (i >= 24) expect(lock == period_30hz, "1/3 transport pattern converges on repaired 30Hz");
+    }
+    for (unsigned i = 0; i < 48; ++i) {
+        const auto lock = tick(i % 2 ? 2 * period_60hz : period_60hz);
+        if (i >= 16) expect(lock == period_40hz, "alternating 1/2 transport pattern leaves slow lock");
+    }
+}
+
+void queued_slow_plan_recovers_phase()
+{
+    uint64_t arrival = 1'000'000'000;
+    auto predecessor = plan_cadence(arrival, 0, period_30hz, 4).originalNs;
+    for (unsigned i = 0; i < 8; ++i) {
+        arrival += i < 2 ? period_60hz : period_30hz;
+        auto plan = plan_cadence(arrival, 0, period_30hz, 4);
+        plan.follow_queued(predecessor, true);
+        expect(plan.target(1) > predecessor && plan.target(4) == plan.originalNs,
+            "compressed tail still puts every synthetic after the previous original");
+        if (i >= 5) expect(plan.originalNs == arrival + period_30hz + 5'000'000,
+            "an early pair must not permanently add another period of original latency");
+        predecessor = plan.originalNs;
+    }
+}
 } // namespace
 
 int main()
@@ -306,6 +374,9 @@ int main()
         edge_inputs();
         late_guard_and_repeatability();
         presenter_locks_through_one_spike();
+        repaired_slow_tail_and_rate_change();
+        repaired_transport_pattern_change();
+        queued_slow_plan_recovers_phase();
         presenter_resets_only_on_sustained_or_severe_lateness();
         std::printf("PASS vfg_pacing_repair: %u assertions\n", checks);
         return 0;

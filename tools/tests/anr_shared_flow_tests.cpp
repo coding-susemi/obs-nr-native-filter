@@ -11,6 +11,7 @@
 // snapshot, never by an output-extent change.
 #include "anr_guides.h"
 #include "fg_backend.h"
+#include "fg/fg_flow_counts.h"
 #include "nr_flow_broker.h"
 #include "obs_filter.h"
 #include "sr_display.h"
@@ -428,6 +429,18 @@ int main()
 {
     try {
         routing_contract();
+        nr::fg::FlowCounts counts;
+        ipc::FlowSample sample;
+        sample.provenance=ipc::FlowProvenance::DedupReused;
+        counts.observe(sample);
+        sample.hasSharedMv=true;
+        counts.observe(sample);
+        expect(counts.eligible==0 && counts.hits==0 && counts.reused==2,"reused ticks are not motion trials");
+        sample.provenance=ipc::FlowProvenance::Valid;
+        counts.observe(sample);
+        sample.hasSharedMv=false;
+        counts.observe(sample);
+        expect(counts.eligible==2 && counts.hits==1 && counts.reused==2,"eligible motion misses remain visible");
         sr_delay_contract();
         Device gpu;
         if (!gpu.open()) {

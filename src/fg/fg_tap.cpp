@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include "fg_flow_counts.h"
 #include "fg_monitor_text.h"
 #include "../nr_flow_broker.h"
 #include "../obs_filter.h"
@@ -108,7 +109,7 @@ struct Tap {
     uint64_t nrInstance{}, nrGeneration{};
     uint32_t nrWidth{}, nrHeight{};
     uint32_t activeGuidesWidth{}, activeGuidesHeight{};
-    uint64_t flowFrames{}, flowHits{};
+    FlowCounts flowCounts;
     uint32_t flowLoggedOwner{0xffffffffu};
     uint64_t srPathGeneration{};
     int srPathChoice{-1};
@@ -244,11 +245,13 @@ std::vector<MonitorItem> list_monitors()
 
 void disconnect(Tap& tap, const char* cause, bool userStop = false) noexcept
 {
-    if (tap.flowFrames)
-        blog(LOG_INFO, "[vfg-shared] summary frames=%llu shared=%llu hit_rate=%.4f cause=%s",
-            static_cast<unsigned long long>(tap.flowFrames), static_cast<unsigned long long>(tap.flowHits),
-            static_cast<double>(tap.flowHits) / static_cast<double>(tap.flowFrames), cause);
-    tap.flowFrames = tap.flowHits = 0;
+    const auto& counts = tap.flowCounts;
+    if (counts.eligible || counts.reused)
+        blog(LOG_INFO, "[vfg-shared] summary frames=%llu shared=%llu hit_rate=%.4f reused=%llu cause=%s",
+            static_cast<unsigned long long>(counts.eligible), static_cast<unsigned long long>(counts.hits),
+            counts.eligible ? static_cast<double>(counts.hits) / static_cast<double>(counts.eligible) : 0.0,
+            static_cast<unsigned long long>(counts.reused), cause);
+    tap.flowCounts = {};
     clear_flow_cache(tap);
     tap.flowCacheBroker = nullptr;
     tap.flowCacheGeneration = 0;
@@ -737,8 +740,7 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
         log_sr_path(tap, display, srSignal);
         auto flow = resolve_flow(tap, display.displayTick, {output, tap.breakPair});
         if (tap.nrPresent && tap.nrEnabled) {
-            ++tap.flowFrames;
-            if (flow.bundle.pair.hasSharedMv) ++tap.flowHits;
+            tap.flowCounts.observe(flow.bundle.pair);
             const auto owner = static_cast<uint32_t>(flow.bundle.pair.owner);
             if (owner != tap.flowLoggedOwner) {
                 tap.flowLoggedOwner = owner;
@@ -1210,8 +1212,8 @@ UiLive ui_live(obs_properties_t* properties)
     live.preview_open = tap->controller && tap->controller->alive() && !tap->stopping;
     live.nr_present = tap->nrPresent;
     live.nr_enabled = tap->nrEnabled;
-    live.frames = tap->flowFrames;
-    live.hits = tap->flowHits;
+    live.frames = tap->flowCounts.eligible;
+    live.hits = tap->flowCounts.hits;
     live.refusal = tap->lastRefusal;
     live.lastRequestedMultiplier = tap->lastRequestedMultiplier;
     if (tap->controller) {
