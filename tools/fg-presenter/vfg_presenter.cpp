@@ -30,6 +30,10 @@ namespace nr::fg::vfg {
 namespace {
 LONG64 state(Session& view) { return InterlockedCompareExchange64(&view.state, 0, 0); }
 
+struct DrainFailure final : std::runtime_error {
+    DrainFailure() : std::runtime_error("presenter_drain_failed") {}
+};
+
 struct MonitorPick {
     wchar_t wantedId[128]{};
     HMONITOR handle{};
@@ -358,7 +362,8 @@ void frames(Feed& f)
     // DXGI can hold driver interfaces until the swapchain and its GPU
     // resources are released. Keep NVAPI initialized through their teardown.
     std::optional<ReflexContext> reflexOwner;
-    Gpu gpu(f.view, f.window, mult, !xeFgOwnsPresent);
+    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, mult, !xeFgOwnsPresent);
+    Gpu& gpu = *gpuOwner;
     if (auto* swap = gpu.swapchain()) {
         DXGI_SWAP_CHAIN_DESC1 descriptor{};
         if (SUCCEEDED(swap->GetDesc1(&descriptor))) {
@@ -400,21 +405,27 @@ void frames(Feed& f)
     FaultGuard innerFault{f.view};
     std::unique_ptr<IFgBackend> backend;
     IFgBackend* vfg{};
+    struct MotionTextures {
+        std::array<ComPtr<ID3D12Resource>, content_input_count> textures;
+        std::array<ipc::GuideShape, content_input_count> shapes{};
+        std::array<ImportedFlow, content_input_count> imported{};
+    };
+    auto motionOwner = std::make_unique<MotionTextures>();
     const auto drain_failure = [&] {
         stamp_exit_reason(f.view, ExitReason::Fault);
         InterlockedExchange(&f.view.drainFailed, 1);
+        InterlockedExchange64(&f.view.state, -1);
         ShowWindowAsync(f.window, SW_HIDE);
-        TerminateProcess(GetCurrentProcess(), 5u);
-        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        (void)gpuOwner.release();
+        (void)motionOwner.release();
+        if (std::uncaught_exceptions() == 0) throw DrainFailure{};
     };
     uint64_t flowUnavailable = 0;
     const bool hudLockSupported = f.view.backend != Backend::XeFg;
     const auto work = [&] {
-    // Shared NVOF import. One private motion texture per content input keeps a
-    // live pair's MV stable exactly like the colour input it was copied with.
-    std::array<ComPtr<ID3D12Resource>, content_input_count> inputMv;
-    std::array<ipc::GuideShape, content_input_count> inputMvShape{};
-    std::array<ImportedFlow, content_input_count> imported{};
+    auto& inputMv = motionOwner->textures;
+    auto& inputMvShape = motionOwner->shapes;
+    auto& imported = motionOwner->imported;
     const auto ensure_mv = [&](unsigned index, ipc::GuideShape shape) -> ID3D12Resource* {
         if (!shape.width || !shape.height) return nullptr;
         if (inputMv[index] && inputMvShape[index] == shape) return inputMv[index].Get();
@@ -1184,6 +1195,7 @@ void frames(Feed& f)
     if (dedupSamples) log_dedup();
     };
     const auto shutdown = [&](bool) {
+    if (InterlockedCompareExchange(&f.view.drainFailed, 0, 0)) return false;
     gpu.discard_compare();
     PostMessageW(f.window, WM_CANCELMODE, 0, 0);
     // Both queues must be idle before releasing their resources or acknowledging
@@ -1194,7 +1206,9 @@ void frames(Feed& f)
     Handle drainEvent;
     drainEvent.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!drainEvent.h) drain_failure();
+    const bool failDrain = fixture_ms(f.view, L"OBS_NR_TEST_FAIL_DRAIN_MS") != 0;
     const auto drain = [&](ID3D12CommandQueue* queue, UINT64 value) {
+        if (failDrain) drain_failure();
         if (FAILED(queue->Signal(drainFence.Get(), value)) ||
             FAILED(drainFence->SetEventOnCompletion(value, drainEvent.h))) drain_failure();
         if (WaitForSingleObject(drainEvent.h, 240) != WAIT_OBJECT_0)
@@ -1227,7 +1241,7 @@ void frames(Feed& f)
     f.split.reset(false);
     return false;
     };
-    run_generation(work, shutdown, f.view.backend != Backend::NativeVfg);
+    run_generation(work, shutdown);
 }
 } // namespace
 } // namespace nr::fg::vfg
@@ -1512,7 +1526,7 @@ int wmain(int argc, wchar_t** argv)
     KillTimer(window, watchdog);
     InterlockedExchange64(&view->state, -1);
     ShowWindow(window, SW_HIDE);
-    if (WaitForSingleObject(workerDone.h, 1000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(workerDone.h, static_cast<DWORD>(teardown_budget_ms)) != WAIT_OBJECT_0) {
         const auto reason = read_exit_reason(*view);
         InterlockedExchange(&view->forceTerminated, 1);
         TerminateProcess(GetCurrentProcess(), reason == ExitReason::UserClosed ? 0u : 2u);

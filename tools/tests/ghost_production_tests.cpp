@@ -11,6 +11,7 @@
 #include <chrono>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -1129,23 +1130,17 @@ void sha_profile_check(bool batched=false) {
                     const auto copyBegin=Clock::now();
                     ID3D12CommandList* lists[]{commands.Get()};queue->ExecuteCommandLists(1,lists);
                     const auto signaled=queue->Signal(fence.Get(),copyValue);
-                    auto waited=WaitForSingleObject(static_cast<HANDLE>(completed.get()),30000);
-                    if(FAILED(signaled)||waited!=WAIT_OBJECT_0) {
-                        std::printf("SHA_PROFILE_RETAINED fence=%llu signal_hr=%ld wait=%lu credits=%u closure=false\n",
+                    const auto waited=FAILED(signaled)?static_cast<DWORD>(WAIT_FAILED):
+                        WaitForSingleObject(static_cast<HANDLE>(completed.get()),30000);
+                    const auto completedValue=fence->GetCompletedValue();
+                    if(FAILED(signaled)||waited!=WAIT_OBJECT_0||completedValue==UINT64_MAX||
+                        completedValue<copyValue) {
+                        std::printf("SHA_PROFILE_RETAINED fence=%llu signal_hr=%ld wait=%lu completed=%llu credits=%u closure=false\n",
                             static_cast<unsigned long long>(copyValue),static_cast<long>(signaled),
-                            static_cast<unsigned long>(waited),credits.occupied());
+                            static_cast<unsigned long>(waited),static_cast<unsigned long long>(completedValue),
+                            credits.occupied());
                         std::fflush(stdout);
-                        // No unwind or release while the submitted copy is unresolved.
-                        waited=WaitForSingleObject(static_cast<HANDLE>(completed.get()),INFINITE);
-                    }
-                    if(waited!=WAIT_OBJECT_0||fence->GetCompletedValue()==UINT64_MAX||
-                        fence->GetCompletedValue()<copyValue) {
-                        std::printf("SHA_PROFILE_RETAINED completion_unproven=true credits=%u closure=false\n",credits.occupied());
-                        std::fflush(stdout);
-                        const auto retained=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-                        if(retained)WaitForSingleObject(retained,INFINITE);
-                        // The existing completion event remains owned even if retention-event allocation fails.
-                        for(;;)WaitForSingleObject(static_cast<HANDLE>(completed.get()),INFINITE);
+                        std::_Exit(1);
                     }
                     copyNs=ns(copyBegin);upload.Reset();
                 }

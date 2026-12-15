@@ -47,7 +47,7 @@ std::wstring secondary_monitor_id()
     return found;
 }
 
-enum class Fixture { Standard, Hotfix, PacingAdaptive, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary, MenuHold, LowRateMeasurement, Jitter30Measure, Steady60Measure };
+enum class Fixture { Standard, Hotfix, PacingAdaptive, Fractional, SplitTelemetry, Parity, Batch, Hz120, NrAutoDedup, NrFixedResync, FrameSummary, MenuHold, LowRateMeasurement, Jitter30Measure, Steady60Measure, DrainFailure };
 
 void wait_initialized(const std::wstring& logPath, Controller& controller)
 {
@@ -77,9 +77,17 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold || measure;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
+    const bool drainFailure = fixture == Fixture::DrainFailure;
+    const bool fractional = fixture == Fixture::Fractional;
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
     std::error_code ec;
     std::filesystem::remove(logPath, ec);
+    struct DrainFailureEnv {
+        bool armed;
+        ~DrainFailureEnv() { if (armed) SetEnvironmentVariableW(L"OBS_NR_TEST_FAIL_DRAIN_MS", nullptr); }
+    } drainFailureEnv{drainFailure};
+    if (drainFailure)
+        expect(SetEnvironmentVariableW(L"OBS_NR_TEST_FAIL_DRAIN_MS", L"1") != FALSE, "arm drain failure fixture");
     SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", presenterPath.c_str());
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", summaryOnly ? nullptr : logPath.c_str());
     if (summaryOnly) {
@@ -132,7 +140,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         expect(SUCCEEDED(dev->CreateTexture2D(&td, &motionData, &motion)), "shared NR motion");
     }
 
-    const auto mappingKey = LR"(Local\nr-vfg-smoke-)" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(mult);
+    const auto mappingKey = LR"(Local\nr-vfg-smoke-)" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(mult) +
+        (drainFailure ? L"-drain" : fractional ? L"-frac" : L"");
     ipc::Producer producer(dev.Get(), mappingKey, shape);
     LaunchOptions opts{};
     opts.multiplier = mult;
@@ -162,7 +171,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 
     const DWORD waitHandshake = WaitForSingleObject(producer.control_event(), 10000);
     expect(waitHandshake == WAIT_OBJECT_0 && producer.status() == ipc::Status::Ok, "IPC handshake ready");
-    if (parity || nrDedup) wait_initialized(logPath, controller);
+    if (parity || nrDedup || drainFailure) wait_initialized(logPath, controller);
 
     std::vector<uint32_t> row(shape.width * 64, 0xFF2080FFu);
     std::vector<uint32_t> background;
@@ -301,9 +310,24 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         while ((pos = content.find(name, pos)) != std::string::npos) { ++c; pos += name.size(); }
         return c;
     };
+    if (drainFailure) {
+        expect(content.find("event=error message=presenter_drain_failed") != std::string::npos,
+            "unconfirmed drain was not reported");
+        expect(content.find("event=session_finished") != std::string::npos,
+            "presenter did not finish after an unconfirmed drain");
+        expect(content.find("event=shutdown_force_terminate") == std::string::npos,
+            "unconfirmed drain was force-terminated");
+        std::puts("PASS vfg_native_smoke: unconfirmed drain fails closed without TerminateProcess");
+        return;
+    }
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (fractional) {
+        expect(origCount > 0 && subCount > 0, "fractional presenter must deliver originals and subframes");
+        std::printf("PASS vfg_native_fractional_presenter: originals=%zu subframes=%zu\n", origCount, subCount);
+        return;
+    }
     if (ab) {
         expect(content.find("pacing_repair=1 adaptive_fg=0") != std::string::npos, "missing pacing repair configuration");
         expect(content.find("fallback_1x") == std::string::npos, "backend fell back to 1x");
@@ -619,7 +643,8 @@ int wmain(int argc, wchar_t** argv)
         const bool allowPrimary = (argc == 4 && std::wstring_view(argv[3]) == L"--allow-primary") ||
             (parity && argc == 5 && std::wstring_view(argv[4]) == L"--allow-primary");
 #endif
-        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x || measure || jitter30 || steady60 ||
+        const bool fractionalPresenter = argc == 4 && std::wstring_view(argv[3]) == L"--fractional-presenter";
+        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x || measure || jitter30 || steady60 || fractionalPresenter ||
             (parity && (argc == 4 || allowPrimary)) || (allowPrimary && argc == 4),
             "usage: vfg_native_smoke_tests <presenter.exe> <log_dir> [--cadence|--pacing-adaptive|--split-telemetry|--1440p-4x|--1440p-4x-high|--parity [--allow-primary]|--allow-primary]");
         const std::wstring presenter = argv[1];
@@ -664,10 +689,17 @@ int wmain(int argc, wchar_t** argv)
             run_multiplier(4, presenter, (logDir / L"parity-4x.log").wstring(), monId, 0, Quality::Medium, Fixture::Parity);
             return 0;
         }
+        if (fractionalPresenter) {
+            std::filesystem::create_directories(logDir);
+            run_multiplier(2, presenter, (logDir / L"fractional-presenter.log").wstring(), monId, 0, Quality::Medium, Fixture::Fractional);
+            return 0;
+        }
         if (split) {
             std::filesystem::create_directories(logDir);
             run_multiplier(2, presenter, (logDir / L"native-split-telemetry.log").wstring(), monId, 30,
                 Quality::Medium, Fixture::SplitTelemetry);
+            run_multiplier(2, presenter, (logDir / L"drain-failure.log").wstring(), monId, 0,
+                Quality::Medium, Fixture::DrainFailure);
             return 0;
         }
         if (wiring) {

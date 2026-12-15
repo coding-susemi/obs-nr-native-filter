@@ -3,6 +3,7 @@
 #include <array>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -245,4 +246,46 @@ struct CadencePlan {
     const uint64_t lead = contentPeriodNs >= period_30hz && effectiveMult >= 3 ? 5'000'000 : 0;
     return {arrivalNs + contentPeriodNs + lead, contentPeriodNs, effectiveMult};
 }
+
+// Exact integer divmod(1e9 * M, N) accumulator for fractional display-slot
+// generation across arbitrary source/display refresh ratios.
+class FractionalDivmodAccumulator {
+    uint64_t numerator_{};
+    uint64_t denominator_{};
+    uint64_t remainder_{};
+public:
+    FractionalDivmodAccumulator(uint32_t displayHz, uint32_t sourceHz) noexcept
+        : numerator_(uint64_t{displayHz})
+        , denominator_(sourceHz ? uint64_t{sourceHz} : 1ull)
+    {}
+
+    void reset() noexcept { remainder_ = 0; }
+
+    struct PairSchedule {
+        uint32_t totalFrames{}; // total display slots in this source interval (originals + generated)
+        uint32_t generatedCount{}; // up to 7 (max_pair_subframes)
+        std::array<float, 7> timesteps{};
+    };
+
+    [[nodiscard]] PairSchedule next_pair() noexcept
+    {
+        PairSchedule out{};
+        if (!denominator_ || numerator_ <= denominator_) {
+            out.totalFrames = 1;
+            return out;
+        }
+        const uint64_t sum = numerator_ + remainder_;
+        const uint64_t total = sum / denominator_;
+        remainder_ = sum % denominator_;
+        const uint32_t clampedTotal = static_cast<uint32_t>(std::clamp<uint64_t>(total, 1, 8));
+        out.totalFrames = clampedTotal;
+        out.generatedCount = clampedTotal > 1 ? clampedTotal - 1 : 0;
+        for (uint32_t i = 0; i < out.generatedCount; ++i) {
+            const float raw = static_cast<float>(i + 1) / static_cast<float>(clampedTotal);
+            // Guard strictly inside (0, 1) so Timestep=1.0 is never sent.
+            out.timesteps[i] = std::clamp(raw, 0.001f, 0.999f);
+        }
+        return out;
+    }
+};
 } // namespace nr::fg::vfg

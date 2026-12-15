@@ -15,6 +15,7 @@ set(VFG_PRESENTER_SOURCES
   tools/fg-presenter/vfg_hud_lock.cpp
   tools/fg-presenter/vfg_shot_change.cpp
   tools/fg-presenter/native_vfg.cpp
+  tools/fg-presenter/native_vfg_runtime.cpp
   tools/fg-presenter/xefg_runtime.cpp
   tools/fg-presenter/xefg_presenter.cpp
   tools/fg-presenter/xefg_ext_scan.cpp
