@@ -64,22 +64,72 @@ enum class ReflexMarker : uint32_t {
     OutOfBandPresentEnd = 12
 };
 
-inline void set_gpu_process_priority(bool high, FILE* log) noexcept {
+struct GpuPriorityReadback {
+    uint32_t mode{};
+    int d3dkmtRequested{2};
+    int d3dkmtActual{-1};
+    LONG d3dkmtStatus{};
+    const char* d3dkmtState{"UNKNOWN"};
+    int d3dQueueRequested{0};
+    int d3dQueueActual{0};
+    const char* d3dState{"NORMAL"};
+    int cudaStreamRequested{0};
+    int cudaStreamActual{0};
+    const char* cudaState{"NORMAL"};
+};
+
+constexpr int d3d_queue_priority_for_mode(uint32_t splitMode, bool legacyHigh) noexcept
+{
+    if (splitMode > 3) return legacyHigh ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    return (splitMode == 1u || splitMode == 3u) ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+}
+
+constexpr int cuda_stream_priority_for_mode(uint32_t splitMode) noexcept
+{
+    return (splitMode == 1u || splitMode == 3u) ? -1 : 0;
+}
+
+inline GpuPriorityReadback set_gpu_process_priority_mode(uint32_t splitMode, bool legacyHigh, FILE* log) noexcept {
+    GpuPriorityReadback out{};
+    out.mode = splitMode;
+    const bool wantD3dkmtHigh = splitMode <= 3u ? (splitMode == 2u || splitMode == 3u) : legacyHigh;
+    out.d3dkmtRequested = wantD3dkmtHigh ? 3 : 2;
+    out.d3dQueueRequested = d3d_queue_priority_for_mode(splitMode, legacyHigh);
+    out.cudaStreamRequested = cuda_stream_priority_for_mode(splitMode);
+
     HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
     if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
-    if (!gdi) return;
-    // D3DKMT_SCHEDULINGPRIORITYCLASS: NORMAL=2, ABOVE_NORMAL=3, HIGH=4, REALTIME=5.
-    // Keep VFG at ABOVE_NORMAL(3) so upstream OBS Native NR(4) is never preempted.
+    if (!gdi) {
+        out.d3dkmtState = "PRIORITY_UNSUPPORTED";
+        return out;
+    }
     using SetPrioFn = LONG(NTAPI*)(HANDLE, int);
     using GetPrioFn = LONG(NTAPI*)(HANDLE, int*);
     auto setFn = reinterpret_cast<SetPrioFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
     auto getFn = reinterpret_cast<GetPrioFn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"));
-    if (!setFn) return;
-    const int req = high ? 3 : 2;
-    const LONG st = setFn(GetCurrentProcess(), req);
-    int actual = -1;
-    if (getFn) (void)getFn(GetCurrentProcess(), &actual);
-    if (log) fprintf(log, "event=gpu_priority requested=%d actual=%d ntstatus=0x%08lX\n", req, actual, static_cast<unsigned long>(st));
+    if (!setFn) {
+        out.d3dkmtState = "PRIORITY_UNSUPPORTED";
+        return out;
+    }
+    out.d3dkmtStatus = setFn(GetCurrentProcess(), out.d3dkmtRequested);
+    if (getFn) (void)getFn(GetCurrentProcess(), &out.d3dkmtActual);
+    if (out.d3dkmtStatus == 0) out.d3dkmtState = "OK";
+    else if (static_cast<unsigned long>(out.d3dkmtStatus) == 0xC00000BBul ||
+             static_cast<unsigned long>(out.d3dkmtStatus) == 0xC0000022ul) out.d3dkmtState = "PRIORITY_UNSUPPORTED";
+    else out.d3dkmtState = "APPLY_FAILED";
+
+    if (log) {
+        fprintf(log,
+            "event=gpu_priority mode=%u requested=%d actual=%d ntstatus=0x%08lX state=%s "
+            "d3d_req=%d cuda_req=%d\n",
+            out.mode, out.d3dkmtRequested, out.d3dkmtActual, static_cast<unsigned long>(out.d3dkmtStatus),
+            out.d3dkmtState, out.d3dQueueRequested, out.cudaStreamRequested);
+    }
+    return out;
+}
+
+inline void set_gpu_process_priority(bool high, FILE* log) noexcept {
+    (void)set_gpu_process_priority_mode(high ? 3u : 0u, high, log);
 }
 
 class ReflexContext final {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vfg_gpu.h"
+#include "vfg_reflex.h"
 #include <algorithm>
 #include <dxgi1_5.h>
 #include <intrin.h>
@@ -71,8 +72,12 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     D3D12_COMMAND_QUEUE_DESC q{};
     check(device_->CreateCommandQueue(&q, IID_PPV_ARGS(&ipcQueue)), "IPC queue");
     D3D12_COMMAND_QUEUE_DESC dq{};
-    dq.Priority = s.gpuPriority ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-    check(device_->CreateCommandQueue(&dq, IID_PPV_ARGS(&drawQueue)), "present queue");
+    dq.Priority = d3d_queue_priority_for_mode(s.prioritySplitMode, s.gpuPriority != 0);
+    if (FAILED(device_->CreateCommandQueue(&dq, IID_PPV_ARGS(&drawQueue)))) {
+        dq.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        check(device_->CreateCommandQueue(&dq, IID_PPV_ARGS(&drawQueue)), "present queue");
+    }
+    drawQueuePriority_ = drawQueue->GetDesc().Priority;
     for (auto& slot : ring_) {
         check(device_->CreateCommandAllocator(dq.Type, IID_PPV_ARGS(&slot.alloc)), "present allocator");
         check(device_->CreateCommandList(0, dq.Type, slot.alloc.Get(), nullptr, IID_PPV_ARGS(&slot.list)), "present list");
@@ -712,7 +717,9 @@ UINT Gpu::present_ready(ID3D12Resource* source, bool synthetic, int beforeIndex,
         const auto index = static_cast<unsigned>(beforeIndex);
         mark_inputs_read(index, index, submitted);
     }
+    lastPresentStartNs_ = clock_ns();
     const auto hr = allowTearing_ ? swap_->Present(0, DXGI_PRESENT_ALLOW_TEARING) : swap_->Present(1, 0);
+    lastPresentEndNs_ = clock_ns();
     // DXGI_STATUS_OCCLUDED is a success: an occluded preview must not fault the
     // generation. Only a failed HRESULT aborts presentation.
     if (FAILED(hr)) check(hr, "DXGI Present");

@@ -27,7 +27,7 @@ if(OBS_NR_CUDA_INCLUDE AND OBS_NR_TRT_INCLUDE)
     "${RIFE_PAD_UNPACK_HEADER}")
   add_dependencies(rife_trt rife_pad_color_shaders)
   target_compile_features(rife_trt PUBLIC cxx_std_20)
-  target_compile_definitions(rife_trt PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_definitions(rife_trt PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN OBS_NR_HAS_RIFE_TRT=1)
   target_compile_options(rife_trt PRIVATE /W4 /WX /permissive-)
   target_include_directories(rife_trt PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter"

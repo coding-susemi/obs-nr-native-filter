@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -600,8 +602,134 @@ void run_pair_probe(const std::wstring& presenter, const fs::path& log, const st
 // Matrix arm: one presenter launch on the real backend with the deterministic
 // moving-bar clip. Emits one JSON status line the PowerShell matrix consumes;
 // a fallback, fault or missing runtime is BLOCKED, never a PASS.
-void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const std::wstring& monId,
-    const std::wstring& arm, uint32_t mult, double stepPx, uint32_t frames, uint32_t trial)
+struct MonitorMode {
+    uint32_t width{}, height{}, hz{};
+};
+
+struct MonitorInfo {
+    std::wstring id;
+    MonitorMode mode;
+    bool primary{};
+};
+
+std::vector<MonitorInfo> all_monitors()
+{
+    std::vector<MonitorInfo> result;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<std::vector<MonitorInfo>*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+        MonitorInfo info;
+        info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth &&
+            mode.dmPelsHeight && mode.dmDisplayFrequency > 1) {
+            info.mode.width = mode.dmPelsWidth;
+            info.mode.height = mode.dmPelsHeight;
+            info.mode.hz = mode.dmDisplayFrequency;
+        }
+        for (DWORD i = 0;; ++i) {
+            DISPLAY_DEVICEW dd{};
+            dd.cb = sizeof(dd);
+            if (!EnumDisplayDevicesW(mi.szDevice, i, &dd, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) {
+                info.id = dd.DeviceID;
+                break;
+            }
+        }
+        if (!info.id.empty()) out->push_back(std::move(info));
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+MonitorInfo secondary_monitor_info()
+{
+    auto monitors = all_monitors();
+    for (auto& monitor : monitors)
+        if (!monitor.primary) return monitor;
+    return monitors.empty() ? MonitorInfo{} : monitors.front();
+}
+
+MonitorInfo select_monitor(uint32_t hz)
+{
+    auto monitors = all_monitors();
+    // A QA presenter rejects the primary target, so prefer a non-primary match
+    // before falling back to the primary that a normal build can use.
+    for (const auto& monitor : monitors)
+        if (!monitor.primary && monitor.mode.hz == hz) return monitor;
+    for (const auto& monitor : monitors)
+        if (monitor.mode.hz == hz) return monitor;
+    for (const auto& monitor : monitors)
+        if (!monitor.primary && monitor.mode.hz >= hz) return monitor;
+    for (const auto& monitor : monitors)
+        if (monitor.mode.hz >= hz) return monitor;
+    for (const auto& monitor : monitors)
+        if (!monitor.primary) return monitor;
+    return monitors.empty() ? MonitorInfo{} : monitors.front();
+}
+
+struct SessionCell {
+    std::wstring abi, backend;
+    uint32_t fps{}, height{}, hz{}, frames{};
+};
+
+bool parse_u32_token(const wchar_t* text, uint32_t& out)
+{
+    const std::wstring value(text ? text : L"");
+    if (value.empty()) return false;
+    std::string narrow;
+    narrow.reserve(value.size());
+    for (const wchar_t ch : value) {
+        if (ch < 0 || ch > 0x7f) return false;
+        narrow.push_back(static_cast<char>(ch));
+    }
+    uint32_t parsed{};
+    const auto result = std::from_chars(narrow.data(), narrow.data() + narrow.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != narrow.data() + narrow.size()) return false;
+    out = parsed;
+    return true;
+}
+
+bool valid_cell(const SessionCell& cell, std::string& why)
+{
+    static_assert(session_version == 5 || session_version == 6, "session ABI version");
+    if (cell.abi != L"v5" && cell.abi != L"v6") { why = "session ABI"; return false; }
+    if ((session_version == 5) != (cell.abi == L"v5")) {
+        why = "runner binary and --session-abi disagree";
+        return false;
+    }
+    if (cell.fps != 30 && cell.fps != 35 && cell.fps != 45 && cell.fps != 58) {
+        why = "input fps";
+        return false;
+    }
+    if (cell.height != 1080 && cell.height != 1440) { why = "height"; return false; }
+    if (cell.hz != 60 && cell.hz != 96 && cell.hz != 120 && cell.hz != 144 && cell.hz != 240) {
+        why = "target hz";
+        return false;
+    }
+    if (cell.height == 1440 && cell.hz == 240) { why = "1440p has no 240 Hz cell"; return false; }
+    if (cell.frames < 32 || cell.frames > 200) { why = "frame count"; return false; }
+    if (cell.backend != L"control" && cell.backend != L"native" && cell.backend != L"xefg") {
+        why = "backend";
+        return false;
+    }
+    return true;
+}
+
+void expect_cell(const SessionCell& cell)
+{
+    std::string why;
+    const bool ok = valid_cell(cell, why);
+    expect(ok, why.c_str());
+}
+
+void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const MonitorInfo& monitor,
+    const std::wstring& arm, uint32_t mult, double stepPx, uint32_t frames, uint32_t trial,
+    uint32_t fps = 60, uint32_t height = 1440, uint32_t hz = 240, bool adaptive = false,
+    bool requireDisplay = false)
 {
     struct Spec {
         Backend backend;
@@ -624,11 +752,19 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
         std::error_code ec;
         return fs::exists(path, ec) && !ec;
     };
+    const auto monitorOk = monitor.mode.hz > 0 && monitor.mode.hz >= hz;
+    uint32_t published = 0, dropped = 0;
     const auto blocked = [&](const char* reason) {
         std::printf("MATRIX_ARM {\"arm\":\"%s\",\"backend\":\"%s\",\"mult\":%u,\"stepPx\":%.2f,"
-                    "\"frames\":%u,\"trial\":%u,\"status\":\"BLOCKED\",\"reason\":\"%s\",\"published\":0}\n",
-            spec.name, spec.expected, mult, stepPx, frames, trial, reason);
+                    "\"frames\":%u,\"trial\":%u,\"status\":\"BLOCKED\",\"reason\":\"%s\","
+                    "\"published\":%u,\"dropped\":%u,\"monitorHz\":%u,\"monitorWidth\":%u,"
+                    "\"monitorHeight\":%u,\"renderWidth\":%u,\"renderHeight\":%u,"
+                    "\"monitorOk\":%u}\n",
+            spec.name, spec.expected, mult, stepPx, frames, trial, reason, published, dropped,
+            monitor.mode.hz, monitor.mode.width, monitor.mode.height, height == 1080 ? 1920u : 2560u,
+            height, monitorOk ? 1u : 0u);
     };
+    if (requireDisplay && !monitorOk) return blocked("monitor-refresh-below-target");
     if (spec.backend == Backend::XeFg) {
         if (xess.empty() || !exists(fs::path(xess) / L"libxess_fg.dll") || !exists(fs::path(xess) / L"libxell.dll"))
             return blocked("external-xess-runtime-absent");
@@ -638,13 +774,18 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
     fs::remove(log);
     SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", presenter.c_str());
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
-    GpuFixture gfx(2560, 1440);
+    GpuFixture gfx(height == 1080 ? 1920 : 2560, height);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"matrix"), gfx.shape);
     LaunchOptions opts{};
     opts.multiplier = mult;
+    if (adaptive) {
+        opts.adaptiveFg = 1;
+        opts.adaptiveTargetFps = hz;
+        opts.transportIntervalNs = 1'000'000'000ULL / fps;
+    }
     opts.backend = spec.backend;
     opts.gpuShotChange = 1;
-    opts.monitorId = monId;
+    opts.monitorId = monitor.id;
     opts.xessRuntimeDir = xess;
     opts.sharedNvofEnabled = 1;
     opts.hudLock = spec.hud ? 1u : 0u;
@@ -661,21 +802,28 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
     }
     const auto start = clock_ns();
     const uint32_t span = gfx.shape.width > 240 ? gfx.shape.width - 200 : 1;
-    uint32_t published = 0;
+    std::ofstream stamps(logDir / "producer-qpc.tsv");
+    stamps << "frame\ttarget_ns\tsubmit_ns\treturn_ns\tstatus\n";
     for (uint32_t frame = 0; frame < frames; ++frame) {
-        const auto ts = start + uint64_t{frame} * 1'000'000'000ULL / 60;
+        const auto ts = start + uint64_t{frame} * 1'000'000'000ULL / fps;
         pace_to(ts);
         const auto barX = static_cast<uint32_t>(std::lround(40.0 + frame * stepPx)) % span;
         gfx.fill_bar(0xFF101010u, 0xFFFFFFFFu, barX);
         ipc::Status pub = ipc::Status::Pending;
+        uint64_t submit_ns = 0;
         for (int attempt = 0; attempt < 100; ++attempt) {
-            pub = producer.publish(gfx.tex.Get(), ts, clock_ns(), false, 0, nullptr, 50);
+            submit_ns = clock_ns();
+            pub = producer.publish(gfx.tex.Get(), ts, submit_ns, false, 0, nullptr, 50);
             if (pub == ipc::Status::Ok || pub == ipc::Status::Dropped) break;
             if (pub != ipc::Status::Pending && pub != ipc::Status::PeerBusy) break;
             Sleep(2);
         }
+        stamps << frame << '\t' << ts << '\t' << submit_ns << '\t' << clock_ns() << '\t'
+               << (pub == ipc::Status::Ok ? "OK" : pub == ipc::Status::Dropped ? "DROPPED" : "OTHER")
+               << '\n';
         if (pub == ipc::Status::Ok) ++published;
-        else if (pub != ipc::Status::Dropped) {
+        else if (pub == ipc::Status::Dropped) ++dropped;
+        else {
             std::fprintf(stderr, "matrix arm publish status=%d alive=%d exit=%ld\n", static_cast<int>(pub),
                 controller.alive() ? 1 : 0, static_cast<LONG>(controller.exit_reason()));
             throw std::runtime_error("matrix arm publish");
@@ -686,6 +834,13 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
     expect(producer.retire() == ipc::Status::Ok, "matrix arm retire");
 
     const auto content = read_text(log);
+    const auto finished = find_line(content, "event=session_finished");
+    const auto finishedReason = field_value(finished, "exit_reason=");
+    if (finished.empty() || (finishedReason != "0" && finishedReason != "1") ||
+        field_value(finished, "worker_result=") != "0")
+        return blocked("abnormal-exit");
+    if (content.find("event=error") != std::string::npos) return blocked("backend-error");
+    if (published != frames) return blocked("published_shortfall");
     std::string fallback;
     for (const char* token : {"xefg_unavailable_fallback_1x", "xefg_init_failed_fallback_fault",
              "backend_fault_fallback_1x"}) {
@@ -695,7 +850,7 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
         }
     }
     if (fallback.empty() && content.find(initToken) == std::string::npos)
-        fallback = content.find("event=error") != std::string::npos ? "backend-error" : "backend-not-initialized";
+        fallback = "backend-not-initialized";
     if (!fallback.empty()) return blocked(fallback.c_str());
 
     std::string logPath = log.generic_string();
@@ -706,8 +861,54 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
     }
     std::printf("MATRIX_ARM {\"arm\":\"%s\",\"backend\":\"%s\",\"mult\":%u,\"stepPx\":%.2f,"
                 "\"frames\":%u,\"trial\":%u,\"status\":\"RAN\",\"reason\":\"\",\"published\":%u,"
-                "\"log\":\"%s\"}\n",
-        spec.name, spec.expected, mult, stepPx, frames, trial, published, escaped.c_str());
+                "\"dropped\":%u,\"monitorHz\":%u,\"monitorWidth\":%u,\"monitorHeight\":%u,"
+                "\"renderWidth\":%u,\"renderHeight\":%u,\"monitorOk\":%u,\"log\":\"%s\"}\n",
+        spec.name, spec.expected, mult, stepPx, frames, trial, published, dropped, monitor.mode.hz,
+        monitor.mode.width, monitor.mode.height, height == 1080 ? 1920u : 2560u, height,
+        monitorOk ? 1u : 0u, escaped.c_str());
+}
+bool session_abi_selftest()
+{
+    const uint32_t heights[] = {1080, 1440};
+    const uint32_t rates[] = {60, 96, 120, 144, 240};
+    const uint32_t fps[] = {30, 35, 45, 58};
+    const std::wstring abi = session_version == 5 ? L"v5" : L"v6";
+    unsigned cells = 0;
+    for (const auto height : heights) {
+        for (const auto hz : rates) {
+            if (height == 1440 && hz == 240) continue;
+            for (const auto rate : fps) {
+                SessionCell cell{abi, L"native", rate, height, hz, 64};
+                expect_cell(cell);
+                const auto mult = std::clamp<unsigned>((hz + rate / 2) / rate, 2u, 4u);
+                expect(mult >= 2 && mult <= 4, "cell multiplier range");
+                ++cells;
+            }
+        }
+    }
+    expect(cells == 36, "36 evaluated cells");
+    std::string why;
+    SessionCell bad{abi == L"v5" ? L"v6" : L"v5", L"native", 35, 1080, 144, 64};
+    expect(!valid_cell(bad, why), "the other ABI is rejected");
+    bad = {abi, L"native", 60, 1080, 144, 64};
+    expect(!valid_cell(bad, why), "fps 60 rejected");
+    bad = {abi, L"native", 35, 720, 144, 64};
+    expect(!valid_cell(bad, why), "height 720 rejected");
+    bad = {abi, L"native", 35, 1080, 59, 64};
+    expect(!valid_cell(bad, why), "hz 59 rejected");
+    bad = {abi, L"native", 35, 1440, 240, 64};
+    expect(!valid_cell(bad, why), "1440/240 rejected");
+    bad = {abi, L"native", 35, 1080, 144, 31};
+    expect(!valid_cell(bad, why), "frames 31 rejected");
+    bad = {abi, L"other", 35, 1080, 144, 64};
+    expect(!valid_cell(bad, why), "backend rejected");
+    uint32_t parsed{};
+    expect(parse_u32_token(L"35", parsed) && parsed == 35, "plain number");
+    expect(!parse_u32_token(L"35x", parsed), "trailing garbage rejected");
+    expect(!parse_u32_token(L"", parsed), "empty number rejected");
+    std::printf("PASS session_abi_selftest cells=%u session_version=%u pilot=1080p@144Hz/35fps/mult=%u\n",
+        cells, session_version, std::clamp<unsigned>((144u + 35u / 2) / 35u, 2u, 4u));
+    return true;
 }
 } // namespace
 
@@ -715,13 +916,18 @@ int wmain(int argc, wchar_t** argv)
 {
     try {
         expect(argc >= 4, "usage: vfg_ab_smoke_runner <presenter.exe> <log_dir> <mode> [args]");
-        const std::wstring presenter = argv[1];
-        const fs::path logDir = argv[2];
+        const std::wstring presenter = fs::absolute(fs::path(argv[1])).wstring();
+        const fs::path logDir = fs::absolute(fs::path(argv[2]));
         const std::wstring_view mode = argv[3];
+        if (mode == L"--session-abi-selftest") {
+            expect(session_abi_selftest(), "session ABI matrix contract");
+            return 0;
+        }
         fs::create_directories(logDir);
         const auto monId = secondary_monitor_id();
-        expect(!monId.empty(), "no active secondary display");
-        expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", monId.c_str()) != FALSE, "set QA monitor");
+        if (mode != L"--session-abi") expect(!monId.empty(), "no active secondary display");
+        expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR",
+            monId.empty() ? nullptr : monId.c_str()) != FALSE, "set QA monitor");
 
         const auto vfgRuntime = Controller::find_runtime_dir();
         const auto isolatedLocalApp = logDir / L"localappdata";
@@ -731,7 +937,30 @@ int wmain(int argc, wchar_t** argv)
             expect(SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", vfgRuntime.c_str()) != FALSE, "preserve VFG runtime");
         }
 
-        if (mode == L"dedup-noisy" || mode == L"dedup-60to30-adaptive" || mode == L"dedup-60to30-fixed" ||
+        if (mode == L"--session-abi") {
+            expect(argc == 15, "usage: ... --session-abi <v5|v6> --fps <30|35|45|58> "
+                "--height <1080|1440> --hz <60|96|120|144|240> --frames <32..200> "
+                "--backend <control|native|xefg>");
+            expect(std::wstring_view(argv[5]) == L"--fps" && std::wstring_view(argv[7]) == L"--height" &&
+                std::wstring_view(argv[9]) == L"--hz" && std::wstring_view(argv[11]) == L"--frames" &&
+                std::wstring_view(argv[13]) == L"--backend", "invalid supplemental producer flags");
+            SessionCell cell;
+            cell.abi = argv[4];
+            cell.backend = argv[14];
+            expect(parse_u32_token(argv[6], cell.fps) && parse_u32_token(argv[8], cell.height) &&
+                parse_u32_token(argv[10], cell.hz) && parse_u32_token(argv[12], cell.frames),
+                "numeric cell argument");
+            expect_cell(cell);
+            const auto mult = std::clamp<unsigned>((cell.hz + cell.fps / 2) / cell.fps, 2u, 4u);
+            std::printf("FEEDER session_version=%u height=%lu target_hz=%lu fps=%lu frames=%lu\n",
+                session_version, cell.height, cell.hz, cell.fps, cell.frames);
+            const auto selected = select_monitor(cell.hz);
+            expect(!selected.id.empty(), "no display for the requested cell");
+            expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", selected.id.c_str()) != FALSE,
+                "set selected QA monitor");
+            run_matrix_arm(presenter, logDir, selected, cell.backend, mult, 3.0, cell.frames, 1,
+                cell.fps, cell.height, cell.hz, true, true);
+        } else if (mode == L"dedup-noisy" || mode == L"dedup-60to30-adaptive" || mode == L"dedup-60to30-fixed" ||
             mode == L"dedup-60to30-drift" || mode == L"live-anchor" ||
             mode == L"2-deep-repeat-shot-change" || mode == L"2-deep-discontinuity" || mode == L"2-deep-resize" || mode == L"bank-wait-timeout") {
             if (mode == L"dedup-noisy") run_pair_probe(presenter, logDir / L"dedup-exact.log", monId);
@@ -742,7 +971,8 @@ int wmain(int argc, wchar_t** argv)
         else if (mode == L"adaptive") run_adaptive(presenter, logDir, monId);
         else if (mode == L"matrix-arm") {
             expect(argc == 9, "usage: ... matrix-arm <arm> <mult> <stepPx> <frames> <trial>");
-            run_matrix_arm(presenter, logDir, monId, argv[4], static_cast<uint32_t>(std::stoul(argv[5])),
+            run_matrix_arm(presenter, logDir, secondary_monitor_info(), argv[4],
+                static_cast<uint32_t>(std::stoul(argv[5])),
                 std::stod(argv[6]), static_cast<uint32_t>(std::stoul(argv[7])),
                 static_cast<uint32_t>(std::stoul(argv[8])));
         } else throw std::runtime_error("unknown mode");

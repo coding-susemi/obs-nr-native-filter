@@ -330,6 +330,19 @@ target_compile_options(vfg_ab_smoke_runner PRIVATE /W4 /WX /permissive-)
 target_include_directories(vfg_ab_smoke_runner PRIVATE src/fg)
 target_link_libraries(vfg_ab_smoke_runner PRIVATE fg_control d3d11 dxgi user32)
 add_dependencies(vfg_ab_smoke_runner obs-nr-fg-presenter)
+add_test(NAME vfg_ab_session_abi_contract COMMAND vfg_ab_smoke_runner unused
+  "${CMAKE_CURRENT_BINARY_DIR}/vfg_ab_session_abi" --session-abi-selftest)
+set_tests_properties(vfg_ab_session_abi_contract PROPERTIES TIMEOUT 20)
+
+add_executable(vfg_presenter_tests tools/tests/vfg_presenter_tests.cpp)
+target_compile_features(vfg_presenter_tests PRIVATE cxx_std_20)
+target_compile_definitions(vfg_presenter_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(vfg_presenter_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(vfg_presenter_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/fg")
+add_test(NAME vfg_presenter COMMAND vfg_presenter_tests)
 
 add_executable(vfg_monitor_text_tests tools/tests/vfg_monitor_text_tests.cpp)
 target_compile_features(vfg_monitor_text_tests PRIVATE cxx_std_20)

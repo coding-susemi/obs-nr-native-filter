@@ -85,6 +85,9 @@ class Gpu final {
     std::shared_ptr<VfgHudLock> hudLock_;
     uint32_t compareParity_{};
     uint32_t compareDedupMode_{};
+    uint64_t lastPresentStartNs_{};
+    uint64_t lastPresentEndNs_{};
+    int drawQueuePriority_{};
     std::array<uint64_t, VfgShotChange::slot_count> shotSlotFence_{};
     void init_compare();
     ID3D12GraphicsCommandList* begin();
@@ -119,6 +122,9 @@ public:
     std::array<ComPtr<ID3D12Resource>, content_input_count> before;
     std::array<ComPtr<ID3D12Resource>, 2 * (max_multiplier - 1)> syntheticTex;
     ID3D12Device* d3d_device() const noexcept { return device_.Get(); }
+    [[nodiscard]] uint64_t last_present_start_ns() const noexcept { return lastPresentStartNs_; }
+    [[nodiscard]] uint64_t last_present_end_ns() const noexcept { return lastPresentEndNs_; }
+    [[nodiscard]] int draw_queue_priority() const noexcept { return drawQueuePriority_; }
     Gpu(const Session&, HWND, uint32_t multiplier, bool create_swapchain = true);
     [[nodiscard]] bool swapchain_less() const noexcept { return !swap_; }
     [[nodiscard]] IDXGISwapChain3* swapchain() const noexcept { return swap_.Get(); }

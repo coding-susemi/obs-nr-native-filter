@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "native_vfg.h"
+#ifdef OBS_NR_HAS_RIFE_TRT
+#include "rife_trt_backend.h"
+#endif
 #include "vfg_adaptive_fg.h"
 #include "vfg_cadence.h"
 #include "vfg_generation_scope.h"
@@ -98,6 +101,32 @@ std::wstring xefg_directory(const Session& s)
     if (!length || length >= ARRAYSIZE(image)) return {};
     return (std::filesystem::path(image).parent_path() / L"xess-fg").wstring();
 }
+
+#ifdef OBS_NR_HAS_RIFE_TRT
+std::filesystem::path rife_directory()
+{
+    wchar_t envBuf[32768]{};
+    if (const DWORD n = GetEnvironmentVariableW(L"OBS_NR_RIFE_DIR", envBuf, ARRAYSIZE(envBuf)); n && n < ARRAYSIZE(envBuf))
+        return std::filesystem::path(envBuf);
+    wchar_t image[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(ARRAYSIZE(image)));
+    if (length && length < ARRAYSIZE(image)) {
+        const auto nextToExe = std::filesystem::path(image).parent_path() / L"rife";
+        if (std::filesystem::exists(nextToExe / L"rife-engines.json")) return nextToExe;
+        const auto parentRife = std::filesystem::path(image).parent_path().parent_path() / L"rife";
+        if (std::filesystem::exists(parentRife / L"rife-engines.json")) return parentRife;
+    }
+    return {};
+}
+
+std::filesystem::path trt_bin_directory()
+{
+    wchar_t envBuf[32768]{};
+    if (const DWORD n = GetEnvironmentVariableW(L"OBS_NR_TRT_BIN", envBuf, ARRAYSIZE(envBuf)); n && n < ARRAYSIZE(envBuf))
+        return std::filesystem::path(envBuf);
+    return {};
+}
+#endif
 
 struct Feed {
     Session& view;
@@ -354,7 +383,8 @@ void frames(Feed& f)
         static_cast<unsigned long long>(f.view.generation), static_cast<unsigned long>(f.view.adapter.HighPart),
         f.view.adapter.LowPart, static_cast<void*>(f.window), GetCurrentProcessId(), backend_name(f.view.backend),
         static_cast<unsigned long long>(f.view.launchEpoch));
-    set_gpu_process_priority(InterlockedCompareExchange(&f.view.gpuPriority, 0, 0) != 0, f.log);
+    const auto prioReadback = set_gpu_process_priority_mode(f.view.prioritySplitMode,
+        InterlockedCompareExchange(&f.view.gpuPriority, 0, 0) != 0, f.log);
     const bool splitRequested = f.view.splitCompare != 0;
     const bool split = splitRequested && f.view.backend != Backend::XeFg;
     if (splitRequested && !split) fprintf(f.log, "event=xefg_split_compare_unsupported requested=1\n");
@@ -375,8 +405,9 @@ void frames(Feed& f)
                 static_cast<unsigned>(descriptor.Scaling), descriptor.BufferCount, descriptor.Flags);
         }
     }
-    auto& reflex = reflexOwner.emplace(f.view.backend == Backend::NativeVfg ? gpu.d3d_device() : nullptr,
-        f.view.backend == Backend::NativeVfg ? gpu.drawQueue.Get() : nullptr, f.log);
+    const bool useReflex = f.view.backend == Backend::NativeVfg || f.view.backend == Backend::RifeTrt;
+    auto& reflex = reflexOwner.emplace(useReflex ? gpu.d3d_device() : nullptr,
+        useReflex ? gpu.drawQueue.Get() : nullptr, f.log);
     struct ReflexDetach {
         ReflexContext& reflex;
         ~ReflexDetach() { reflex.detach_gpu(); }
@@ -482,6 +513,21 @@ void frames(Feed& f)
             vfg = backend.get();
             break;
         }
+#ifdef OBS_NR_HAS_RIFE_TRT
+        case Backend::RifeTrt: {
+            const auto rDir = rife_directory();
+            const auto tDir = trt_bin_directory();
+            auto owner = std::make_unique<RifeTrtBackend>(gpu, f.view, rDir, tDir, f.log);
+            if (owner->faulted()) {
+                fprintf(f.log, "event=rife_unavailable_fallback_1x reason=%s\n", owner->last_error().c_str());
+                mult = 1;
+            } else {
+                backend = std::move(owner);
+                vfg = backend.get();
+            }
+            break;
+        }
+#endif
         }
     }
     // A 4x pair's three subframes share one 60 Hz period, leaving ~4.2 ms per
@@ -498,10 +544,11 @@ void frames(Feed& f)
     // report the effective presenter state, not the session toggle that cannot
     // apply. A refused/1x XeFg session has vfg == nullptr and must report 0.
     const LONG reportedLowLatency = f.view.backend == Backend::XeFg ? (vfg ? 1 : 0) : lastReflex;
-    fprintf(f.log, "event=initialized backend=%s sdk_version=0x%08X low_latency=%ld gpu_shot_change=%u hud_lock=%ld pacing_repair=%ld adaptive_fg=%ld batch_capacity=%zu\n",
+    fprintf(f.log, "event=initialized backend=%s sdk_version=0x%08X low_latency=%ld gpu_shot_change=%u hud_lock=%ld pacing_repair=%ld adaptive_fg=%ld batch_capacity=%zu priority_mode=%u draw_queue_prio=%d d3dkmt_actual=%d\n",
         vfg ? vfg->name() : "original", vfg ? vfg->version_tag() : 0u, reportedLowLatency, f.view.gpuShotChange,
         reportedHudLock, InterlockedCompareExchange(&f.view.pacingRepair, 0, 0),
-        InterlockedCompareExchange(&f.view.adaptiveFg, 0, 0), batchCapacity);
+        InterlockedCompareExchange(&f.view.adaptiveFg, 0, 0), batchCapacity,
+        prioReadback.mode, gpu.draw_queue_priority(), prioReadback.d3dkmtActual);
     f.beat();
     f.initializing.store(false);
     if (const auto stall = fixture_ms(f.view, L"OBS_NR_TEST_STALL_WORKER_MS")) {
@@ -805,6 +852,11 @@ void frames(Feed& f)
         } else {
             pid = gpu.present(gpu.input[index].Get(), false, split ? static_cast<int>(index) : -1,
                 split ? f.split.current() : 50, split && f.split.swapped());
+            trace(f, "event=present_timing pid=%lu generation=%llu present_id=%u b=%llu present_start_ns=%llu present_end_ns=%llu\n",
+                GetCurrentProcessId(), static_cast<unsigned long long>(b.generation), pid,
+                static_cast<unsigned long long>(b.serial),
+                static_cast<unsigned long long>(gpu.last_present_start_ns()),
+                static_cast<unsigned long long>(gpu.last_present_end_ns()));
         }
         if (!p.repeat) reflex.marker(ReflexMarker::PresentEnd, p.fid);
         record(f, p.repeat ? split ? "present_repeat_split" : "present_repeat_original" : "present_original", b, nullptr, pid, p.telemetry);
