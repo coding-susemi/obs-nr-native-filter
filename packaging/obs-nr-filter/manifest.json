@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "name": "obs-nr-filter",
+  "version": "0.3.8",
+  "backends": [
+    "NativeVfg",
+    "XeFg",
+    "RifeTrt"
+  ],
+  "rifePolicy": "1080p-only-when-fp8-nogo",
+  "requiredPayload": [
+    "obs-plugins\\64bit\\obs-nr-filter.dll",
+    "bin\\64bit\\obs-nr-fg-presenter.exe",
+    "data\\obs-plugins\\obs-nr-filter\\locale\\en-US.ini",
+    "data\\obs-plugins\\obs-nr-filter\\locale\\ko-KR.ini",
+    "bin\\64bit\\nr_codec.dxil",
+    "bin\\64bit\\nr_color.dxil",
+    "bin\\64bit\\nr_stabilize.dxil",
+    "bin\\64bit\\nr_cas.dxil",
+    "bin\\64bit\\nr_guides.cso",
+    "bin\\64bit\\nr_interop_vertex.cso",
+    "bin\\64bit\\nr_interop_pixel.cso",
+    "bin\\64bit\\nr_obs_analysis.cso"
+  ],
+  "forbiddenBundledDlls": [
+    "libxess_fg.dll",
+    "libxell.dll",
+    "mfgunlocker.dll",
+    "nvinfer_10.dll",
+    "cudart64_12.dll"
+  ]
+}

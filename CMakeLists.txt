@@ -22,6 +22,10 @@ target_compile_features(nr-qa-host PRIVATE cxx_std_20)
 target_link_libraries(nr-qa-host PRIVATE OBS::libobs)
 target_compile_definitions(nr-qa-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 enable_testing()
+add_test(NAME packaging_manifest COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+  -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/packaging_manifest_tests.ps1"
+  -RepoRoot "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(packaging_manifest PROPERTIES TIMEOUT 30)
 add_test(NAME release_installer COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
   -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/release_installer_tests.ps1")
 set_tests_properties(release_installer PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
