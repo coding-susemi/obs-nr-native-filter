@@ -71,7 +71,7 @@ constexpr bool backend_uses_native_vfg(Backend backend) noexcept
 }
 constexpr bool backend_supports_auto_fallback(Backend backend) noexcept
 {
-    return backend == Backend::XeFg;
+    return backend == Backend::XeFg || backend == Backend::RifeTrt;
 }
 // Preview multiplier ceiling per backend. max_multiplier stays the local limit;
 // only the opt-in XeFG session may ask its provider for five generated frames
@@ -499,6 +499,14 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     header.launchEpoch = fallback ? 2 : 1;
     header.xefgStabilityMask = xefg_stability_mask_for(options.backend, options.xefgStabilityMask);
     header.sharedNvofEnabled = options.sharedNvofEnabled;
+    header.pacingMode = options.pacingMode;
+    header.rifeFlowMode = options.rifeFlowMode;
+    header.rifePrecision = options.rifePrecision;
+    header.xefgSceneThresholdMilli = options.xefgSceneThresholdMilli;
+    header.xefgUiMode = options.xefgUiMode;
+    header.smoothMotionDrs = options.smoothMotionDrs;
+    header.cudaGraphEnabled = options.cudaGraphEnabled;
+    header.prioritySplitMode = options.prioritySplitMode;
     require(options.xessRuntimeDir.size() < ARRAYSIZE(header.xessRuntimeDir), "VFG runtime path too long");
     std::copy(options.xessRuntimeDir.begin(), options.xessRuntimeDir.end(), header.xessRuntimeDir);
     // Stamp the requested multiplier before admission so a 1x recovery header is
@@ -699,7 +707,16 @@ void Controller::run_fallback(LaunchOptions recovery)
     wakeRelaunch_.wait(false);
     if (stopRequested_.load() || exit_reason() == ExitReason::UserClosed) return;
     try {
-        if (alive()) TerminateProcess(session_->child, 2);
+        if (alive()) {
+            // Ask the presenter to stop and give it the same bounded teardown
+            // budget as its worker before forcing the fallback. The wait stays
+            // responsive to stop so OBS shutdown never joins a full budget.
+            InterlockedExchange64(&session_->view->state, -1);
+            const auto deadline = GetTickCount64() + teardown_budget_ms;
+            while (alive() && !stopRequested_.load() && GetTickCount64() < deadline)
+                WaitForSingleObject(session_->child, 50);
+            if (alive()) TerminateProcess(session_->child, 2);
+        }
         require(WaitForSingleObject(session_->child, 1000) == WAIT_OBJECT_0, "VFG faulted child reap");
         await_exit_cleanup(200);
         if (stopRequested_.load() || exit_reason() == ExitReason::UserClosed) return;

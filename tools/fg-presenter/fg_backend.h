@@ -4,6 +4,7 @@
 #include "nr_contract.h"
 #include <windows.h>
 #include <d3d12.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -59,6 +60,23 @@ inline FlowRouting flow_routing(const ImportedFlow& flow) noexcept
 // The presenter schedules at most two pairs through one backend. A backend
 // that cannot overlap keeps the default single pair in flight.
 inline constexpr size_t batch_capacity = 2;
+inline constexpr uint32_t max_pair_subframes = 7;
+
+// Explicit fractional-timestep plan for one pair (0..7 generated subframes).
+// Empty (count == 0) lets the backend fall back to integer multiplier spacing.
+struct PairPlan {
+    uint32_t count{};
+    std::array<float, max_pair_subframes> timesteps{};
+};
+
+// CUDA Graph capture hook exposed by RifeTrtBackend when enabled.
+struct IRifeGraphHook {
+    virtual ~IRifeGraphHook() = default;
+    virtual bool supports_cuda_graph() const noexcept = 0;
+    virtual bool capture_pair_graph(size_t bank, uint32_t subIndex, float timestep, void* stream) = 0;
+    virtual bool replay_pair_graph(size_t bank, uint32_t subIndex, float timestep, void* stream) = 0;
+};
+
 struct FgPairTicket {
     const uint64_t pairId;
     const unsigned prevIndex, currIndex;
@@ -81,6 +99,7 @@ struct FgPairDesc {
     std::function<void()> onStageQueued{};
     std::function<void(uint64_t workNs, uint64_t endNs)> onEnqueued{};
     bool deferNativeEnqueue{};
+    PairPlan plan{};
 };
 
 // One original frame that a presentation-owning backend must display. The
@@ -110,6 +129,11 @@ public:
     virtual void retire_pair(const FgPairTicket& /*ticket*/, ID3D12Fence* /*consumeFence*/ = nullptr,
         uint64_t /*consumeValue*/ = 0) noexcept
     {}
+    virtual bool retired_work_complete(const FgPairTicket& ticket)
+    {
+        return !ticket.lastSubmittedSub || subframe_ready(ticket, ticket.lastSubmittedSub);
+    }
+    virtual IRifeGraphHook* rife_graph_hook() noexcept { return nullptr; }
     // A transport break is never a valid interpolation pair. A shot cut is
     // still submitted so the shared GPU display path can consume its predicate.
     std::optional<FgPairTicket> try_submit_pair(const FgPairDesc& pair, unsigned prevIndex, unsigned currIndex)

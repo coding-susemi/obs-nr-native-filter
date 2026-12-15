@@ -41,6 +41,7 @@ inline std::string wide_to_utf8(const wchar_t* s)
 namespace ui {
 inline constexpr uint32_t backend_native_vfg = 0;
 inline constexpr uint32_t backend_xefg = 3;
+inline constexpr uint32_t backend_rife_trt = 5;
 inline constexpr uint32_t multiplier_min = 2;
 inline constexpr uint32_t multiplier_max = 4;
 // XeFG's unlocked ceiling. session.max_multiplier stays 4; the 6 ceiling lives
@@ -177,6 +178,10 @@ inline Policy policy(const Selection& selection) noexcept
         // FPS overlay.
         result.quality_visible = false;
         result.xess_runtime_visible = true;
+    } else if (selection.backend == backend_rife_trt) {
+        result.quality_visible = false;
+        result.low_latency_visible = false;
+        result.xess_runtime_visible = false;
     }
     result.effective_multiplier = clamp_multiplier(selection.requested_multiplier, result.multiplier_limit);
     if (selection.backend != backend_xefg)
@@ -200,6 +205,7 @@ inline const char* backend_key(uint32_t backend) noexcept
 {
     switch (backend) {
     case backend_xefg: return "VFG.Backend.XeFg";
+    case backend_rife_trt: return "VFG.Backend.RifeTrt";
     case backend_native_vfg:
     default: return "VFG.Backend.Native";
     }

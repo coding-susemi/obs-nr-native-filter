@@ -32,10 +32,12 @@ void check_header()
         !opts.xefgStabilityMask && !opts.sharedNvofEnabled && opts.xessRuntimeDir.empty(),
         "v0.2.12 launch defaults");
     Session s{};
-    expect(s.sessionVersion == 5 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
+    expect(s.sessionVersion == 6 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
         !s.transportIntervalNs && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
         !s.xefgRequested && !s.xefgConfigured && !s.xefgObserved && !s.xefgRequestMultiplier && !s.xefgRefusalCode &&
-        validate_session_header(s), "default v5 session");
+        !s.pacingMode && !s.rifeFlowMode && !s.rifePrecision && s.xefgSceneThresholdMilli == 700 &&
+        !s.xefgUiMode && !s.smoothMotionDrs && !s.cudaGraphEnabled && !s.prioritySplitMode &&
+        validate_session_header(s), "default v6 session");
     for (const LONG mode : {0L, 1L, 5L, 6L}) {
         s.dedupMode = mode;
         expect(validate_session_header(s), "accept DedupMode v3 header");
@@ -52,11 +54,11 @@ void check_header()
     s.liveAnchor = 0;
     s.sessionVersion = 99;
     expect(!validate_session_header(s), "reject bad ABI version");
-    for (const uint32_t legacy : {2u, 3u, 4u}) {
+    for (const uint32_t legacy : {2u, 3u, 4u, 5u}) {
         s.sessionVersion = legacy;
-        expect(!validate_session_header(s), "reject pre-v5 ABI version");
+        expect(!validate_session_header(s), "reject pre-v6 ABI version");
     }
-    s.sessionVersion = 5;
+    s.sessionVersion = 6;
     ++s.sessionBytes;
     expect(!validate_session_header(s), "reject oversized ABI byte count");
     --s.sessionBytes;
@@ -75,8 +77,11 @@ void check_header()
     s.reservedMarkerToken = 1;
     expect(!validate_session_header(s), "reject a non-zero reserved marker token");
     s.reservedMarkerToken = 0;
-    s.backend = static_cast<Backend>(5);
-    expect(!validate_session_header(s), "reject unknown backend 5");
+    s.backend = Backend::RifeTrt;
+    s.multiplier = 4;
+    expect(validate_session_header(s), "accept RifeTrt backend 5");
+    s.backend = static_cast<Backend>(6);
+    expect(!validate_session_header(s), "reject unknown backend 6");
     for (const uint32_t retired : {1u, 2u, 4u}) {
         s.backend = static_cast<Backend>(retired);
         expect(!validate_session_header(s), "reject a retired backend value");
@@ -129,8 +134,8 @@ void check_header()
     stamp_exit_reason(s, ExitReason::Fault);
     stamp_exit_reason(s, ExitReason::UserClosed);
     expect(read_exit_reason(s) == ExitReason::Fault, "the first exit reason wins");
-    std::printf("PASS vfg_session_controller: session_v5 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
-        "sessionVersion={2,3,4,99}, backend=5 and retired {1,2,4}, dedupMode=99, liveAnchor=2, "
+    std::printf("PASS vfg_session_controller: session_v6 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
+        "sessionVersion={2,3,4,5,99}, backend=6 and retired {1,2,4}, RifeTrt=5 accepted, dedupMode=99, liveAnchor=2, "
         "reserved PushFlow/ANR words, XeFG admission and 1x recovery, stability bits (0x8 rejected), "
         "xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
 }

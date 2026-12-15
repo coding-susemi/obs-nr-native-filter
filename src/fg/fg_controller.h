@@ -23,6 +23,14 @@ struct LaunchOptions {
     uint32_t dedupMode = 0; // DedupMode: 0 = off/exact, 1 = auto, 5 = 60->30 adaptive, 6 = 60->30 fixed
     uint32_t liveAnchor = 0; // 0 = off, 1 = live clock phase-lock
     uint64_t transportIntervalNs = 0; // OBS video tick in ns; 0 = presenter default pacing
+    uint32_t pacingMode = 0;
+    uint32_t rifeFlowMode = 0;
+    uint32_t rifePrecision = 0;
+    uint32_t xefgSceneThresholdMilli = 700;
+    uint32_t xefgUiMode = 0;
+    uint32_t smoothMotionDrs = 0;
+    uint32_t cudaGraphEnabled = 0;
+    uint32_t prioritySplitMode = 0;
     // Stock-2x recovery child: keeps the XeFG runtime, initializes with one
     // interpolation and publishes no live count request, so a provider whose
     // count setter already failed is never asked again.

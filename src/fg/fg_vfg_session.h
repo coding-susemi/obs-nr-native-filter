@@ -5,7 +5,8 @@
 
 namespace nr::fg::vfg {
 inline constexpr uint32_t max_multiplier = 4;
-inline constexpr uint32_t session_version = 5;
+inline constexpr uint32_t session_version = 6;
+inline constexpr uint32_t teardown_budget_ms = 25000;
 inline constexpr uint32_t xefg_stability_mask_bits = 0x7;
 inline constexpr uint32_t xefg_mask_mfg_unlock = 1u << 0;
 inline constexpr uint32_t xefg_mask_extra_pacing = 1u << 1; // bit 2 stays reserved
@@ -29,12 +30,13 @@ inline constexpr bool is_valid_live_anchor(uint32_t anchor) noexcept
 // value 0 and XeFg keeps 3 so an existing PS5 MFG scene (vfg_backend=3) keeps
 // reading as XeFG. The retired PushFlow (1), ANR (2) and XeMFG (4) values never
 // reach this header: the OBS settings boundary normalizes them to NativeVfg.
-enum class Backend : uint32_t { NativeVfg = 0, XeFg = 3 };
+enum class Backend : uint32_t { NativeVfg = 0, XeFg = 3, RifeTrt = 5 };
 inline constexpr bool is_valid_backend(Backend backend) noexcept
 {
     switch (backend) {
     case Backend::NativeVfg:
     case Backend::XeFg:
+    case Backend::RifeTrt:
         return true;
     }
     return false;
@@ -54,6 +56,7 @@ inline constexpr const char* backend_name(Backend backend) noexcept
     switch (backend) {
     case Backend::NativeVfg: return "nvidia-vfg-native";
     case Backend::XeFg: return "xefg";
+    case Backend::RifeTrt: return "rife-trt";
     }
     return "invalid";
 }
@@ -104,6 +107,15 @@ struct Session {
     // controller's live request; no other backend may set these.
     alignas(4) volatile LONG xefgRequested{}, xefgConfigured{}, xefgObserved{};
     alignas(4) volatile LONG xefgRequestMultiplier{}, xefgRefusalCode{};
+    // Session v6 additions (v0.3.8 nextgen).
+    uint32_t pacingMode{};                // 0 = auto, 1 = vsync/grid, 2 = tearing
+    uint32_t rifeFlowMode{};              // 0 = auto, 1 = full, 2 = half
+    uint32_t rifePrecision{};             // 0 = fp16, 1 = fp8
+    uint32_t xefgSceneThresholdMilli{700}; // 500..900 (0.5..0.9)
+    uint32_t xefgUiMode{};                // 0 = none, 1 = auto/backbuffer, 2 = hud_extract, 3 = force
+    uint32_t smoothMotionDrs{};           // 0 = off, 1 = opt-in DRS probe
+    uint32_t cudaGraphEnabled{};          // 0 = off, 1 = CUDA Graph SetParams
+    uint32_t prioritySplitMode{};         // 0..3 expectation matrix mode
 };
 inline bool reserved_session_words_zero(const Session& s) noexcept
 {
@@ -124,12 +136,18 @@ inline bool validate_session_header(const Session& s) noexcept
         static_cast<uint32_t>(s.xefgConfigured) > 6 ||
         static_cast<uint32_t>(s.xefgObserved) > 6 ||
         static_cast<uint32_t>(s.xefgRequestMultiplier) > 6 ||
+        s.pacingMode > 2 || s.rifeFlowMode > 2 || s.rifePrecision > 1 ||
+        (s.xefgSceneThresholdMilli != 0 &&
+            (s.xefgSceneThresholdMilli < 100 || s.xefgSceneThresholdMilli > 1000)) ||
+        s.xefgUiMode > 3 || s.smoothMotionDrs > 1 || s.cudaGraphEnabled > 1 ||
+        s.prioritySplitMode > 3 ||
         !wmemchr(s.xessRuntimeDir, L'\0', ARRAYSIZE(s.xessRuntimeDir))) return false;
     // A multiplier-1 recovery header is always legal: run_fallback clears the
     // XeFG runtime path when it degrades to the original frame.
     if (s.multiplier == 1) return true;
     switch (s.backend) {
     case Backend::NativeVfg:
+    case Backend::RifeTrt:
         return true;
     case Backend::XeFg:
         return s.xessRuntimeDir[0] != L'\0';

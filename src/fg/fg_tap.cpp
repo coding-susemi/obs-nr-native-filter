@@ -910,12 +910,15 @@ Backend decode_backend(long long value)
 {
     // Values 1 (PushFlow), 2 (ANR) and 4 (XeMFG) were persisted by retired
     // backends. They normalize to NativeVfg at the settings boundary; the
-    // explicit XeFg value 3 keeps reading as XeFG.
-    return value == static_cast<long long>(Backend::XeFg) ? Backend::XeFg : Backend::NativeVfg;
+    // explicit XeFg (3) and RifeTrt (5) values keep reading as selected.
+    if (value == static_cast<long long>(Backend::XeFg)) return Backend::XeFg;
+    if (value == static_cast<long long>(Backend::RifeTrt)) return Backend::RifeTrt;
+    return Backend::NativeVfg;
 }
 
 static_assert(ui::backend_native_vfg == static_cast<uint32_t>(Backend::NativeVfg));
 static_assert(ui::backend_xefg == static_cast<uint32_t>(Backend::XeFg));
+static_assert(ui::backend_rife_trt == static_cast<uint32_t>(Backend::RifeTrt));
 static_assert(ui::multiplier_max == max_multiplier);
 
 std::filesystem::path host_exe_directory()
@@ -1354,6 +1357,8 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     const char* statusKey = "VFG.Status.Ready";
     if (backend == Backend::XeFg)
         statusKey = xessReady ? "VFG.Status.XeFg.Ready" : "VFG.Status.XeFg.RuntimeMissing";
+    else if (backend == Backend::RifeTrt)
+        statusKey = "VFG.Status.RifeTrt.Ready";
     else
         statusKey = Controller::find_runtime_dir().empty() ? "VFG.Status.MissingRuntime" : "VFG.Status.Ready";
     if (auto* status = obs_properties_get(properties, "vfg_status")) {
@@ -1435,6 +1440,7 @@ obs_properties_t* properties(void* opaque)
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.Native"), static_cast<long long>(Backend::NativeVfg));
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.XeFg"), static_cast<long long>(Backend::XeFg));
+    obs_property_list_add_int(backend, obs_module_text("VFG.Backend.RifeTrt"), static_cast<long long>(Backend::RifeTrt));
     obs_property_set_long_description(backend, obs_module_text("VFG.Hint.Reopen"));
     obs_property_set_modified_callback(backend, refresh_backend_properties);
 

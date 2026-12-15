@@ -374,7 +374,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
         for (const auto choice : choices)
             expect(obs_property_list_item_int(property, index++) == choice, obs_property_name(property));
     };
-    list(backend, {0, 3});
+    list(backend, {0, 3, 5});
     list(target, {0, 60, 120, 144, 165, 240});
     auto* dedup = get("vfg_dedup_mode");
     list(dedup, {0, 1, 5, 6});
