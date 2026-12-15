@@ -37,6 +37,7 @@
 !/tools/Invoke-NrQa.ps1
 !/tools/host/
 !/tools/fg-presenter/
+!/tools/rife-builder/
 !/provenance/
 /provenance/*
 !/provenance/inputs.spec.json
