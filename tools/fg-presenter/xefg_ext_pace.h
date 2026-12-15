@@ -89,6 +89,7 @@ private:
     std::array<int64_t, 15> periods_{};
     size_t samples_{}, pos_{};
     unsigned shifted_bursts_{};
+    bool slow_release_{};
     int64_t candidate_period_{};
     int64_t burst_start_{-1}, period_{}, interval_{}, target_{}, blocked_{}, render_{};
     const uint8_t* ring_{};

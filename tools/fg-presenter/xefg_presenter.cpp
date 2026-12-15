@@ -1079,7 +1079,10 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
         }
     }
     const auto& flow = original.flow;
-    const bool shared = flow.owner == ipc::FlowOwner::NrOwned &&
+    // A repeat re-presents the anchor's pixels: it is a hold, not a motion
+    // pair. It always tags the neutral guide so the provider duplicates the
+    // image instead of interpolating motion that no longer applies.
+    const bool shared = !original.repeat && flow.owner == ipc::FlowOwner::NrOwned &&
         flow.provenance == ipc::FlowProvenance::Valid && flow.motion && flow.guideWidth && flow.guideHeight;
     const uint32_t guideWidth = shared ? flow.guideWidth : s.session.width;
     const uint32_t guideHeight = shared ? flow.guideHeight : s.session.height;
@@ -1095,8 +1098,16 @@ std::optional<UINT> XeFgPresenter::present_original(const FgOriginalDesc& origin
     const float renderTimeMs = s.lastPresentNs && now > s.lastPresentNs
         ? static_cast<float>(static_cast<double>(now - s.lastPresentNs) / 1e6) : 0.0f;
     s.lastPresentNs = now;
+    // A repeat must never reset history. Real usage showed every held/menu
+    // present arriving with resetHistory=1, so the provider answered
+    // RESULT_WARNING_TOO_FEW_FRAMES with one frame (observed=1, result=3) and
+    // blocked Present for the whole burst: the 1x/15 fps menu stall. A hold
+    // that keeps its history generates the configured count of identical
+    // frames, and the first real frame after the hold still resets exactly
+    // once through its own discontinuity.
+    const bool repeated = original.repeat;
     const XeFgFrameInput input{original.shotCut || flow.shotCut,
-        original.discontinuity || original.repeat, flow.reset || !shared,
+        original.discontinuity, repeated ? false : flow.reset || !shared,
         sanitized_scale(flow.mvScaleX), sanitized_scale(flow.mvScaleY), renderTimeMs,
         s.session.width, s.session.height};
     const auto constants = xefg_frame_constants(input);

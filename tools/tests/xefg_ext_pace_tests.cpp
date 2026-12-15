@@ -445,6 +445,89 @@ void startup_stall()
     expect(f.waits == std::vector<int64_t>({2583, 2593, 2603}),
         "first valid sample after startup stalls seeds 10 ms pacing");
 }
+void hold_resume()
+{
+    // A menu/hold stall reaches the pacer as repeated multi-frame gaps. Three
+    // consistent gaps are adopted as a cadence (the source may really be
+    // slower), but the first healthy burst afterwards must take the real
+    // cadence back: pacing a resumed game at the hold period was the 4x resume
+    // stutter. The spacing inside the first resumed burst proves it.
+    Fake f;
+    Burst b;
+    PaceEngine e(f.clock(), {});
+    int64_t origin = 0;
+    const auto burst = [&](int64_t dt) {
+        f.t = origin += dt;
+        for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
+        return f.t - origin;
+    };
+    for (unsigned i = 0; i < 18; ++i) burst(40);
+    const auto slots = [&](int64_t dt) {
+        const auto first = f.waits.size();
+        burst(dt);
+        expect(f.waits.size() == first + 3, "three paced slots per burst");
+        return f.waits.back() - f.waits[f.waits.size() - 3];
+    };
+    expect(slots(40) == 20, "steady 40 ms cadence keeps 10 ms slots");
+    // A real stall is a tiny multiple of the source period (the logged menu
+    // window was 65 ms against a 33 ms cadence), so it stays inside the
+    // absolute stall limit and *is* adopted as a cadence.
+    for (unsigned i = 0; i < 2; ++i) burst(80);
+    expect(slots(80) == 40, "three consistent stalls are adopted as a cadence");
+    expect(slots(40) == 20, "the first resumed burst keeps the real 10 ms slots");
+    expect(slots(40) == 20, "the hold period is not re-judged after the resume");
+    std::puts("hold_adopted=20ms resumed_slots=10ms recovery=first_burst");
+}
+
+void slot_lateness()
+{
+    // Lateness is the provider's own slot missing, not our half-refresh lead
+    // arriving. A frame that lands inside the lead but before the provider's
+    // slot used to be counted as a late frame on every healthy 4x burst.
+    struct Probe {
+        Fake f;
+        Burst b;
+        int64_t offset_ns{};
+        PaceEngine e;
+        static Probe*& active() { static Probe* value{}; return value; }
+        static void* snapshot(void*, void* timing)
+        {
+            *static_cast<PaceTiming*>(timing) = {9, 33'333'333};
+            return timing;
+        }
+        static bool schedule(void*, void*, uint8_t, void* timing, uint32_t index)
+        {
+            auto& p = *active();
+            int64_t out = static_cast<int64_t>(p.f.t) * 100 + p.offset_ns;
+            p.e.adjust_deadline(&out, timing, index, 4);
+            return true;
+        }
+        Probe() : e(f.high_res_clock(), {nullptr, schedule, nullptr, snapshot}, Fake::report, &f)
+        {
+            active() = this;
+            b.ctx[0x341] = 1;
+            store(b.ctx, 0x168 + 0x1b8, 33.333f);
+            e.set_display_tick(4'166'667);
+        }
+        ~Probe() { active() = nullptr; }
+        void present(int64_t at)
+        {
+            f.t = at;
+            for (unsigned i = 1; i <= 3; ++i) b.present(e, i);
+        }
+    } p;
+    p.present(0);
+    p.present(333'330);
+    expect(std::fabs(p.e.lead_ms() - 2.0835) < 0.01, "half a refresh of presentation lead");
+    p.offset_ns = 1'000'000; // the provider's slot is 1 ms ahead: inside the lead
+    p.present(666'660);
+    expect(p.e.late_frames() == 0, "a frame inside the lead is not a late frame");
+    p.offset_ns = -1'000'000; // the provider's slot already passed
+    p.present(999'990);
+    expect(p.e.late_frames() == 1, "the provider's rebased slot is the one that counts late");
+    std::puts("lead_ms=2.083 inside_lead_late=0 past_slot_late=1");
+}
+
 void cadence_relock()
 {
     Fake f;
@@ -551,6 +634,8 @@ int main()
         {"scheduled-hitch", scheduled_hitch}, {"wall-hitch", wall_hitch},
         {"repeated-stalls", repeated_stalls}, {"startup-stall", startup_stall},
         {"cadence-relock-3x-6x", cadence_relock},
+        {"hold-resume-relock", hold_resume},
+        {"slot-lateness", slot_lateness},
         {"slot-lead", slot_lead}
     };
     unsigned passed{};

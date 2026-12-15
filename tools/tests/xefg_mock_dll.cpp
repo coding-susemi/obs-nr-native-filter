@@ -126,6 +126,9 @@ constexpr uint32_t kExtU3ImmRva = 0x1A517Du + 1;
 // function and keeps reporting two frames.
 uint32_t g_init_ceiling = 1;
 uint32_t g_active_frames = 1;
+// History state the provider carries between presents, used by the fixture
+// that models the installed runtime's answer to a resetHistory present.
+uint32_t g_last_reset{};
 
 uint32_t env_count(const wchar_t* name)
 {
@@ -568,6 +571,11 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainTagFrameConstants(xefg_s
         constants->projectionMatrix[5], constants->projectionMatrix[10], constants->projectionMatrix[11],
         constants->jitterOffsetX, constants->jitterOffsetY, constants->motionVectorScaleX,
         constants->motionVectorScaleY, constants->frameRenderTime);
+#ifdef XEFG_MOCK_LIBRARY_FG_EXT
+    // Only the extended fixture carries the history state the reset-stall
+    // answer reads; the stock library keeps its historical 2-frame report.
+    g_last_reset = constants->resetHistory;
+#endif
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }
 
@@ -594,10 +602,19 @@ XEFG_SWAPCHAIN_API xefg_swapchain_result_t xefgSwapChainGetLastPresentStatus(xef
     // reporting two frames even though it accepted a higher count.
     const auto forced = env_count(L"OBS_NR_TEST_XESS_REPORT_COUNT");
     status->framesPresented = forced ? forced : 1u + g_active_frames;
+    status->frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    // OBS_NR_TEST_XESS_RESET_STALLS models the installed runtime's observed
+    // answer to a history reset: the fresh history is too short to generate,
+    // so it reports one frame and RESULT_WARNING_TOO_FEW_FRAMES. The menu
+    // regression test uses it to prove a hold never asks for that reset.
+    if (!forced && env_count(L"OBS_NR_TEST_XESS_RESET_STALLS") && g_last_reset) {
+        status->framesPresented = 1;
+        status->frameGenResult = XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+    }
 #else
     status->framesPresented = 2;
-#endif
     status->frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+#endif
     status->isFrameGenEnabled = 1;
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
 }

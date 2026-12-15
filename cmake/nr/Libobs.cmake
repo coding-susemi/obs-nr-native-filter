@@ -1,7 +1,12 @@
-# Import against actual installed OBS 32.2.2 exports, not template 31.1.1.
+# Import against actual installed OBS exports, not template 31.1.1. The
+# 32.2.2 headers (deps/obs-headers) stay pinned; the installed DLL identity is
+# re-admitted per machine. 2026-12-09: re-admitted the owner's OBS 33.0.3
+# installation (previous admission: 32.2.2). None of the exports that changed
+# between the two (gs_image_file*, obs_add_core_module) is referenced by this
+# plugin, and dumpbin still enumerates every imported symbol.
 set(NR_OBS_DLL "C:/Program Files/obs-studio/bin/64bit/obs.dll" CACHE FILEPATH "Admitted installed libobs")
 file(SHA256 "${NR_OBS_DLL}" nr_obs_hash)
-if(NOT nr_obs_hash STREQUAL "9b9a76f64a1d27262209f1cfbeaf6d57a175cc4e823c71882bb7d5b5ab99bdcf")
+if(NOT nr_obs_hash STREQUAL "4aa1efd403d8c61a54c2e72d04c9b94dad9d53f0d96cd5d6e61b2fc218b67f0f")
   message(FATAL_ERROR "Installed libobs identity changed; re-admission required")
 endif()
 set(nr_msvc "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64")

@@ -132,7 +132,22 @@ void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
     } else {
         shifted_bursts_ = 0;
     }
-    if (plausible && (!shifted || shifted_bursts_ == 3)) {
+    // A slow shift that survived three bursts is adopted because the source may
+    // really have changed cadence, but a menu/hold stall looks identical. Mark
+    // the adoption so the first clearly faster burst can take the period back
+    // without waiting for the same three-sample proof again.
+    const bool faster = plausible && period_ > 0 && dt < period_ - period_ / 3;
+    if (slow_release_ && faster) {
+        slow_release_ = false;
+        shifted_bursts_ = 0;
+        candidate_period_ = dt;
+        samples_ = pos_ = 0;
+        periods_[pos_] = dt;
+        pos_ = (pos_ + 1) % periods_.size();
+        samples_ = 1;
+        period_ = dt;
+        render_ = std::max<int64_t>(0, period_ - blocked_);
+    } else if (plausible && (!shifted || shifted_bursts_ == 3)) {
         if (shifted) {
             samples_ = pos_ = shifted_bursts_ = 0;
         }
@@ -143,6 +158,7 @@ void PaceEngine::note_burst(int64_t now, uint32_t multiplier)
         std::sort(sorted.begin(), sorted.begin() + samples_);
         period_ = sorted[samples_ / 2];
         render_ = std::max<int64_t>(0, period_ - blocked_);
+        if (shifted) slow_release_ = slow;
     }
     // Even after a stall, start the next burst on the current clock.
     blocked_ = 0;
@@ -290,7 +306,10 @@ void PaceEngine::adjust_deadline(int64_t* out, const void* timing, uint32_t inde
     if (clock_.now && clock_.ticks_per_second > 0) {
         const double now_ns = static_cast<double>(clock_.now(clock_.user)) * 1e9 /
             static_cast<double>(clock_.ticks_per_second);
-        const double late_ns = now_ns - static_cast<double>(adjusted);
+        // Lateness is the provider's own slot missing its time, not our
+        // half-refresh presentation lead: counting the lead as lateness made
+        // every on-time frame that arrived inside the lead a "late frame".
+        const double late_ns = now_ns - static_cast<double>(deadline_);
         if (late_ns > 0.0) {
             ++late_;
             late_max_ = std::max(late_max_, static_cast<int64_t>(std::min(late_ns, 1e18)));

@@ -2121,6 +2121,8 @@ void menu_hold_child(const fs::path& runtimeDir, const fs::path& presenterExe, c
         expect(repeats[frame] == 1, "each identical XeFG menu input must reach dedup");
         expect(presents.contains(frame) == due, "XeFG must present each held input once from 120ms, never sooner");
         if (due) expect(field_of(presents.at(frame), " repeat=") == "1", "held XeFG proxy Present must be a repeat");
+        if (due) expect(field_of(presents.at(frame), " reset=") == "0",
+            "a held XeFG proxy Present must not reset history");
     }
     const auto check_reset = [&](uint64_t serial, bool reset) {
         expect(presents.contains(serial), "XeFG must present the first and second changed inputs after the hold");
@@ -2136,6 +2138,57 @@ void menu_hold_child(const fs::path& runtimeDir, const fs::path& presenterExe, c
     check_reset(resume, true);
     check_reset(resume + 1, false);
     std::printf("PASS xefg_presenter: menu hold proxy presents and immediate interpolation recovery\n");
+}
+
+void menu_passthrough_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
+{
+    // Real usage (2026-12-09 log): a static menu re-presents every input, and
+    // every one of those repeats used to reach the provider as resetHistory=1.
+    // The installed runtime answered RESULT_WARNING_TOO_FEW_FRAMES with a single
+    // frame (observed=1, result=3) and blocked Present for the whole burst: the
+    // menu dropped to 1x/15 fps. The reset-stall fixture models that answer, so
+    // a repeat that asks for a reset cannot pass this test.
+    CountSession session(L"menu-passthrough", extended_runtime(runtimeDir), presenterExe, scratch, 51);
+    session.env->set(L"OBS_NR_VFG_TRACE", L"1");
+    session.env->set(L"OBS_NR_TEST_XESS_RESET_STALLS", L"1");
+    constexpr uint64_t intervalNs = 16'666'667;
+    constexpr uint64_t moving = 8, end = 80;
+    auto opts = session.options(4, true);
+    opts.dedupMode = static_cast<uint32_t>(DedupMode::Auto);
+    opts.transportIntervalNs = intervalNs;
+    opts.hideFromCapture = 1;
+    opts.fpsOverlay = 0;
+    session.controller = std::make_unique<Controller>(opts);
+    const auto offer = session.fixture->producer->connect(session.controller->peer());
+    expect(session.controller->offer(offer, session.fixture->shape, session.fixture->luid),
+        "XeFG menu passthrough offer");
+    expect(WaitForSingleObject(session.fixture->producer->control_event(), 10000) == WAIT_OBJECT_0 &&
+        session.fixture->producer->status() == ipc::Status::Ok, "XeFG menu passthrough handshake");
+    session.await_initialized(1);
+    const auto start = clock_ns();
+    for (uint64_t frame = 1; frame <= end; ++frame) {
+        const auto tick = start + frame * intervalNs;
+        while (clock_ns() < tick) Sleep(1);
+        // Identical pixels after the move, contiguous transport and flow keys.
+        const auto picture = (std::min)(frame, moving);
+        expect(session.fixture->publish(frame, tick, false, intervalNs, ipc::FlowProvenance::Valid, 0,
+            picture) == ipc::Status::Ok, "XeFG menu passthrough fixture must not lose a transport tick");
+    }
+    Sleep(300);
+    session.stop();
+    const auto log = session.log();
+    unsigned repeats = 0, repeatedResets = 0;
+    for (const auto& line : split_lines(log)) {
+        if (!line.starts_with("event=xefg_frame ") || field_of(line, " repeat=") != "1") continue;
+        ++repeats;
+        if (field_of(line, " reset=") != "0") ++repeatedResets;
+        expect(field_of(line, " shared_mv=") == "0", "a repeat held exactly the neutral guide");
+    }
+    expect(repeats >= 20, "the 1.3 s hold must reach the provider as one-present-per-input");
+    expect(repeatedResets == 0, "XeFG history must survive a held menu frame");
+    expect(last_observed(log) == 4, "a held menu keeps the 4x count instead of collapsing to 1x");
+    std::printf("PASS xefg_presenter: menu_passthrough repeats=%u repeated_resets=%u observed=%u\n",
+        repeats, repeatedResets, last_observed(log));
 }
 
 void default_log_child(const fs::path& runtimeDir, const fs::path& presenterExe, const fs::path& scratch)
@@ -2302,6 +2355,11 @@ int main(int argc, char** argv)
     try {
         if (argc == 4 && std::string(argv[3]) == "--menu-hold") {
             menu_hold_child(runtimeDir, presenterExe, scratch);
+            finalize();
+            return 0;
+        }
+        if (argc == 4 && std::string(argv[3]) == "--menu-passthrough") {
+            menu_passthrough_child(runtimeDir, presenterExe, scratch);
             finalize();
             return 0;
         }
