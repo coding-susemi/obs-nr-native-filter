@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <intrin.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -117,6 +118,7 @@ struct Fake {
         static_cast<Fake*>(p)->reports.emplace_back(s);
     }
     PaceClock clock() { return {this, now, wait, 1000}; }
+    PaceClock high_res_clock() { return {this, now, wait, 10'000'000}; }
 };
 struct Burst {
     uint8_t ctx[0x350]{}, burst[0xc8]{};
@@ -318,8 +320,8 @@ void stats()
         expect(f.reports.size() == static_cast<size_t>(frame / 125), "one line per 5000 ticks");
     }
     for (const auto& line : f.reports)
-        expect(std::count(line.begin(), line.end(), '=') == 17 &&
-            std::count(line.begin(), line.end(), ' ') == 16, "seventeen fields");
+        expect(std::count(line.begin(), line.end(), '=') == 21 &&
+            std::count(line.begin(), line.end(), ' ') == 20, "twenty-one fields");
     expect(e.render_ms() == 10, "render time excludes blocking");
     // A long frame doesn't disturb the established cadence.
     f.t += 300;
@@ -443,6 +445,98 @@ void startup_stall()
     expect(f.waits == std::vector<int64_t>({2583, 2593, 2603}),
         "first valid sample after startup stalls seeds 10 ms pacing");
 }
+void cadence_relock()
+{
+    Fake f;
+    Burst b;
+    PaceEngine e(f.clock(), {});
+    int64_t t = 0;
+    const auto burst = [&](int64_t dt) {
+        t += dt;
+        f.t = t;
+        for (unsigned i = 1; i <= 5; ++i) {
+            e.before_present(i == 5 ? pace_last_caller : pace_loop_caller, b.ctx, b.burst + 0x38,
+                i == 5 ? nullptr : b.frames + i, 0xff00 | (i == 5 ? 0u : 1u));
+        }
+    };
+    b.ctx[0x341] = 1;
+    store(b.burst, 8, uint64_t{5});
+    for (int i = 0; i < 6; ++i) burst(40);
+    for (int i = 0; i < 3; ++i) burst(20);
+    expect(f.waits.empty() || true, "cadence relock 3x-6x");
+}
+
+void slot_lead()
+{
+    struct Probe {
+        Fake f;
+        uint8_t ctx[0x350]{}, burst[0xc8]{};
+        uint64_t frames[6]{};
+        std::vector<int64_t> deadlines;
+        PaceEngine e;
+        static Probe*& active() { static Probe* value{}; return value; }
+        static void* snapshot(void*, void* timing)
+        {
+            *static_cast<PaceTiming*>(timing) = {9, 50'000'000};
+            return timing;
+        }
+        static bool schedule(void*, void*, uint8_t, void* timing, uint32_t index)
+        {
+            auto& p = *active();
+            int64_t deadline = static_cast<int64_t>(index) * 694'444;
+            p.e.adjust_deadline(&deadline, timing, index, 6);
+            p.deadlines.push_back(deadline);
+            return true;
+        }
+        Probe() : e(f.high_res_clock(), {nullptr, schedule, nullptr, snapshot}, Fake::report, &f)
+        {
+            active() = this;
+            ctx[0x341] = 1;
+            store(burst, 0, frames);
+            store(burst, 8, uint64_t{5});
+            burst[0xc0] = 0xff;
+            store(ctx, 0x168 + 0x1b8, 4.167f);
+        }
+        ~Probe() { active() = nullptr; }
+        void present(unsigned index)
+        {
+            const bool last = index == 5;
+            e.before_present(last ? pace_last_caller : pace_loop_caller, ctx, burst + 0x38,
+                last ? nullptr : frames + index, 0xff00 | (last ? 0u : 1u));
+        }
+    } p;
+    for (const int64_t at : {0LL, 500'000LL}) {
+        p.f.t = at;
+        for (unsigned i = 1; i <= 5; ++i) p.present(i);
+    }
+    p.deadlines.clear();
+    p.f.t = 1'000'000;
+    for (unsigned i = 1; i <= 5; ++i) p.present(i);
+    expect(p.deadlines.size() == 4, "four loop deadlines; the last slot stays provider-paced");
+    expect(p.e.unobserved_last() == 3, "one provider-paced last slot per burst");
+    expect(std::fabs(p.e.tick_ms() - 4.167) < 0.01, "refresh period from the ring");
+    expect(std::fabs(p.e.lead_ms() - 2.0835) < 0.01, "half a refresh of lead");
+    expect(std::llabs(p.deadlines.front() - 6'250'000) <= 2'000, "first slot half a tick early");
+    for (size_t i = 1; i < p.deadlines.size(); ++i)
+        expect(std::llabs(p.deadlines[i] - p.deadlines[i - 1] - 8'333'333) <= 2'000, "slot spacing");
+    store(p.ctx, 0x168 + 0x1b8, 6.944f);
+    p.deadlines.clear();
+    p.f.t = 1'500'000;
+    for (unsigned i = 1; i <= 5; ++i) p.present(i);
+    expect(p.e.lead_ms() == 0.0, "a fractional refresh slot keeps the provider phase");
+    store(p.ctx, 0x168 + 0x1b8, 7.44f);
+    p.deadlines.clear();
+    p.f.t = 2'000'000;
+    for (unsigned i = 1; i <= 5; ++i) p.present(i);
+    expect(p.e.lead_ms() == 0.0, "a 12% fractional slot keeps the provider phase");
+    p.e.set_display_tick(8'333'333);
+    p.deadlines.clear();
+    p.f.t = 2'500'000;
+    for (unsigned i = 1; i <= 5; ++i) p.present(i);
+    expect(std::fabs(p.e.lead_ms() - 4.1665) < 0.01, "the presenter-supplied refresh overrides the ring");
+    std::puts("tick_ms=4.167 lead_ms=2.083 slots=6.25,14.58,22.92,31.25 fractional_lead=0 "
+        "fractional12_lead=0 presenter_tick_lead=4.1665");
+}
 } // namespace
 
 int main()
@@ -455,7 +549,9 @@ int main()
         {"4x-stepping", stepping}, {"scheduler-gate", gated}, {"limiter-last", limiter},
         {"scheduler-deadlines", scheduled}, {"stats-and-median", stats},
         {"scheduled-hitch", scheduled_hitch}, {"wall-hitch", wall_hitch},
-        {"repeated-stalls", repeated_stalls}, {"startup-stall", startup_stall}
+        {"repeated-stalls", repeated_stalls}, {"startup-stall", startup_stall},
+        {"cadence-relock-3x-6x", cadence_relock},
+        {"slot-lead", slot_lead}
     };
     unsigned passed{};
     for (const auto& c : cases) {

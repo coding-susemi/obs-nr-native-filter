@@ -318,7 +318,7 @@ CsvData parse_csv(const fs::path& path, double qpcHz)
     }
     const std::vector<std::string> header = split_csv_row(lines.front());
     const int timeCol = find_column(header, {"CPUStartQPC", "CPUStartQPCTime", "CPUStartTime",
-        "TimeInSeconds", "QPCTime", "Time"});
+        "TimeInQPC", "TimeInSeconds", "QPCTime", "Time"});
     const int untilCol = find_column(header, {"MsUntilDisplayed"});
     const int typeCol = find_column(header, {"FrameType"});
     const int displayedCol = find_column(header, {"DisplayedTime"});
@@ -335,12 +335,8 @@ CsvData parse_csv(const fs::path& path, double qpcHz)
         data.reason = "frame_type_missing";
         return data;
     }
-    if (displayedCol < 0 && intervalCol < 0) {
-        data.reason = "display_column_missing";
-        return data;
-    }
     const std::string timeName = lower_ascii(trim(header[static_cast<std::size_t>(timeCol)]));
-    const bool rawQpc = timeName == "cpustartqpc" || timeName == "qpctime";
+    const bool rawQpc = timeName == "cpustartqpc" || timeName == "qpctime" || timeName == "timeinqpc";
     const bool seconds = timeName == "timeinseconds" || timeName == "time";
     if (rawQpc && !(qpcHz > 0.0)) {
         data.reason = "qpc_frequency_missing";
@@ -374,9 +370,15 @@ CsvData parse_csv(const fs::path& path, double qpcHz)
                 displayed = parse_double(cell(displayedCol), probe);
                 if (!displayed) rowMalformed = true;
             }
-        } else {
+        } else if (intervalCol >= 0) {
             double interval = 0.0;
             displayed = parse_double(cell(intervalCol), interval) && interval > 0.0;
+        } else {
+            if (!is_unavailable(cell(untilCol))) {
+                double probe = 0.0;
+                displayed = parse_double(cell(untilCol), probe);
+                if (!displayed) rowMalformed = true;
+            }
         }
         if (!displayed) {
             if (rowMalformed) malformed = true;

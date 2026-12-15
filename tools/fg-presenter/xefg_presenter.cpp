@@ -129,7 +129,7 @@ struct PaceState {
 // Installs the three fg78 thunks while the provider is quiescent and binds the
 // engine to the image base. On any refusal every thunk written so far is
 // restored and the failing reason is returned; nothing is left half-hooked.
-std::string_view install_pacing(PaceState& state, HMODULE module, FILE* log)
+std::string_view install_pacing(PaceState& state, HMODULE module, FILE* log, int64_t displayTickNs)
 {
     void* base = module;
 #ifdef NR_FG_TEST_MOCK_XESS
@@ -170,6 +170,7 @@ std::string_view install_pacing(PaceState& state, HMODULE module, FILE* log)
     state.native.snapshot = reinterpret_cast<PaceSnapshotFn>(
         static_cast<uint8_t*>(base) + pace_ring_snapshot_rva);
     state.engine.emplace(QpcClock::clock(), state.native, pace_report, log);
+    state.engine->set_display_tick(displayTickNs);
     if (!PaceDetours::bind(base, *state.engine)) {
         restore_thunk(slot(pace_timestamp), timestampDetour, pace_timestamp.expected);
         restore_thunk(slot(pace_schedule), scheduleDetour, pace_schedule.expected);
@@ -651,7 +652,18 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     // three-buffer descriptor, so the first present runs at two outputs. The
     // request and the reason stay in the log.
     if (burstWanted && plannedConfigured > 2 && !s.stockRecovery) {
-        s.pace.reason = install_pacing(s.pace, fgModule, s.log);
+        int64_t displayTickNs = 0;
+        {
+            MONITORINFOEXW monitor{};
+            monitor.cbSize = sizeof(monitor);
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (GetMonitorInfoW(MonitorFromWindow(s.gpu.window(), MONITOR_DEFAULTTONEAREST), &monitor) &&
+                EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+                mode.dmDisplayFrequency > 1)
+                displayTickNs = 1'000'000'000LL / mode.dmDisplayFrequency;
+        }
+        s.pace.reason = install_pacing(s.pace, fgModule, s.log, displayTickNs);
         s.paced = s.pace.installed;
         if (!s.paced) {
             if (s.log) fprintf(s.log,
@@ -698,15 +710,21 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     // that the cap was skipped. A failed cap is never fatal.
     uint32_t appliedLatency = 0;
     if (waitableApplied) {
+        // A paced burst must not run ahead of the composition queue: with the
+        // old buffer-count-minus-one cap the provider could queue a whole burst
+        // and the display then spaced those frames on its own, quantized clock.
+        // One frame in flight makes each generated present wait for the previous
+        // display, so the paced cadence is the displayed cadence.
+        const uint32_t latencyCap = s.paced ? 1u : appliedBufferCount - 1u;
         ComPtr<IDXGISwapChain2> chain2;
         HRESULT latencyResult = s.proxy.As(&chain2);
         if (SUCCEEDED(latencyResult))
-            latencyResult = chain2->SetMaximumFrameLatency(appliedBufferCount - 1u);
+            latencyResult = chain2->SetMaximumFrameLatency(latencyCap);
         if (SUCCEEDED(latencyResult)) {
-            appliedLatency = appliedBufferCount - 1u;
+            appliedLatency = latencyCap;
             if (s.log) fprintf(s.log,
-                "event=xefg_latency latency=%u flag=waitable buffers=%u\n", appliedLatency,
-                appliedBufferCount);
+                "event=xefg_latency latency=%u flag=waitable buffers=%u paced=%d\n", appliedLatency,
+                appliedBufferCount, s.paced ? 1 : 0);
         } else if (s.log) {
             fprintf(s.log, "event=xefg_latency latency=failed flag=waitable hr=0x%08lX\n",
                 static_cast<unsigned long>(latencyResult));
@@ -810,6 +828,18 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
         if (extReason) fprintf(s.log, " reason=%s", extReason);
         if (extDetail) fprintf(s.log, " detail=%s", extDetail);
         fputc('\n', s.log);
+    }
+    if (a.set_scene_change_threshold) {
+        const auto threshMilli = InterlockedCompareExchange(&s.session.xefgSceneThresholdMilli, 0, 0);
+        const float thresh = threshMilli ? static_cast<float>(threshMilli) / 1000.0f : 0.7f;
+        const auto threshResult = a.set_scene_change_threshold(s.swapchain, thresh);
+        if (s.log) fprintf(s.log, "event=xefg_scene_threshold value=%.3f result=%d\n",
+            thresh, static_cast<int>(threshResult));
+    }
+    const auto requestedUiMode = InterlockedCompareExchange(&s.session.xefgUiMode, 0, 0);
+    if (requestedUiMode > 1 && s.log) {
+        fprintf(s.log, "event=xefg_ui_mode requested=%ld applied=0 reason=ui_mode_none_policy\n",
+            requestedUiMode);
     }
     s.initialized = true;
     if (s.log) {

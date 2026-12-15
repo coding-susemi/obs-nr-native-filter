@@ -69,10 +69,17 @@ public:
     const PaceNative& native() const noexcept { return native_; }
     const PaceCounters& counters() const noexcept { return counters_; }
     double render_ms() const noexcept;
+    double tick_ms() const noexcept;
+    double lead_ms() const noexcept;
+    uint64_t late_frames() const noexcept { return late_; }
+    uint64_t unobserved_last() const noexcept { return unobserved_last_; }
+    void set_display_tick(int64_t ns) noexcept { display_tick_ = ns > 0 ? ns : 0; }
 
 private:
     void note_burst(int64_t now, uint32_t multiplier);
     void record_gap(int64_t now, uint32_t index, uint32_t multiplier);
+    void update_tick();
+    void update_lead();
     double ms(int64_t ticks) const noexcept;
     PaceClock clock_;
     PaceNative native_;
@@ -81,15 +88,16 @@ private:
     PaceCounters counters_{};
     std::array<int64_t, 15> periods_{};
     size_t samples_{}, pos_{};
-    unsigned slow_bursts_{};
+    unsigned shifted_bursts_{};
+    int64_t candidate_period_{};
     int64_t burst_start_{-1}, period_{}, interval_{}, target_{}, blocked_{}, render_{};
     const uint8_t* ring_{};
-    int64_t deadline_{}, step_{};
+    int64_t deadline_{}, step_{}, tick_{}, lead_{}, late_max_{}, display_tick_{};
     uint32_t last_index_{}, last_multiplier_{};
     int64_t last_gap_at_{-1}, window_start_{}, gap_min_{}, gap_max_{};
     double gap_sum_{}, inside_sum_{};
     uint32_t last_gap_index_{};
-    uint64_t gaps_{}, hitches_{}, unobserved_last_{};
+    uint64_t gaps_{}, hitches_{}, unobserved_last_{}, late_{};
     bool presenting_{};
 };
 

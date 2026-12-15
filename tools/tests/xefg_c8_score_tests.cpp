@@ -402,6 +402,57 @@ void documented_burst_ms_token()
     expect(reason_has(unknownKey, "bursts_missing"), "unknown key reports bursts_missing");
 }
 
+void default_format_drops()
+{
+    Scratch scratch;
+    Capture cap{scratch.root};
+    const double periodMs = 20.0;
+    const auto offsets = uniform_offsets(4, periodMs);
+    std::ostringstream csv;
+    csv << "Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,"
+           "AllowsTearing,PresentMode,FrameType,TimeInQPC,MsBetweenPresents,"
+           "MsInPresentAPI,MsBetweenDisplayChange,MsUntilDisplayed\n";
+    std::ostringstream trace;
+    trace << "# xefg-c8-trace v1\nqpc_hz=1000000\ninput_period_ms=" << decimal(periodMs) << "\n";
+    for (unsigned i = 0; i != 24; ++i) {
+        const double boundary = 1000.0 + static_cast<double>(i) * periodMs;
+        trace << "burst index=" << i << " qpc=" << decimal(boundary * 1000.0) << "\n";
+        for (unsigned j = 0; j != 4; ++j) {
+            const double at = boundary + offsets[j];
+            csv << "obs-nr-fg-presenter.exe,4242,0x1,DXGI,1,0,0,Hardware: Legacy Flip,"
+                << (j == 0 ? "Application" : "Intel XeFG") << ","
+                << std::fixed << std::setprecision(3) << (at * 1000.0) << ","
+                << decimal(periodMs / 4.0) << ",0.2,5.0,0.000\n";
+        }
+        if (i % 4 == 0) {
+            csv << "obs-nr-fg-presenter.exe,4242,0x1,DXGI,1,0,0,Hardware: Legacy Flip,"
+                << "Intel XeFG," << std::fixed << std::setprecision(3) << ((boundary + 0.5) * 1000.0)
+                << ",5.0,0.2,NA,NA\n";
+        }
+    }
+    // Re-test without MsBetweenDisplayChange column (TimeInQPC + MsUntilDisplayed == NA only)
+    std::ostringstream csvDefaultOnly;
+    csvDefaultOnly << "Application,ProcessID,FrameType,TimeInQPC,MsUntilDisplayed\n";
+    for (unsigned i = 0; i != 24; ++i) {
+        const double boundary = 1000.0 + static_cast<double>(i) * periodMs;
+        for (unsigned j = 0; j != 4; ++j) {
+            const double at = boundary + offsets[j];
+            csvDefaultOnly << "obs-nr-fg-presenter.exe,4242,"
+                << (j == 0 ? "Application" : "Intel XeFG") << ","
+                << std::fixed << std::setprecision(3) << (at * 1000.0) << ",0.000\n";
+        }
+        if (i % 4 == 0) {
+            csvDefaultOnly << "obs-nr-fg-presenter.exe,4242,Intel XeFG,"
+                << std::fixed << std::setprecision(3) << ((boundary + 0.5) * 1000.0) << ",NA\n";
+        }
+    }
+    write_capture(cap, 4, 4, 4, periodMs, repeated(24, offsets));
+    put(cap.csv(4), csvDefaultOnly.str());
+    const C8Row& row = row_of(score(cap, cap.log(4)), 4);
+    expect(row.verdict == C8Verdict::pass, "default TimeInQPC + MsUntilDisplayed==NA format passes");
+    expect(row.bursts == 24 && row.burstsOk == 24, "default format excludes NA dropped rows cleanly");
+}
+
 } // namespace
 
 int main()
@@ -418,6 +469,7 @@ int main()
         {"hash-drift", hash_drift},
         {"stock-2x-count-only", stock_2x_count_only},
         {"documented-burst-ms-token", documented_burst_ms_token},
+        {"default-format-drops", default_format_drops},
     };
     unsigned passed = 0;
     for (const Case& test : cases) {

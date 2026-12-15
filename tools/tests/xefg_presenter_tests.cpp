@@ -1252,8 +1252,8 @@ void count_6x_child(const fs::path& extDir, const fs::path& presenterExe, const 
     expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=5 ceiling=5 result=0") == 1,
         "exactly one setter(5)");
     const auto initialized = line_with(log, "event=xefg_initialized");
-    expect(initialized.find("buffer_count=8 latency=7 flag=waitable") != std::string::npos,
-        "the 6x burst is sized to eight buffers with a seven-frame latency cap");
+    expect(initialized.find("buffer_count=8 latency=1 flag=waitable") != std::string::npos,
+        "the 6x burst keeps one frame in flight so the paced cadence is the displayed cadence");
     const auto init = line_with(calls, "xefg_init hwnd=");
     expect(init.find("buffers=8 flags=0x40") != std::string::npos,
         "the provider receives the waitable burst descriptor");
@@ -1261,7 +1261,7 @@ void count_6x_child(const fs::path& extDir, const fs::path& presenterExe, const 
     expect(recorded.find("buffers=8 flags=0x40") != std::string::npos,
         "DXGI recorded the applied waitable burst descriptor");
     std::printf("PASS xefg_presenter: count_6x argv=6x header=6 ceiling=5 configured=6 "
-        "setter=5 observed=6 buffer_count=8 latency=7 flag=waitable\n");
+        "setter=5 observed=6 buffer_count=8 latency=1 flag=waitable\n");
 }
 
 void count_4x_child(const fs::path& extDir, const fs::path& presenterExe, const fs::path& scratch)
@@ -1313,7 +1313,7 @@ void count_live_switch_child(const fs::path& extDir, const fs::path& presenterEx
         "exactly one setter(5) for the live switch");
     expect(count_occurrences(calls, "xefg_set_num_interpolated_frames count=3 ceiling=5 result=0") == 1,
         "the open-time setter(3) stays the only other call");
-    expect(line_with(log, "event=xefg_initialized").find("buffer_count=8 latency=7 flag=waitable") !=
+    expect(line_with(log, "event=xefg_initialized").find("buffer_count=8 latency=1 flag=waitable") !=
         std::string::npos, "the 4x session is already sized for the six-frame ceiling");
     expect(count_occurrences(calls, "xefg_init hwnd=") == 1,
         "the later 6x selection reuses the ceiling-sized proxy");
@@ -1767,8 +1767,8 @@ void count_pace_boundary_child(const fs::path& extDir, const fs::path& presenter
         "the hooks are never toggled down to two in place");
     expect(line_with(fourCalls, "xefg_desc buffers=").find("buffers=8 flags=0x40") != std::string::npos,
         "the 4x session presents on the eight-buffer burst descriptor");
-    expect(line_with(fourLog, "event=xefg_initialized").find("latency=7 flag=waitable") !=
-        std::string::npos, "the 4x session caps latency at seven");
+    expect(line_with(fourLog, "event=xefg_initialized").find("latency=1 flag=waitable") !=
+        std::string::npos, "the 4x session keeps one frame in flight");
 
     CountSession two(L"pace-boundary-2x", extDir, presenterExe, scratch, 44);
     two.start(2, false);
