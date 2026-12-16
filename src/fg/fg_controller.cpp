@@ -951,7 +951,8 @@ void Controller::set_multiplier(uint32_t mult) noexcept
     options_.multiplier = mult;
     if (session_ && session_->view)
         InterlockedExchange(&session_->view->xefgRequestMultiplier,
-            options_.backend == Backend::XeFg && !options_.xefgStockCount ? static_cast<LONG>(mult) : 0);
+            options_.backend == Backend::XeFg && !options_.xefgStockCount && sdr_rgba8(*session_->view)
+                ? static_cast<LONG>(mult) : 0);
 }
 LiveSettings Controller::live_settings() const noexcept
 {
@@ -1037,8 +1038,9 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     view->shapeFormat = static_cast<uint32_t>(shape.format);
     view->shapeColorSpace = static_cast<uint32_t>(shape.colorSpace);
     view->splitCompare = shape.splitCompare ? 1u : 0u;
-    view->multiplier = std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend));
     view->quality = static_cast<uint32_t>(options_.quality);
+    view->multiplier = sdr_rgba8(*view) || hdr_dml_candidate(*view)
+        ? std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend)) : 1u;
     view->adapter = adapter;
     InterlockedExchange(&view->fpsOverlay, static_cast<LONG>(std::min<uint32_t>(options_.fpsOverlay, 2)));
     InterlockedExchange(&view->lowLatency, static_cast<LONG>(options_.lowLatency ? 1u : 0u));
@@ -1048,10 +1050,8 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     InterlockedExchange(&view->liveAnchor, static_cast<LONG>(options_.liveAnchor));
     InterlockedExchange(&view->xefgStabilityMask,
         static_cast<LONG>(xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask)));
-    InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg
-        && !options_.xefgStockCount
-        ? static_cast<LONG>(std::clamp<uint32_t>(options_.multiplier, 1u,
-            backend_multiplier_limit(options_.backend))) : 0);
+    InterlockedExchange(&view->xefgRequestMultiplier, options_.backend == Backend::XeFg &&
+        !options_.xefgStockCount && sdr_rgba8(*view) ? static_cast<LONG>(view->multiplier) : 0);
     InterlockedExchange(&view->sharedNvofEnabled, static_cast<LONG>(options_.sharedNvofEnabled));
     wcscpy_s(view->mapping, offer.mapping.c_str());
     if (!options_.monitorId.empty() && options_.monitorId.size() < ARRAYSIZE(view->monitorId)) {

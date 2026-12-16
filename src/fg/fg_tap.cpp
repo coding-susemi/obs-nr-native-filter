@@ -74,7 +74,7 @@ float3 pq_encode(float3 nitsNorm) {
 }
 float4 PSToPq(VertData v) : TARGET {
     float4 s = image.Sample(point_clamp, v.uv);
-    float3 c = max(s.rgb, 0.0) * linear_scale;
+    float3 c = s.rgb * linear_scale;
     float3 bt2020 = float3(
         0.627403896 * c.r + 0.329283038 * c.g + 0.043313066 * c.b,
         0.069097289 * c.r + 0.919540395 * c.g + 0.011362316 * c.b,
@@ -637,20 +637,18 @@ bool is_supported_source_space(gs_color_space space) noexcept
     return false;
 }
 
-float scrgb_scale_for_space(gs_color_space space) noexcept
+float sdr_white_nits() noexcept
 {
-    if (space == GS_CS_709_SCRGB) return 1.0f;
     const float whiteNits = obs_get_video_sdr_white_level();
-    return (whiteNits > 0.0f ? whiteNits : 300.0f) / 80.0f;
+    return whiteNits > 0.0f ? whiteNits : 80.0f;
 }
 
-ipc::Shape build_ipc_shape(const Tap& tap, gs_color_space sourceSpace, Extent output) noexcept
+ipc::Shape build_ipc_shape(gs_color_space sourceSpace, Extent output) noexcept
 {
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (sourceSpace != GS_CS_SRGB) {
-        const bool usePq = (tap.backend == Backend::NativeVfg && tap.vfgPerfOptimized != 0);
-        if (usePq) {
+        if (sourceSpace == GS_CS_709_EXTENDED) {
             format = DXGI_FORMAT_R10G10B10A2_UNORM;
             colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
         } else {
@@ -794,13 +792,14 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
         return nullptr;
     }
     try {
-        ipc::Shape shape = build_ipc_shape(tap, sourceSpace, output);
+        ipc::Shape shape = build_ipc_shape(sourceSpace, output);
         shape.splitCompare = bool(compare);
         shape.guides = {guideWidth, guideHeight};
         if (tap.producer && !tap.resizing &&
             (tap.activeWidth != w || tap.activeHeight != h || tap.activeSplit != bool(compare) ||
                 tap.activeGuidesWidth != guideWidth || tap.activeGuidesHeight != guideHeight ||
-                tap.activeFormat != shape.format || tap.activeColorSpace != shape.colorSpace)) {
+                tap.activeSourceSpace != sourceSpace || tap.activeFormat != shape.format ||
+                tap.activeColorSpace != shape.colorSpace)) {
             if (!tap.controller->request_resize()) {
                 if (!tap.controller->alive() || tap.controller->is_fault_or_watchdog_exit())
                     try_recover_peer_exit(tap, "resize_request_peer_fault");
@@ -833,6 +832,7 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             tap.breakPair = true;
         }
         if (!tap.producer) {
+            if (tap.capture) destroy_capture_targets(tap);
             auto* device = static_cast<ID3D11Device*>(gs_get_device_obj());
             ComPtr<IDXGIDevice> dxgi;
             ComPtr<IDXGIAdapter> adapter;
@@ -936,11 +936,23 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             disconnect(tap, "split_original_capture");
             return texture;
         }
+        const auto rgb = [](gs_texture_t* image) {
+            if (!image) return false;
+            auto* resource = static_cast<ID3D11Texture2D*>(gs_texture_get_obj(image));
+            if (!resource) return false;
+            D3D11_TEXTURE2D_DESC desc{};
+            resource->GetDesc(&desc);
+            return ipc::rgb_capture_format(desc.Format);
+        };
+        if (!rgb(texture) || (compare && !rgb(before))) {
+            disconnect(tap, "unsupported_video_surface");
+            return nullptr;
+        }
         gs_texture_t* publishTexture = texture;
         gs_texture_t* publishBefore = before;
         if (shape.format == DXGI_FORMAT_R10G10B10A2_UNORM &&
             shape.colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-            const float pqScale = scrgb_scale_for_space(sourceSpace) * (80.0f / 10000.0f);
+            const float pqScale = sdr_white_nits() / 10000.0f;
             publishTexture = convert_hdr_texture(tap, tap.convertAfter,
                 {texture, output, GS_R10G10B10A2, "ToPq", pqScale});
             if (compare && before) {
@@ -951,8 +963,8 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
                 disconnect(tap, "hdr_pq_convert");
                 return texture;
             }
-        } else if (shape.format == DXGI_FORMAT_R16G16B16A16_FLOAT && sourceSpace != GS_CS_709_SCRGB) {
-            const float scRgbScale = scrgb_scale_for_space(sourceSpace);
+        } else if (sourceSpace == GS_CS_SRGB_16F) {
+            const float scRgbScale = sdr_white_nits() / 80.0f;
             publishTexture = convert_hdr_texture(tap, tap.convertAfter,
                 {texture, output, GS_RGBA16F, "ScaleScRgb", scRgbScale});
             if (compare && before) {

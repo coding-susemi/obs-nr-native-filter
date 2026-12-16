@@ -50,6 +50,9 @@ public:
 // PROCESS_QUERY_LIMITED_INFORMATION and PROCESS_DUP_HANDLE.
 struct Peer { HANDLE process; DWORD pid; uint64_t creation; };
 Peer identity(HANDLE);
+// Only RGB textures (including their D3D11 typeless storage) can be sampled
+// as RGB. Video surfaces such as Y210 and P210 must stay on the OBS path.
+bool rgb_capture_format(DXGI_FORMAT) noexcept;
 struct Shape {
  uint32_t width, height;
  DXGI_FORMAT format;

@@ -27,6 +27,7 @@
 namespace {
 constexpr uint32_t width = 320, height = 180;
 std::atomic_uint32_t fixtureWidth{width};
+std::atomic fixtureSpace{GS_CS_SRGB};
 std::atomic_bool fixtureBlue{};
 std::atomic_bool fixtureAnimate{};
 std::atomic_bool fixturePacing1750{};
@@ -217,7 +218,8 @@ void quality_contract()
 void render_fixture(void*, gs_effect_t*)
 {
     auto* effect = obs_get_base_effect(OBS_EFFECT_SOLID);
-    const vec4 color = fixtureBlue.load() ? vec4{0.f, 0.f, 1.f, 1.f} : vec4{1.f, 0.f, 0.f, 1.f};
+    const vec4 color = fixtureSpace != GS_CS_SRGB ? vec4{1.f, 1.f, 1.f, 1.f} :
+        fixtureBlue.load() ? vec4{0.f, 0.f, 1.f, 1.f} : vec4{1.f, 0.f, 0.f, 1.f};
     gs_effect_set_vec4(gs_effect_get_param_by_name(effect, "color"), &color);
     while (gs_effect_loop(effect, "Solid"))
         gs_draw_sprite(nullptr, 0, fixtureWidth.load(), height);
@@ -364,6 +366,45 @@ void await_file_change(const fs::path& path, Predicate ready, const char* descri
         }
         WaitForSingleObject(watch.value, static_cast<DWORD>(remaining));
     }
+}
+
+void hdr_transitions(const fs::path& log)
+{
+    TapLogCapture capture;
+    auto input = source("vfg_test_color");
+    auto filter = source(filterId);
+    obs_source_filter_add(input.get(), filter.get());
+    const auto props = properties(filter.get());
+    const auto white = obs_get_video_sdr_white_level(), peak = obs_get_video_hdr_nominal_peak_level();
+    obs_set_video_levels(160.f, peak);
+    expect(obs_get_video_sdr_white_level() == 160.f, "160 nit OBS white");
+    obs_set_output_source(0, input.get());
+    struct Clear { ~Clear() { obs_set_output_source(0, nullptr); } } clear;
+    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_off"), filter.get()), "HDR preview");
+    unsigned count{};
+    const auto transition = [&](gs_color_space space, std::string_view expected) {
+        ++count;
+        obs_enter_graphics();
+        fixtureSpace = space;
+        obs_leave_graphics();
+        await_file_change(log, [&] {
+            const auto text = text_of(log);
+            return text.find("FAIL") != std::string::npos || std::count(text.begin(), text.end(), '\n') == count;
+        }, "HDR first frame timeout");
+        const auto text = text_of(log);
+        std::printf("first frame %u: %s", count, text.c_str());
+        expect(text.ends_with(expected), "wrong IPC format, space or first pixel");
+    };
+    transition(GS_CS_SRGB, "fmt=28 cs=0 pixel=ff0000ff\r\n");
+    transition(GS_CS_709_EXTENDED, "fmt=24 cs=12 pixel=e398e639\r\n");
+    transition(GS_CS_709_SCRGB, "fmt=10 cs=1 pixel=3c003c00:3c003c00\r\n");
+    transition(GS_CS_SRGB_16F, "fmt=10 cs=1 pixel=40004000:3c004000\r\n");
+    stop_preview(log, props.get(), filter.get());
+    expect(capture.last("[vfg] transport publish failed").empty(), "IPC publish failure");
+    obs_source_filter_remove(input.get(), filter.get());
+    fixtureSpace = GS_CS_SRGB;
+    obs_set_video_levels(white, peak);
+    std::puts("HDR same-size transitions 160 nit white: InvalidFrame=0");
 }
 
 void properties_contract(const fs::path& data, const fs::path& scratch, const fs::path& previewLog)
@@ -1255,6 +1296,7 @@ int run_host(int argc, wchar_t** argv)
         info.create = [](obs_data_t*, obs_source_t* src) -> void* { return src; };
         info.destroy = [](void*) {};
         info.video_render = render_fixture;
+        info.video_get_color_space = [](void*, size_t, const gs_color_space*) { return fixtureSpace.load(); };
         info.get_width = [](void*) { return fixtureWidth.load(); };
         info.get_height = [](void*) { return height; };
         obs_register_source(&info);
@@ -1278,6 +1320,12 @@ int run_host(int argc, wchar_t** argv)
             throw std::runtime_error("unknown scenario");
         }
         canvas_contract(log);
+        SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", argv[0]);
+        const auto hdrLog = scratch / "hdr.log";
+        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", hdrLog.c_str());
+        hdr_transitions(hdrLog);
+        SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", argv[3]);
+        SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
         frame_interval_120_case(log, graphics);
         (void)obs_wait_for_destroy_queue(); // The return counts work processed, not success.
         std::puts("PASS vfg_filter_output: RGBA zero, scene blend, preview feed and restore");
@@ -1288,7 +1336,9 @@ int run_host(int argc, wchar_t** argv)
     }
 }
 
+int hdr_receiver(wchar_t**);
 int wmain(int argc, wchar_t** argv)
 {
+    if (argc == 6 && std::wstring_view(argv[5]) == L"off") return hdr_receiver(argv);
     return run_host(argc, argv);
 }

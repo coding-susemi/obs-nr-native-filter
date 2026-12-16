@@ -88,6 +88,7 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     event_.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event_.h) check(E_FAIL, "present fence event");
 
+    const auto format = s.shapeFormat ? static_cast<DXGI_FORMAT>(s.shapeFormat) : DXGI_FORMAT_R8G8B8A8_UNORM;
     // A swapchain-owning backend keeps the historical DXGI preview. XeFG owns
     // the window's only swapchain (its proxy), so Gpu must not create a second
     // one: two flip swapchains on one HWND is the exact conflict this mode exists
@@ -96,7 +97,7 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     if (create_swapchain) {
         DXGI_SWAP_CHAIN_DESC1 swap{};
         swap.Width = s.width; swap.Height = s.height;
-        swap.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        swap.Format = format;
         swap.SampleDesc.Count = 1;
         swap.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swap.BufferCount = 3;
@@ -124,6 +125,8 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
         check(factory_->CreateSwapChainForHwnd(drawQueue.Get(), window, &swap, nullptr, nullptr, &base), "flip swapchain");
         check(factory_->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "DXGI association");
         check(base.As(&swap_), "swapchain3");
+        if (s.shapeColorSpace)
+            check(swap_->SetColorSpace1(static_cast<DXGI_COLOR_SPACE_TYPE>(s.shapeColorSpace)), "swapchain colorspace");
         check(swap_->SetMaximumFrameLatency(1), "present latency");
         latency_.h = swap_->GetFrameLatencyWaitableObject();
         if (!latency_.h) check(E_FAIL, "frame latency event");
@@ -132,8 +135,7 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     desc_.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc_.Width = s.width; desc_.Height = s.height;
     desc_.DepthOrArraySize = desc_.MipLevels = 1;
-    desc_.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc_.SampleDesc.Count = 1;
-    if (!create_swapchain && s.shapeFormat) desc_.Format = static_cast<DXGI_FORMAT>(s.shapeFormat);
+    desc_.Format = format; desc_.SampleDesc.Count = 1;
     if (flipWidth_ && (flipWidth_ != s.width || flipHeight_ != s.height)) {
         DXGI_SWAP_CHAIN_DESC1 matched{};
         check(swap_->GetDesc1(&matched), "flip swapchain descriptor");
@@ -164,17 +166,26 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
         for (uint32_t y = 0; y < s.height; ++y) {
             auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mapped) +
                 size_t{y} * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-            row[0] = row[1] = row[2] = 0xff00ff00u;
+            // Green divider at 203 nits in either HDR encoding (BT.2020
+            // PQ codes 479,585,355 or linear BT.709 203/80).
+            for (unsigned x = 0; x < 3; ++x) {
+                if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                    row[2*x] = 0x41130000u;
+                    row[2*x+1] = 0x3c000000u;
+                } else row[x] = format == DXGI_FORMAT_R10G10B10A2_UNORM ? 0xd63925dfu : 0xff00ff00u;
+            }
         }
         dividerUpload_->Unmap(0, nullptr);
     }
     if (s.gpuShotChange) shotChange_ = std::make_unique<VfgShotChange>(device_.Get());
     if (multiplier <= 1) return;
     auto syntheticDesc = desc_;
+    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) syntheticDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
     syntheticDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (auto& t : syntheticTex)
         check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &syntheticDesc,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)), "synthetic texture");
+    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) hdr_ = std::make_unique<Hdr>(*this);
     init_compare();
 }
 
@@ -182,7 +193,7 @@ void Gpu::init_compare()
 {
     D3D12_DESCRIPTOR_HEAP_DESC views{};
     views.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    views.NumDescriptors = content_input_count;
+    views.NumDescriptors = content_input_count * (hdr_ ? 2 : 1);
     views.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     check(device_->CreateDescriptorHeap(&views, IID_PPV_ARGS(&compareViews_)), "content compare descriptor heap");
     compareViewStride_ = device_->GetDescriptorHandleIncrementSize(views.Type);
@@ -190,6 +201,10 @@ void Gpu::init_compare()
     const DescriptorStager stager(device_.Get());
     for (const auto& texture : rawInput) {
         stager.write_srv(texture.Get(), nullptr, handle);
+        handle.ptr += compareViewStride_;
+    }
+    if (hdr_) for (const auto& texture : hdr_->pq) {
+        stager.write_srv(texture.get(), nullptr, handle);
         handle.ptr += compareViewStride_;
     }
 
@@ -243,6 +258,7 @@ void Gpu::init_compare()
 
 void Gpu::prepare_input(unsigned index)
 {
+    if (hdr_) hdr_->encoded.at(index) = false;
     const uint64_t reader = inputReadFence_[index];
     if (reader <= inputWaitFence_[index]) return;
     const uint64_t completed = done_->GetCompletedValue();
@@ -276,6 +292,11 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     if (shotChange_ && shotSlot >= VfgShotChange::slot_count) return false;
     if (shotChange_ && done_->GetCompletedValue() < shotSlotFence_[shotSlot]) return false;
     auto* cmd = begin_available();
+    const auto shotIndex = shotPrevious.value_or(previous);
+    if (hdr_ && shotChange_) {
+        hdr_->scRgbToPq2020(cmd, shotIndex);
+        hdr_->scRgbToPq2020(cmd, current);
+    }
     auto flagsToCopy = transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     cmd->ResourceBarrier(1, &flagsToCopy);
     cmd->CopyBufferRegion(compareFlags_.Get(), 0, compareZero_.Get(), 0, compare_bytes);
@@ -284,8 +305,7 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
         transition(rawInput[current].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     };
-    const auto shotIndex = shotPrevious.value_or(previous);
-    const bool thirdInput = shotChange_ && shotIndex != previous;
+    const bool thirdInput = shotChange_ && shotIndex != previous && !hdr_;
     const UINT barrierCount = thirdInput ? 4 : 3;
     if (thirdInput) barriers[3] = transition(rawInput[shotIndex].Get(), D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -308,10 +328,22 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     cmd->Dispatch(static_cast<UINT>((desc_.Width + 63) / 64), (desc_.Height + 15) / 16, 1);
     if (shotChange_) {
         compareParity_ = shotSlot;
-        const D3D12_GPU_DESCRIPTOR_HANDLE shotView{base + UINT64{compareViewStride_} * shotIndex};
-        shotChange_->record(cmd, {shotView, currentView, static_cast<uint32_t>(desc_.Width), desc_.Height,
-            compareParity_, 1, rawInput[current]->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u},
+        // Exact dedup still sees FP16; the histogram must see the same PQ codes as DML.
+        D3D12_RESOURCE_BARRIER pq[2]{};
+        if (hdr_) {
+            pq[0] = transition(working(shotIndex), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            pq[1] = transition(working(current), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(2, pq);
+        }
+        const auto shotBase = base + UINT64{compareViewStride_} * (hdr_ ? content_input_count : 0);
+        shotChange_->record(cmd, {{shotBase + UINT64{compareViewStride_} * shotIndex},
+            {shotBase + UINT64{compareViewStride_} * current}, static_cast<uint32_t>(desc_.Width), desc_.Height,
+            compareParity_, 1, working(current)->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u},
             compareReadback_.Get());
+        if (hdr_) {
+            for (auto& b : pq) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            cmd->ResourceBarrier(2, pq);
+        }
     }
     for (unsigned i = 0; i < 2; ++i)
         std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
@@ -326,7 +358,7 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     compareFence_ = finish(false);
     if (shotChange_) shotSlotFence_[compareParity_] = compareFence_;
     mark_inputs_read(previous, current, compareFence_);
-    if (thirdInput) mark_inputs_read(shotIndex, shotIndex, compareFence_);
+    if (shotChange_ && shotIndex != previous) mark_inputs_read(shotIndex, shotIndex, compareFence_);
     check(done_->SetEventOnCompletion(compareFence_, ready), "content compare event");
     return true;
 }
@@ -456,7 +488,7 @@ void Gpu::sync_hud_lock(bool enabled)
 
 bool Gpu::drain_hud_on_unwind() const noexcept
 {
-    if (!protection_ && !overlayPipeline_ &&
+    if (!hdr_ && !protection_ && !overlayPipeline_ &&
         std::none_of(ring_.begin(), ring_.end(), [](const auto& slot) { return bool(slot.hudUse); })) return true;
     // ExecuteCommandLists precedes the regular signal. Mark the queue again rather
     // than trusting a slot fence that may not have been updated before the throw.
@@ -474,11 +506,18 @@ bool Gpu::drain_hud_on_unwind() const noexcept
 void Gpu::update_hud_lock(unsigned current, unsigned previous, bool reset)
 {
     if (!hudLock_) {
-        hudLock_ = std::make_shared<VfgHudLock>(device_.Get(), rawInput, syntheticTex);
+        auto textures = rawInput;
+        if (hdr_) for (unsigned i = 0; i < textures.size(); ++i) textures[i] = working(i);
+        hudLock_ = std::make_shared<VfgHudLock>(device_.Get(), textures, syntheticTex);
         reset = true;
     }
     const auto held = reset ? current : previous;
-    hudLock_->update(begin(), current, held, reset);
+    auto* cmd = begin();
+    if (hdr_) {
+        hdr_->scRgbToPq2020(cmd, held);
+        hdr_->scRgbToPq2020(cmd, current);
+    }
+    hudLock_->update(cmd, current, held, reset);
     ring_[ringIdx_].hudUse = hudLock_;
     mark_inputs_read(held, current, finish(false));
 }
@@ -562,16 +601,25 @@ ID3D12Resource* Gpu::record_synthetic_display(ID3D12GraphicsCommandList* cmd, co
     frame.resolve(cmd);
     auto* display = frame.texture;
     auto& bank = guards_.at(frame.slotParity);
+    bool newer = false;
     if (bank.active) {
         const float phase = bank.steps.count ? bank.steps.timesteps.at(frame.subframe) :
             float(frame.subframe + 1) / float(bank.multiplier);
+        newer = phase > .5f;
         if (border_) bank.border.compose(cmd, {0, display, 1, phase});
         if (flicker_) bank.flicker.compose(cmd, {0, display, 1, phase});
-        display = protection_->compose(cmd, bank.ticket, {display, phase, phase > .5f, frame.hudLock});
+        display = protection_->compose(cmd, bank.ticket, {display, phase, newer, frame.hudLock});
     } else if (frame.hudLock) {
         hudLock_->compose(cmd, frame.slotParity * (max_multiplier - 1) + frame.subframe, frame.prevIndex);
         ring_[ringIdx_].hudUse = hudLock_; // Also protects scratch through cut copy and the present copy.
         display = hudLock_->output();
+    }
+    if (hdr_) {
+        auto* pq = hdr_->composed.get();
+        if (display != pq) guards::Context::copy(cmd, pq, display);
+        if (shotChange_ && frame.shotCompared)
+            shotChange_->replace_on_cut(cmd, pq, working(frame.currIndex), frame.shotParity);
+        display = hdr_->restore(cmd, {frame.prevIndex,frame.currIndex}, newer);
     }
     if (shotChange_ && frame.shotCompared)
         shotChange_->replace_on_cut(cmd, display, rawInput[frame.currIndex].Get(), frame.shotParity);

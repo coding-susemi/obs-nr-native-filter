@@ -89,6 +89,10 @@ void transition(ID3D12GraphicsCommandList* list,ID3D12Resource* r,D3D12_RESOURCE
 }
 }
 Error::Error(Status status,HRESULT code,const char* what):std::runtime_error(what),status_(status),code_(code){}
+bool rgb_capture_format(DXGI_FORMAT actual) noexcept {
+ return compatible(actual,DXGI_FORMAT_R8G8B8A8_UNORM)||compatible(actual,DXGI_FORMAT_B8G8R8A8_UNORM)||
+  compatible(actual,DXGI_FORMAT_R16G16B16A16_FLOAT)||compatible(actual,DXGI_FORMAT_R10G10B10A2_UNORM);
+}
 Peer identity(HANDLE h){
  FILETIME created{},exited{},kernel{},user{};win(GetProcessTimes(h,&created,&exited,&kernel,&user)!=FALSE,"GetProcessTimes");
  const auto pid=GetProcessId(h);win(pid!=0,"GetProcessId");return {h,pid,(uint64_t{created.dwHighDateTime}<<32)|created.dwLowDateTime};

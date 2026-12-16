@@ -83,6 +83,18 @@ class Gpu final {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT hudFp_{};
     uint32_t hudW_{}, hudH_{}, hudPos_{}, hudInset_{};
     std::array<uint64_t, content_input_count> inputReadFence_{}, inputWaitFence_{};
+    struct Hdr {
+        guards::Context context;
+        guards::Pipeline encode, decode;
+        std::array<guards::Texture, content_input_count> raw, pq;
+        guards::Texture composed, restored;
+        explicit Hdr(Gpu&);
+        void scRgbToPq2020(guards::Command, unsigned index);
+        ID3D12Resource* restore(guards::Command, std::array<unsigned, 2> endpoints, bool newer);
+        std::array<bool, content_input_count> encoded{};
+    };
+    std::unique_ptr<Hdr> hdr_;
+    ID3D12Resource* working(unsigned index) const;
     ComPtr<ID3D12RootSignature> compareRoot_;
     ComPtr<ID3D12PipelineState> comparePipeline_;
     ComPtr<ID3D12DescriptorHeap> compareViews_;
@@ -141,7 +153,7 @@ public:
     };
     ComPtr<ID3D12CommandQueue> ipcQueue, drawQueue;
     std::array<ComPtr<ID3D12Resource>, content_input_count> rawInput;
-    // Legacy callers see the IPC textures until admission binds protected endpoints.
+    // FG encoding, before or after protection. Never use these aliases to present originals.
     std::array<ComPtr<ID3D12Resource>, content_input_count> input;
     std::array<ComPtr<ID3D12Resource>, content_input_count> before;
     std::array<ComPtr<ID3D12Resource>, 2 * (max_multiplier - 1)> syntheticTex;

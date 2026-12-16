@@ -21,14 +21,26 @@ bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
     const auto completed = done_->GetCompletedValue();
     if (bank.active || completed == UINT64_MAX || completed < bank.preparation) return false;
     const auto [prev, curr, hudReset, hud, resetHistory] = endpoints;
-    if (!hud && !subtitles_ && !border_ && !flicker_) return true;
-    if (!protection_) {
-        protection_ = std::make_unique<VfgHudLock>(device_.Get(), rawInput.front()->GetDesc(),
+    const bool protect = hud || subtitles_ || border_ || flicker_;
+    if (!protect) {
+        pair.prevTex = working(prev);
+        pair.currTex = working(curr);
+        input[prev] = pair.prevTex;
+        input[curr] = pair.currTex;
+        if (!hdr_ || (hdr_->encoded[prev] && hdr_->encoded[curr])) return true;
+    }
+    if (protect && !protection_) {
+        protection_ = std::make_unique<VfgHudLock>(device_.Get(), working(0)->GetDesc(),
             VfgHudLock::Options{true, subtitles_});
     }
     const auto fence = record_draw([&](auto* cmd) {
-        bank.ticket = protection_->prepare(cmd, {*pair.reservedBank, rawInput.at(prev).Get(),
-            rawInput.at(curr).Get(), resetHistory || pair.discontinuity || pair.shotCut, hud, hudReset});
+        if (hdr_) {
+            hdr_->scRgbToPq2020(cmd, prev);
+            hdr_->scRgbToPq2020(cmd, curr);
+        }
+        if (!protect) return;
+        bank.ticket = protection_->prepare(cmd, {*pair.reservedBank, working(prev),
+            working(curr), resetHistory || pair.discontinuity || pair.shotCut, hud, hudReset});
         // These are endpoint aliases, not another rolling pair of writable
         // textures. The bank retains ownership across subsequent admissions.
         input[prev] = protection_->input(bank.ticket, 0);
@@ -42,7 +54,7 @@ bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
     bank.preparation = fence;
     bank.steps = pair.plan;
     bank.multiplier = pair.effectiveMultiplier;
-    bank.active = true;
+    bank.active = protect;
     return true;
 }
 

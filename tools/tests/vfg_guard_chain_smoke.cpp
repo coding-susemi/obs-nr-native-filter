@@ -187,22 +187,6 @@ ComPtr<ID3D12DebugDevice> rife(LUID adapter, const char* engines, const char* ru
     return debug;
 }
 
-void check_release(ID3D12DebugDevice* debug)
-{
-    ComPtr<ID3D12InfoQueue> info;
-    check(debug->QueryInterface(IID_PPV_ARGS(&info)), "live info queue");
-    check(debug->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL), "live objects");
-    for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
-        SIZE_T n{};
-        check(info->GetMessage(i, nullptr, &n), "live message size");
-        std::vector<BYTE> storage(n);
-        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
-        check(info->GetMessage(i, msg, &n), "live message");
-        expect(msg->Severity > D3D12_MESSAGE_SEVERITY_ERROR && msg->ID != D3D12_MESSAGE_ID_LIVE_RESOURCE &&
-            msg->ID != D3D12_MESSAGE_ID_LIVE_MONITOREDFENCE, msg->pDescription);
-    }
-    std::puts("live resources=0 fences=0");
-}
 LUID nvidia()
 {
     ComPtr<IDXGIFactory1> factory;

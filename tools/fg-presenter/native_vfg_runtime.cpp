@@ -34,9 +34,7 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
         decode_quality(session.quality)))
 {
     auto& p = *impl_;
-    if (gpu.input.front()->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-        (session.shapeFormat && session.shapeFormat != DXGI_FORMAT_R8G8B8A8_UNORM) ||
-        session.shapeColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+    if (!sdr_rgba8(session) || gpu.input.front()->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM)
         check(E_INVALIDARG, "Native CUDA VFG requires SDR RGBA8");
     HMODULE nvcuda = LoadLibraryW(L"nvcuda.dll");
     if (!nvcuda) check(HRESULT_FROM_WIN32(GetLastError()), "load nvcuda.dll");

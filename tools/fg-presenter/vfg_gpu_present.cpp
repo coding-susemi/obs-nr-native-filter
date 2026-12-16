@@ -5,36 +5,15 @@
 #include <algorithm>
 
 namespace nr::fg::vfg {
-PresentBlit::PresentBlit(Gpu& gpu, const Session& session, uint32_t ceiling)
+PresentBlit::PresentBlit(Gpu& gpu)
 {
     auto* chain = gpu.swapchain();
     if (!chain) return;
     check(chain->GetDesc1(&output_), "PresentBlit swapchain");
-    auto input = gpu.rawInput.front()->GetDesc();
+    const auto input = gpu.rawInput.front()->GetDesc();
     auto* device = gpu.d3d_device();
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    const auto format = static_cast<DXGI_FORMAT>(session.shapeFormat);
-    // For non-RGBA8 offers Gpu defers compare descriptors until begin_compare.
-    // Allocate the typed IPC targets before those descriptors are captured.
-    if (format != DXGI_FORMAT_UNKNOWN && input.Format != format) {
-        input.Format = format;
-        const auto allocate = [&](auto& targets, D3D12_RESOURCE_DESC desc) {
-            for (auto& texture : targets)
-                check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture)), "typed presenter input");
-        };
-        allocate(gpu.rawInput, input);
-        gpu.input = gpu.rawInput;
-        if (session.splitCompare) allocate(gpu.before, input);
-        if (ceiling > 1) {
-            auto synthetic = input;
-            synthetic.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            allocate(gpu.syntheticTex, synthetic);
-        }
-        check(chain->ResizeBuffers(0, output_.Width, output_.Height, format, output_.Flags), "typed swapchain");
-        output_.Format = format;
-        check(chain->SetColorSpace1(static_cast<DXGI_COLOR_SPACE_TYPE>(session.shapeColorSpace)), "swapchain colorspace");
-    }
+    if (input.Format != output_.Format) check(E_INVALIDARG, "PresentBlit encoding mismatch");
     if (input.Width == output_.Width && input.Height == output_.Height &&
         output_.Format == DXGI_FORMAT_R8G8B8A8_UNORM) return;
     capacity_.h = chain->GetFrameLatencyWaitableObject();
@@ -130,7 +109,9 @@ void PresentBlit::record(ID3D12GraphicsCommandList* cmd, IDXGISwapChain3* swap)
     cmd->SetDescriptorHeaps(1, srv_.GetAddressOf());
     cmd->SetGraphicsRootDescriptorTable(0, srv_->GetGPUDescriptorHandleForHeapStart());
     const auto input = source->GetDesc();
-    const float flags = output_.Format == DXGI_FORMAT_R10G10B10A2_UNORM ? 514.f : 2.f;
+    // The intermediate is already in swapchain space. Never dither an
+    // unchanged 10-bit code or apply the transfer function a second time.
+    const float flags = input.Width == output_.Width && input.Height == output_.Height ? 0.f : 2.f;
     const float constants[20]{float(input.Width), float(input.Height), flags, 0, view.Width, view.Height, .5f, .5f};
     cmd->SetGraphicsRoot32BitConstants(1, 20, constants, 0);
     cmd->SetGraphicsRootConstantBufferView(2, table_->GetGPUVirtualAddress());

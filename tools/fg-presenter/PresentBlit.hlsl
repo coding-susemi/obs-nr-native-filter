@@ -218,6 +218,8 @@ float4 psMain(VSOut input) : SV_Target
         outside=any(uv<0)||any(uv>1);
     }
     uint flags=uint(srcDims.z+0.5);
+    if (flags == 0 && srcDims.w == 0 && all(srcDims.xy == dstDims.xy))
+        return sourceTex.Load(int3(int2(input.pos.xy), 0));
 #ifdef VEYRA_ADAPTIVE_WIDTH
     uv.x=PresentationRemapWidth(uv.x,curve1.z);
 #endif

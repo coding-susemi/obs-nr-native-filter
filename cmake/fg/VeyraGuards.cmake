@@ -11,6 +11,8 @@ set(VEYRA_GUARDS_SOURCES tools/fg-presenter/vfg_subtitle_hold.cpp)
 set(VEYRA_GUARDS_SHADER_TARGETS vfg_guards_shaders)
 set(guard_dir "${CMAKE_CURRENT_SOURCE_DIR}/tools/fg-presenter")
 set(guard_headers "")
+target_sources(vfg_filter_output_tests PRIVATE tools/tests/vfg_hdr_receiver.cpp)
+target_link_libraries(vfg_filter_output_tests PRIVATE fg_ipc)
 foreach(pass HudLockUpdate HudLockMask HudLockInpaint HudLockDynamic HudLockFill HudLockCompose
              PushOverlay PushOverlayFill PushOverlayCompose)
   set(header "${CMAKE_CURRENT_BINARY_DIR}/${pass}.h")
@@ -25,6 +27,14 @@ add_custom_command(OUTPUT "${overlay}"
   COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -I "${CMAKE_CURRENT_SOURCE_DIR}/src/nis"
     -Fh "${overlay}" -Vn OverlayComposite "${guard_dir}/OverlayComposite.hlsl"
   DEPENDS "${guard_dir}/OverlayComposite.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/src/nis/HdrColor.hlsli" VERBATIM)
+foreach(entry IN ITEMS ScRgbToPq PqToScRgb)
+  set(header "${CMAKE_CURRENT_BINARY_DIR}/${entry}.h")
+  add_custom_command(OUTPUT "${header}"
+    COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E "${entry}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src/nis"
+      -Fh "${header}" -Vn "${entry}" "${guard_dir}/ScRgbToPq.hlsl"
+    DEPENDS "${guard_dir}/ScRgbToPq.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/src/nis/HdrColor.hlsli" VERBATIM)
+  list(APPEND guard_headers "${header}")
+endforeach()
 add_custom_target(vfg_guards_shaders DEPENDS ${guard_headers} "${overlay}")
 
 function(veyra_guard_dependencies)
@@ -34,7 +44,8 @@ function(veyra_guard_dependencies)
       target_include_directories(${target} PRIVATE src src/fg "${CMAKE_CURRENT_BINARY_DIR}")
       get_target_property(sources ${target} SOURCES)
       if("${sources}" MATCHES "vfg_gpu\\.cpp")
-        target_sources(${target} PRIVATE tools/fg-presenter/vfg_guard_chain.cpp tools/fg-presenter/vfg_overlay.cpp)
+        target_sources(${target} PRIVATE tools/fg-presenter/vfg_guard_chain.cpp tools/fg-presenter/vfg_overlay.cpp
+          tools/fg-presenter/vfg_gpu_hdr.cpp)
       endif()
     endif()
   endforeach()
@@ -142,4 +153,14 @@ if(TARGET rife_trt)
     "$<TARGET_FILE_DIR:vfg_guard_chain_smoke>/rife" "${OBS_NR_TRT_BIN}")
   set_tests_properties(vfg_guard_chain PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS gpu)
 endif()
+add_executable(vfg_hdr_10bit_tests tools/tests/vfg_hdr_10bit_tests.cpp tools/tests/vfg_hdr_bypass.cpp
+  tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp tools/fg-presenter/vfg_shot_change.cpp)
+target_compile_features(vfg_hdr_10bit_tests PRIVATE cxx_std_20)
+target_compile_options(vfg_hdr_10bit_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(vfg_hdr_10bit_tests PRIVATE tools/fg-presenter)
+target_link_libraries(vfg_hdr_10bit_tests PRIVATE fg_control d3d12 dxgi user32 winmm)
+add_dependencies(vfg_hdr_10bit_tests vfg_presenter_shaders obs-nr-fg-presenter)
+add_test(NAME vfg_hdr_10bit COMMAND vfg_hdr_10bit_tests
+  "$<TARGET_FILE:obs-nr-fg-presenter>" "${CMAKE_CURRENT_BINARY_DIR}/vfg_hdr_10bit")
+set_tests_properties(vfg_hdr_10bit PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE LABELS gpu)
 cmake_language(DEFER CALL veyra_guard_dependencies)

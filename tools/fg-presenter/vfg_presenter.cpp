@@ -356,7 +356,7 @@ void frames(Feed& f)
     // for 6x, every local backend keeps max_multiplier. The provider decides the
     // count it will actually run; the request is carried, not assumed.
     const uint32_t previewLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
-    const auto requested = f.cliMultiplier <= 1 ? 1u :
+    const auto requested = f.cliMultiplier <= 1 || f.view.multiplier == 1 ? 1u :
         std::clamp<uint32_t>(f.view.multiplier ? f.view.multiplier : f.cliMultiplier, 2, previewLimit);
     auto mult = requested;
     ComPtr<IDXGIFactory4> factory;
@@ -366,18 +366,15 @@ void frames(Feed& f)
     check(factory->EnumAdapterByLuid(f.view.adapter, IID_PPV_ARGS(&adapter)), "offered adapter");
     check(adapter->GetDesc1(&adapterDesc), "offered adapter description");
     const auto vendor = adapterDesc.VendorId;
-    const bool typed = f.view.shapeFormat && f.view.shapeFormat != DXGI_FORMAT_R8G8B8A8_UNORM;
-    const bool hdr = f.view.shapeColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
-        f.view.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM || f.view.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool sdr = sdr_rgba8(f.view);
     bool preferDml = false;
 #ifdef OBS_NR_HAS_VFG_DML
     VfgDmlBackend::configure_dred(vendor);
-    preferDml = f.view.backend == Backend::NativeVfg && VfgDmlBackend::supports_vendor(vendor) &&
-        (hdr || vendor == amd_vendor_id || f.view.vfgPerfOptimized) &&
-        is_amd_supported_quality(decode_quality(f.view.quality)) && f.view.dmlRuntimeDir[0] &&
-        (!typed || f.view.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
+    preferDml = VfgDmlBackend::supports_vendor(vendor) && (hdr_dml_candidate(f.view) ||
+        (sdr && f.view.backend == Backend::NativeVfg && (vendor == amd_vendor_id || f.view.vfgPerfOptimized) &&
+            is_amd_supported_quality(decode_quality(f.view.quality)) && f.view.dmlRuntimeDir[0]));
 #endif
-    if ((hdr || typed) && !preferDml) {
+    if (!sdr && !preferDml) {
         mult = 1;
         fprintf(f.log, "event=local_typed_fallback_1x format=%u\n", f.view.shapeFormat);
     }
@@ -406,16 +403,16 @@ void frames(Feed& f)
     const auto prioReadback = set_gpu_process_priority_mode(f.view.prioritySplitMode,
         InterlockedCompareExchange(&f.view.gpuPriority, 0, 0) != 0, f.log);
     const bool splitRequested = f.view.splitCompare != 0;
-    const bool split = splitRequested && f.view.backend != Backend::XeFg;
+    const bool split = splitRequested && !xeFgOwnsPresent;
     if (splitRequested && !split) fprintf(f.log, "event=xefg_split_compare_unsupported requested=1\n");
     f.split.reset(split);
     // DXGI can hold driver interfaces until the swapchain and its GPU
     // resources are released. Keep NVAPI initialized through their teardown.
     std::optional<ReflexContext> reflexOwner;
     const auto ceiling = mult > 1 ? std::max(mult, pair_ceiling(f.view)) : 1u;
-    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, typed ? 1u : ceiling, !xeFgOwnsPresent);
+    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, ceiling, !xeFgOwnsPresent);
     Gpu& gpu = *gpuOwner;
-    auto blitOwner = std::make_unique<PresentBlit>(gpu, f.view, ceiling);
+    auto blitOwner = std::make_unique<PresentBlit>(gpu);
     auto& blit = *blitOwner;
     if (auto* swap = gpu.swapchain()) {
         DXGI_SWAP_CHAIN_DESC1 descriptor{};
@@ -527,13 +524,13 @@ void frames(Feed& f)
                 f.beat();
             }
 #endif
-            if (!backend && !hdr && !typed && vendor == 0x10de &&
+            if (!backend && sdr && vendor == 0x10de &&
                 std::filesystem::is_regular_file(std::filesystem::path(f.runtime) / L"NVVideoEffects.dll")) {
                 backend = std::make_unique<NativeVfg>(f.runtime, gpu, f.view, f.view.gpuShotChange != 0, [&f] { f.beat(); });
             }
             if (!backend) {
                 mult = 1;
-                fprintf(f.log, "event=local_vfg_fallback_1x hdr=%d vendor=%x\n", hdr, vendor);
+                fprintf(f.log, "event=local_vfg_fallback_1x hdr=%d vendor=%x\n", !sdr, vendor);
             }
             vfg = backend.get();
             break;
@@ -640,7 +637,7 @@ void frames(Feed& f)
             hudUnsupportedLogged = true;
             fprintf(f.log, "event=xefg_hud_lock_unsupported requested=1\n");
         }
-        const bool enabled = hudLockSupported && requested != 0;
+        const bool enabled = vfg && hudLockSupported && requested != 0;
         if (enabled != hudEnabled) { hudReset = true; ++hudEpoch; }
         hudEnabled = enabled;
         gpu.sync_hud_lock(enabled);

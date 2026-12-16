@@ -91,7 +91,7 @@ class PresentBlit {
     bool acquired_{};
 public:
     ComPtr<ID3D12Resource> source;
-    PresentBlit(Gpu&, const Session&, uint32_t);
+    explicit PresentBlit(Gpu&);
     bool acquire(uint64_t cutoff);
     void record(ID3D12GraphicsCommandList*, IDXGISwapChain3*);
     UINT flip(IDXGISwapChain3*);

@@ -232,6 +232,24 @@ static_assert(offsetof(Session, xefgRefusalCode) == 4840);
 static_assert(offsetof(Session, pacingMode) == 4844);
 static_assert(sizeof(Session) == 4880);
 
+inline bool sdr_rgba8(const Session& s) noexcept
+{
+    return (!s.shapeFormat || s.shapeFormat == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+        s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
+
+// Typed HDR generations are DML-only, regardless of the launch backend or
+// the SDR performance preference. A later SDR offer may resume its requested rate.
+inline bool hdr_dml_candidate(const Session& s) noexcept
+{
+    const bool pq = s.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
+        s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    const bool linear = s.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    return (pq || linear) && s.backend == Backend::NativeVfg && s.dmlRuntimeDir[0] &&
+        is_amd_supported_quality(decode_quality(s.quality));
+}
+
 inline bool reserved_session_words_zero(const Session& s) noexcept
 {
     if (s.reservedTier != 0 || s.reservedAnrOptIn != 0 || s.reservedMarkerToken != 0 ||

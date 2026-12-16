@@ -20,6 +20,7 @@ set(VEYRA_PORT_TARGETS
   vfg_shot_change_gpu_tests
   vfg_hud_lock_gpu_tests
   vfg_guard_chain_smoke
+  vfg_hdr_10bit_tests
   xefg_presenter_tests
   vfg_fractional_bank_tests
   rife_trt_backend_tests

@@ -120,11 +120,15 @@ void Context::run(Command cmd, const Pass& pass) const
         b.add(t->get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         cmd->SetComputeRootDescriptorTable(i++,t->srv);
     }
-    i = srvCount;
+    // D3D12 interns identical root signatures. Switching between the PQ
+    // and protection heaps can therefore retain tables from the other
+    // context, even when the next pass consumes fewer inputs or outputs.
+    while (i < srvCount) cmd->SetComputeRootDescriptorTable(i++,(*pass.reads.begin())->srv);
     for (auto* t : pass.writes) {
         b.add(t->get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd->SetComputeRootDescriptorTable(i++,t->uav);
     }
+    while (i < tables) cmd->SetComputeRootDescriptorTable(i++,(*pass.writes.begin())->uav);
     cmd->ResourceBarrier(b.count,b.items);
     cmd->SetComputeRoot32BitConstants(tables,20,pass.constants.data(),0);
     cmd->Dispatch(pass.groups.w,pass.groups.h,1);
