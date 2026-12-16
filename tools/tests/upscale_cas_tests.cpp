@@ -206,12 +206,49 @@ int main(int argc, char** argv) {
     // Center bright square (16,16) should be bright ~204
     const size_t centerIdx = (16 * OW + 16) * 4;
     expect(out[centerIdx] >= 195, "center bright preserved");
+    // Step 2: HDR scRGB (4.0 = 320 nits) CAS mode 2 preserves >1.0 highlights without clipping.
+    auto hdrIn = makeTex(dev.Get(), SW, SH, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+    auto hdrOut = makeTex(dev.Get(), SW, SH, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+    auto upHdr = makeBuf(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, 1024 * 64);
+    auto hHdr = makeHeap();
+    std::vector<RgbaF> hdrPx(SW * SH);
+    for (uint32_t y = 0; y < SH; ++y)
+        for (uint32_t x = 0; x < SW; ++x)
+            hdrPx[y * SW + x] = (x >= 6 && x < 10 && y >= 6 && y < 10)
+                ? RgbaF{4.0f, 4.0f, 4.0f, 1.0f} : RgbaF{0.25f, 0.25f, 0.25f, 1.0f};
+    checked(alloc->Reset(), "hdr alloc");
+    checked(cmd->Reset(alloc.Get(), nullptr), "hdr cmd");
+    uploadFp16(dev.Get(), cmd.Get(), hdrIn.Get(), upHdr.Get(), SW, SH, hdrPx);
+    barrier(cmd.Get(), hdrOut.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    expect(pass.record(cmd.Get(), hHdr.Get(), {2u, SW, SH, SW, SH, 2u, 1u, 0u, 0.7f, 1.0f},
+        hdrIn.Get(), nullptr, hdrOut.Get()), "hdr cas mode2");
+    barrier(cmd.Get(), hdrOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT hfp{}; UINT hrows = 0; UINT64 hrb = 0, htot = 0;
+    const auto hdesc = hdrOut->GetDesc();
+    dev->GetCopyableFootprints(&hdesc, 0, 1, 0, &hfp, &hrows, &hrb, &htot);
+    D3D12_TEXTURE_COPY_LOCATION hdloc{rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, hfp};
+    D3D12_TEXTURE_COPY_LOCATION hsloc{hdrOut.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+    cmd->CopyTextureRegion(&hdloc, 0, 0, 0, &hsloc, nullptr);
+    barrier(cmd.Get(), hdrOut.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    checked(cmd->Close(), "hdr close");
+    q->ExecuteCommandLists(1, ls);
+    checked(q->Signal(fence.Get(), ++fv), "hdr sig");
+    HANDLE hev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    checked(fence->SetEventOnCompletion(fv, hev), "hdr ev");
+    WaitForSingleObject(hev, 5000); CloseHandle(hev);
+    void* hp = nullptr; checked(rb->Map(0, nullptr, &hp), "hdr map");
+    const auto* hbase = static_cast<const std::byte*>(hp) + hfp.Offset;
+    const auto* hcenter = reinterpret_cast<const HALF*>(hbase + size_t(8) * hfp.Footprint.RowPitch) + 8 * 4;
+    const float hdrCenterR = XMConvertHalfToFloat(hcenter[0]);
+    rb->Unmap(0, nullptr);
+    expect(std::isfinite(hdrCenterR) && hdrCenterR > 3.8f, "HDR scRGB highlight preserved without clipping");
+
     // Check contract extent helpers
     expect(nr::upscale_extent({1920, 1080}, 0) == (nr::Extent{1920, 1080}), "off extent");
     expect(nr::upscale_extent({1920, 1080}, 1) == (nr::Extent{2560, 1440}), "1440p extent");
     expect(nr::upscale_extent({1920, 1080}, 2) == (nr::Extent{3840, 2160}), "4k extent");
     expect(nr::upscale_extent({1920, 1080}, 3) == (nr::Extent{1920, 1080}), "dlaa extent");
-    std::printf("PASS upscale_cas_tests corner=%u center=%u\n", out[flatIdx], out[centerIdx]);
+    std::printf("PASS upscale_cas_tests corner=%u center=%u hdrCenter=%.2f\n", out[flatIdx], out[centerIdx], hdrCenterR);
     if (argc >= 3) {
         const std::filesystem::path srDir = std::filesystem::canonical(argv[2]);
         const auto binding = nr::runtime::resolve_driver();

@@ -17,6 +17,10 @@
 
 namespace {
 using nr::sampler::Admission;
+bool is_linear_16f(gs_color_space space) noexcept
+{
+    return space == GS_CS_SRGB_16F || space == GS_CS_709_EXTENDED || space == GS_CS_709_SCRGB;
+}
 std::atomic<uint64_t> nextInstance{1};
 std::atomic<uint64_t> nextLifetime{1};
 struct Filter;
@@ -319,7 +323,7 @@ void snapshot(void *opaque, calldata_t *data)
     calldata_set_int(data, "kind", selected ? static_cast<int64_t>(selected->kind) : 0);
     calldata_set_int(data, "epoch", selected && selected->frame ? selected->frame->contentEpoch : 0);
     calldata_set_string(data, "color", f.admission == Admission::Ready ?
-        (f.color==GS_CS_709_SCRGB?"ScRgbLinear":"Rec709Srgb") : "Unspecified");
+        (is_linear_16f(f.color)?"ScRgbLinear":"Rec709Srgb") : "Unspecified");
     calldata_set_string(data, "alpha", f.admission == Admission::Ready ? "Premultiplied" : "Unspecified");
     calldata_set_int(data,"source_token",f.sourceToken);
     calldata_set_int(data,"device_token",f.deviceToken);
@@ -507,8 +511,37 @@ obs_properties_t *properties(void *opaque)
     labels.groupBasic=obs_module_text("NR.Group.Basic");
     labels.groupPass1=obs_module_text("NR.Group.Pass1");
     labels.groupPass2=obs_module_text("NR.Group.Pass2");
+    labels.groupFineTune=obs_module_text("NR.Group.FineTune");
     labels.groupStabilize=obs_module_text("NR.Group.Stabilize");
     labels.groupStatus=obs_module_text("NR.Group.Status");
+    labels.fineEnabled=obs_module_text("NR.FineTune.Enabled");
+    labels.hintFineTune=obs_module_text("NR.Hint.FineTune");
+    labels.fineMaxBrighten=obs_module_text("NR.FineTune.MaxBrighten");
+    labels.fineMaxDarken=obs_module_text("NR.FineTune.MaxDarken");
+    labels.fineHue=obs_module_text("NR.FineTune.Hue");
+    labels.fineMaxChroma=obs_module_text("NR.FineTune.MaxChroma");
+    labels.fineShadows=obs_module_text("NR.FineTune.Shadows");
+    labels.fineMidtones=obs_module_text("NR.FineTune.Midtones");
+    labels.fineHighlights=obs_module_text("NR.FineTune.Highlights");
+    labels.fineTone=obs_module_text("NR.FineTune.Tone");
+    labels.fineTexture=obs_module_text("NR.FineTune.Texture");
+    labels.fineClarity=obs_module_text("NR.FineTune.Clarity");
+    labels.fineRadius=obs_module_text("NR.FineTune.Radius");
+    labels.fineDarkHalo=obs_module_text("NR.FineTune.DarkHalo");
+    labels.fineBrightHalo=obs_module_text("NR.FineTune.BrightHalo");
+    labels.temporalTier=obs_module_text("NR.TemporalTier");
+    labels.temporalTierStatic=obs_module_text("NR.TemporalTier.Static");
+    labels.temporalTierFlow=obs_module_text("NR.TemporalTier.Flow");
+    labels.temporalTierFlowPlus=obs_module_text("NR.TemporalTier.FlowPlus");
+    labels.temporalTierLowFreq=obs_module_text("NR.TemporalTier.LowFrequency");
+    labels.hintTemporalTier=obs_module_text("NR.Hint.TemporalTier");
+    labels.reuseMode=obs_module_text("NR.ReuseMode");
+    labels.reuseOff=obs_module_text("NR.ReuseMode.Off");
+    labels.reuseAuto=obs_module_text("NR.ReuseMode.Auto");
+    labels.reuseHalf=obs_module_text("NR.ReuseMode.Half");
+    labels.reuseThird=obs_module_text("NR.ReuseMode.Third");
+    labels.reuseQuarter=obs_module_text("NR.ReuseMode.Quarter");
+    labels.hintReuseMode=obs_module_text("NR.Hint.ReuseMode");
     labels.quickPreset=obs_module_text("NR.QuickPreset");
     labels.quickPresetCustom=obs_module_text("NR.QuickPreset.Custom");
     labels.quickPresetVeyra=obs_module_text("NR.QuickPreset.Veyra");
@@ -771,10 +804,10 @@ std::optional<nr::lifecycle::Observation> observe(Filter& f,uint64_t tick,bool f
         }
     }
     f.width=tw; f.height=th;
-    const gs_color_space preferred[]{GS_CS_709_SCRGB,GS_CS_SRGB};
-    f.color=attached?obs_source_get_color_space(target,2,preferred):GS_CS_SRGB;
+    const gs_color_space preferred[]{GS_CS_709_SCRGB,GS_CS_709_EXTENDED,GS_CS_SRGB_16F,GS_CS_SRGB};
+    f.color=attached?obs_source_get_color_space(target,4,preferred):GS_CS_SRGB;
     f.admission=nr::sampler::admit(attached,device!=nullptr,f.width,f.height,
-        f.color==GS_CS_SRGB || (f.native && f.color==GS_CS_709_SCRGB));
+        f.color==GS_CS_SRGB || (f.native && is_linear_16f(f.color)));
     nr::SourceValidity validity=attached?nr::SourceValidity::Valid:nr::SourceValidity::Invalid;
     f.physicalSignalKnown=false;
     f.validityMetadataPresent=false;
@@ -794,15 +827,18 @@ std::optional<nr::lifecycle::Observation> observe(Filter& f,uint64_t tick,bool f
     if(!f.native || f.nativeFailed)return {};
     const auto control=f.configuration.load(std::memory_order_acquire);
     const auto configured=control->settings;
-    const bool hdr=f.color==GS_CS_709_SCRGB;
+    const bool linear16f=is_linear_16f(f.color);
+    const float sdrWhite=obs_get_video_sdr_white_level();
+    const float whiteNits=f.color==GS_CS_709_SCRGB?80.0f:(sdrWhite>0.0f?sdrWhite:80.0f);
     const nr::FrameDescriptor descriptor{{f.width,f.height},{0,0,f.width,f.height},
-        f.admission==Admission::Ready?(hdr?nr::PixelFormat::Rgba16Float:nr::PixelFormat::Rgba8):nr::PixelFormat::Unknown,
-        hdr?nr::ColorSpace::ScRgbLinear:nr::ColorSpace::Rec709Srgb,nr::AlphaMode::Premultiplied,80};
+        f.admission==Admission::Ready?(linear16f?nr::PixelFormat::Rgba16Float:nr::PixelFormat::Rgba8):nr::PixelFormat::Unknown,
+        linear16f?nr::ColorSpace::ScRgbLinear:nr::ColorSpace::Rec709Srgb,nr::AlphaMode::Premultiplied,whiteNits};
     const nr::lifecycle::Observation observation{tick,f.sourceToken,f.deviceToken,validity,descriptor,
         {configured->revision,nr::properties::effective_enabled(configured->enabled,obs_source_enabled(f.source)),
          !control->reason.empty()?std::string{}:configured->runtimePath,configured->strength,configured->tuning,
          configured->passes,configured->workScale,configured->pass2Tuning,configured->stabilize,
-         configured->perfModel,configured->dedupReuse}};
+         configured->perfModel,configured->dedupReuse,configured->fineTune,configured->temporal,
+         nr::properties::effective_reuse(configured->reuse,obs_video_active()),configured->stackStrength}};
     const bool cut=f.cut.exchange(false);
     const bool signalled=f.callback->cut.exchange(false,std::memory_order_acq_rel);
     auto* parent=attached?obs_filter_get_parent(f.source):nullptr;
@@ -895,7 +931,7 @@ void render_native(void *opaque)
         const bool traceJobs=nr::model::trace_job_timeline();
         if (f.admission == Admission::Ready && !f.nativeFailed && !f.placeholder && enabled && control->reason.empty()) {
             if(traceJobs)renderTiming.captureStart=nr::model::qpc_now();
-            const auto format=space==GS_CS_SRGB?GS_RGBA:GS_RGBA16F;
+            const auto format=is_linear_16f(space)?GS_RGBA16F:GS_RGBA;
             if(f.captureFormat!=format) {
                 gs_texrender_destroy(f.capture);f.capture=nullptr;gs_texture_destroy(f.output);f.output=nullptr;
                 f.captureFormat=format;
@@ -933,7 +969,7 @@ void render_native(void *opaque)
             std::nullopt, false};
         if(f.native && f.admission==Admission::Ready && !f.placeholder && !f.nativeFailed) {
             try {
-                const bool hdr=space==GS_CS_709_SCRGB;
+                const bool hdr=is_linear_16f(space);
                 const nr::Extent outExt{f.width,f.height};
                 if(f.output && (gs_texture_get_width(f.output)!=outExt.width || gs_texture_get_height(f.output)!=outExt.height)) {
                     gs_texture_destroy(f.output);f.output=nullptr;

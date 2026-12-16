@@ -50,6 +50,45 @@ bool qa_pacing_stall() noexcept
 
 #include "obs_upscale_dlss_shader.h"
 
+// HDR-preserving linear bridge for GS_CS_SRGB_16F / GS_CS_709_EXTENDED / GS_CS_709_SCRGB
+// inputs (DXGI_FORMAT_R16G16B16A16_FLOAT). Keeps highlights > 1.0 intact while sanitizing
+// non-finite channels without modifying the frozen SDR shader header.
+constexpr char hdrColorShader[] = R"hlsl(
+Texture2D<float4> first : register(t0);
+Texture2D<float4> second : register(t1);
+RWTexture2D<float4> dest : register(u0);
+SamplerState linearClamp : register(s0);
+
+float3 finite_nonneg(float3 v) {
+    float3 c = max(v, 0.0);
+    const uint3 expBits = asuint(c) & 0x7f800000u;
+    return float3(expBits.x == 0x7f800000u ? 0.0 : c.x,
+                  expBits.y == 0x7f800000u ? 0.0 : c.y,
+                  expBits.z == 0x7f800000u ? 0.0 : c.z);
+}
+
+[numthreads(8, 8, 1)]
+void prepare_linear_hdr(uint3 p : SV_DispatchThreadID) {
+    uint w, h;
+    dest.GetDimensions(w, h);
+    if (any(p.xy >= uint2(w, h))) return;
+    float4 c = first.Load(int3(p.xy, 0));
+    c.a = saturate(c.a);
+    float3 rgb = c.a > 0.0001 ? finite_nonneg(c.rgb / c.a) : 0.0;
+    dest[p.xy] = float4(rgb, c.a);
+}
+
+[numthreads(8, 8, 1)]
+void compose_hdr(uint3 p : SV_DispatchThreadID) {
+    uint w, h;
+    dest.GetDimensions(w, h);
+    if (any(p.xy >= uint2(w, h))) return;
+    float a = saturate(second.SampleLevel(linearClamp, (float2(p.xy) + 0.5) / float2(w, h), 0).a);
+    float3 rgb = finite_nonneg(first.Load(int3(p.xy, 0)).rgb);
+    dest[p.xy] = float4(rgb * a, a);
+}
+)hlsl";
+
 void check(HRESULT hr, const char* where)
 {
     if (FAILED(hr)) {
@@ -524,10 +563,15 @@ struct Session {
         motion = make_image(device.Get(), w, h, DXGI_FORMAT_R16G16_FLOAT, true);
         depth = make_image(device.Get(), w, h, DXGI_FORMAT_R32_FLOAT, true);
         cutFlag = make_image(device.Get(), 1, 1, DXGI_FORMAT_R32_UINT, true);
-        prepare = program(device.Get(), config.format == fp ? "prepare_linear" : "prepare_srgb");
+        if (config.format == fp) {
+            prepare = program(device.Get(), hdrColorShader, sizeof(hdrColorShader) - 1, "prepare_linear_hdr");
+            compose = program(device.Get(), hdrColorShader, sizeof(hdrColorShader) - 1, "compose_hdr");
+        } else {
+            prepare = program(device.Get(), "prepare_srgb");
+            compose = program(device.Get(), "compose");
+        }
         densify = program(device.Get(), "densify");
         detectCut = program(device.Get(), "detect_cut");
-        compose = program(device.Get(), "compose");
         importMotion = program(device.Get(), motionImportShader, sizeof(motionImportShader) - 1, "import_shared");
         check(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&cutFence)), "SR cut fence");
         D3D11_TEXTURE2D_DESC cutDesc{};
@@ -962,7 +1006,7 @@ struct Session {
 
 enum class Phase { Empty, Ready, Captured, Running, Complete, Poisoned };
 
-DXGI_FORMAT typed_sdr(DXGI_FORMAT format)
+DXGI_FORMAT typed_source_format(DXGI_FORMAT format)
 {
     switch (format) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
@@ -1044,6 +1088,11 @@ struct ObsUpscaleDlss {
         displayed = {};
         renderTick = renderInterval = 0;
         renderTemporal = false;
+        statTemporal.store(false, std::memory_order_relaxed);
+        statNgxActive.store(false, std::memory_order_relaxed);
+        statUpscaled.store(false, std::memory_order_relaxed);
+        statPresentTick.store(0, std::memory_order_relaxed);
+        statCapturedTick.store(0, std::memory_order_relaxed);
     }
 
     bool matches(const Capture& frame, UINT64 requested) const noexcept
@@ -1185,7 +1234,16 @@ ObsUpscaleDlss* obs_upscale_dlss_create() noexcept
 {
     try {
         auto backend = std::make_unique<ObsUpscaleDlss>();
-        backend->cache = obs_path(obs_module_config_path("upscale-ngx"));
+        if (obs_current_module())
+            backend->cache = obs_path(obs_module_config_path("upscale-ngx"));
+        if (backend->cache.empty()) {
+            std::error_code ec;
+            const auto fallback = std::filesystem::temp_directory_path(ec) / L"obs-nr-upscale-ngx";
+            if (!ec && !fallback.empty()) {
+                const auto u8 = fallback.u8string();
+                backend->cache.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+            }
+        }
         if (backend->cache.empty())
             return nullptr;
         backend->thread = std::thread([owner = backend.get()] { owner->worker_main(); });
@@ -1240,7 +1298,7 @@ gs_texture_t* obs_upscale_dlss_render(ObsUpscaleDlss* backend, gs_texture_t* sdr
         }
         D3D11_TEXTURE2D_DESC desc{};
         source->GetDesc(&desc);
-        const auto format = typed_sdr(desc.Format);
+        const auto format = typed_source_format(desc.Format);
         if (desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 ||
             format == DXGI_FORMAT_UNKNOWN || output_width < desc.Width || output_height < desc.Height ||
             output_width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || output_height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {

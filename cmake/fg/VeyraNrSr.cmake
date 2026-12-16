@@ -104,3 +104,26 @@ foreach(name IN ITEMS upscale_nis_lanczos_gpu smart_sr vsr_deblur_contract prese
   add_dependencies(${name}_tests nr_color_shaders nr_interop_shaders veyra_upscale_shaders veyra_present_blit)
   add_test(NAME ${name} COMMAND ${name}_tests WORKING_DIRECTORY "${t9_bins}")
 endforeach()
+
+# Todo 13: OBS upscale HDR (scRGB/709_EXTENDED/SRGB_16F), shared ScalePlan,
+# 1:1 Deblur VSR->CAS fallback, NIS/Lanczos2/SmartSR interop, and NR 4-tier GPU test.
+add_executable(obs_upscale_hdr_deblur_tests
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/obs_upscale_hdr_deblur_tests.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_upscale_filter.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_upscale_dlss.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_split_compare.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/nr_properties.cpp")
+target_compile_features(obs_upscale_hdr_deblur_tests PRIVATE cxx_std_20)
+target_compile_options(obs_upscale_hdr_deblur_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(obs_upscale_hdr_deblur_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/deps/nvofa" "${t9_bins}")
+target_compile_definitions(obs_upscale_hdr_deblur_tests PRIVATE
+  "NR_TEST_OBS_DIR=\"$<TARGET_FILE_DIR:OBS::libobs>\""
+  "NR_TEST_SHADER_DIR=\"${t9_bins}\"")
+target_link_libraries(obs_upscale_hdr_deblur_tests PRIVATE
+  OBS::libobs nr_color nr_core nr_interop nr_runtime nr_guides d3d11 d3dcompiler dxgi crypt32 wintrust)
+add_dependencies(obs_upscale_hdr_deblur_tests
+  nr_color_shaders nr_interop_shaders veyra_upscale_shaders veyra_nr_shaders)
+add_test(NAME obs_upscale_hdr_deblur COMMAND obs_upscale_hdr_deblur_tests WORKING_DIRECTORY "${t9_bins}")
+set_tests_properties(obs_upscale_hdr_deblur PROPERTIES TIMEOUT 120 RESOURCE_LOCK nr_gpu
+  ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:OBS::libobs>")

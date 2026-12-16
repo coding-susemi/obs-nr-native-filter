@@ -490,9 +490,30 @@ void vfg_locale_parity()
         return out;
     };
     const auto en=read(dir/"en-US.ini"),ko=read(dir/"ko-KR.ini");
-    expect(!en.empty() && en.size()==ko.size(),"VFG locale key count parity");
+    expect(!en.empty() && en.size()>=257 && en.size()==ko.size(),"VFG locale key count parity");
+    const auto read_order=[](const std::filesystem::path& path) {
+        std::vector<std::string> keys;
+        std::ifstream file(path);
+        for(std::string line;std::getline(file,line);) {
+            if(!line.empty() && line.back()=='\r') line.pop_back();
+            if(line.empty() || line.front()==';' || line.front()=='#') continue;
+            const auto eq=line.find('=');
+            if(eq==std::string::npos) continue;
+            auto key=line.substr(0,eq);
+            while(!key.empty() && (key.back()==' ' || key.back()=='\t')) key.pop_back();
+            keys.push_back(std::move(key));
+        }
+        return keys;
+    };
+    expect(read_order(dir/"en-US.ini")==read_order(dir/"ko-KR.ini"),"locale key ordering matches identically across en-US and ko-KR");
     for(const auto& [key,value]:en) expect(ko.contains(key) && !value.empty() && !ko.at(key).empty(),key.c_str());
     for(const auto& [key,value]:ko) expect(en.contains(key) && !value.empty(),key.c_str());
+    for(const char* key:{"NR.Group.FineTune","NR.FineTune.Enabled","NR.FineTune.Radius","NR.TemporalTier",
+            "NR.TemporalTier.Static","NR.TemporalTier.Flow","NR.TemporalTier.FlowPlus","NR.TemporalTier.LowFrequency",
+            "NR.ReuseMode","NR.ReuseMode.Off","NR.ReuseMode.Auto","NR.ReuseMode.Half","NR.ReuseMode.Third",
+            "NR.ReuseMode.Quarter","Upscale.Nis","Upscale.Lanczos2","Upscale.Deblur","Upscale.SmartSr",
+            "Upscale.DeblurQuality","Upscale.DeblurStrength","Upscale.DeblurHint"})
+        expect(en.contains(key) && !en.at(key).empty() && ko.contains(key) && !ko.at(key).empty(),key);
     for(const char* key:{"VFG.Backend.XeFg","VFG.SharedNvof","VFG.SharedNvof.Status","VFG.SharedNvof.FromNr",
             "VFG.SharedNvof.LocalFallback","VFG.SharedNvof.Unavailable","VFG.SharedNvof.Pending",
             "VFG.XessRuntimeInfo","VFG.Status.XeFg.Ready","VFG.Status.XeFg.RuntimeMissing",
@@ -511,6 +532,72 @@ void vfg_locale_parity()
     expect(en.at("VFG.SharedNvof.FromNr")=="\"Shared from NR (OFA 0 local)\"" &&
         en.at("VFG.SharedNvof.LocalFallback")=="\"Local NVOF fallback\"","VFG English status strings are exact");
     std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, exact XeFG/Shared NVOF strings");
+}
+void veyra_nr_controls(const std::shared_ptr<const nr::Settings>& initial)
+{
+    // 0.3.8 saved JSON without any Veyra 2.2.5 NR keys must load cleanly with safe defaults.
+    const char* legacyJson=R"json({
+        "nr_enabled":true,"nr_strength":0.85,"nr_passes":1,"nr_work_scale":75,
+        "nr_preset":2,"nr_style":0,"nr_intensity":1.0,"nr_local_structure":1.0,
+        "nr_local_tone":0.0,"nr_skin_structure":-1.0,"nr_auto_mask":true,
+        "nr_temporal_stability":0.15,"nr_hold_enabled":false,"nr_hold_strength":0.25,
+        "nr_hold_tolerance":0.015,"nr_motion_mode":0,"nr_dedup_reuse":true
+    })json";
+    auto* legacy=obs_data_create_from_json(legacyJson);
+    expect(legacy!=nullptr,"0.3.8 JSON parse");
+    const auto legacyDecoded=decode(legacy,default_runtime,initial->runtimePath);
+    expect(legacyDecoded.reason.empty() && legacyDecoded.fineTune==nr::NrFineTuneSettings{} &&
+        !legacyDecoded.fineTune.enabled && legacyDecoded.fineTune.radius==2.0f &&
+        legacyDecoded.temporal.tier==nr::NrTemporalTier::Flow &&
+        legacyDecoded.temporal.strength==0.15f && legacyDecoded.reuse==nr::NrReuseMode::Off,
+        "0.3.8 saved config loads cleanly with safe Veyra defaults");
+    obs_data_release(legacy);
+
+    auto* data=obs_data_create();defaults(data);
+    obs_data_set_bool(data,"nr_fine_enabled",true);
+    obs_data_set_double(data,"nr_fine_max_brighten",0.5);
+    obs_data_set_double(data,"nr_fine_clarity",1.4);
+    obs_data_set_double(data,"nr_fine_radius",2.5);
+    obs_data_set_int(data,"nr_temporal_tier",static_cast<long long>(nr::NrTemporalTier::LowFrequency));
+    obs_data_set_double(data,"nr_temporal_stability",0.4);
+    obs_data_set_int(data,"nr_reuse_mode",static_cast<long long>(nr::NrReuseMode::Third));
+    const auto decoded=decode(data,default_runtime,initial->runtimePath);
+    expect(decoded.reason.empty() && decoded.fineTune.active() && decoded.fineTune.maxBrighten==0.5f &&
+        decoded.fineTune.clarity==1.4f && decoded.fineTune.radius==2.5f &&
+        decoded.temporal.tier==nr::NrTemporalTier::LowFrequency && decoded.temporal.strength==0.4f &&
+        decoded.reuse==nr::NrReuseMode::Third,"Veyra fineTune/temporal/reuse decode");
+    const auto next=updated(initial,decoded);
+    expect(next->fineTune==decoded.fineTune && next->temporal==decoded.temporal &&
+        next->reuse==decoded.reuse && next->revision.value==initial->revision.value+1 &&
+        updated(next,decoded)==next,"Veyra settings revision once and stable identity");
+    expect(effective_reuse(nr::NrReuseMode::Half,false)==nr::NrReuseMode::Half &&
+        effective_reuse(nr::NrReuseMode::Half,true)==nr::NrReuseMode::Off &&
+        effective_reuse(nr::NrReuseMode::Auto,true)==nr::NrReuseMode::Off,
+        "NrReuse is strictly preview-only when OBS video output is active");
+
+    auto* props=controls({"ready","none"});
+    for(const auto* key:{"nr_grp_finetune","nr_fine_enabled","nr_fine_radius","nr_temporal_tier","nr_reuse_mode"})
+        expect(obs_properties_get(props,key)!=nullptr,key);
+    obs_data_set_bool(data,"nr_fine_enabled",false);
+    sync_visibility(props,data);
+    expect(!obs_property_visible(obs_properties_get(props,"nr_fine_radius")),"fine-tune sliders hidden when disabled");
+    obs_data_set_bool(data,"nr_fine_enabled",true);
+    sync_visibility(props,data);
+    expect(obs_property_visible(obs_properties_get(props,"nr_fine_radius")),"fine-tune sliders shown when enabled");
+
+    // Malformed values rejected with invalidTuning while retaining safe defaults.
+    obs_data_set_int(data,"nr_temporal_tier",9);
+    expect(decode(data,default_runtime,initial->runtimePath).reason=="invalidTuning","out-of-range temporal tier refused");
+    obs_data_set_int(data,"nr_temporal_tier",1);
+    obs_data_set_int(data,"nr_reuse_mode",9);
+    expect(decode(data,default_runtime,initial->runtimePath).reason=="invalidTuning","out-of-range reuse mode refused");
+    obs_data_set_int(data,"nr_reuse_mode",0);
+    obs_data_set_double(data,"nr_fine_radius",std::numeric_limits<double>::quiet_NaN());
+    const auto nanFine=decode(data,default_runtime,initial->runtimePath);
+    expect(nanFine.reason=="invalidTuning" && nanFine.fineTune==nr::NrFineTuneSettings{},
+        "NaN fine-tune radius refused with safe default");
+    obs_properties_destroy(props);obs_data_release(data);
+    std::puts("veyra_nr_controls: 0.3.8 compat, FineTune, 4-tier temporal, preview-only NrReuse, visibility and NaN rejection verified");
 }
 int main(int argc,char** argv)
 {
@@ -573,6 +660,7 @@ int main(int argc,char** argv)
         tuning_controls(a);
         multipass_controls(a);
         model_b_controls(a);
+        veyra_nr_controls(a);
         nr_hotfix_properties(a->runtimePath);
         passes_status_controls();
     {

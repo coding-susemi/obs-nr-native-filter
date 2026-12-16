@@ -56,16 +56,45 @@ void defaults(obs_data_t* data)
     obs_data_set_default_double(data,"nr_pass2_skin_structure",tuning.skinStructure);
     obs_data_set_default_bool(data,"nr_pass2_auto_mask",tuning.autoMask);
     obs_data_set_default_double(data,"nr_temporal_stability",defaultTemporalStability);
+    obs_data_set_default_int(data,"nr_temporal_tier",static_cast<int>(NrTemporalTier::Flow));
     obs_data_set_default_bool(data,"nr_hold_enabled",false);
     obs_data_set_default_double(data,"nr_hold_strength",defaultHoldStrength);
     obs_data_set_default_double(data,"nr_hold_tolerance",defaultHoldTolerance);
     obs_data_set_default_int(data,"nr_motion_mode",0);
+    obs_data_set_default_int(data,"nr_reuse_mode",static_cast<int>(NrReuseMode::Off));
+    const NrFineTuneSettings fine{};
+    obs_data_set_default_bool(data,"nr_fine_enabled",fine.enabled);
+    obs_data_set_default_double(data,"nr_fine_max_brighten",fine.maxBrighten);
+    obs_data_set_default_double(data,"nr_fine_max_darken",fine.maxDarken);
+    obs_data_set_default_double(data,"nr_fine_hue",fine.hue);
+    obs_data_set_default_double(data,"nr_fine_max_chroma",fine.maxChroma);
+    obs_data_set_default_double(data,"nr_fine_shadows",fine.shadows);
+    obs_data_set_default_double(data,"nr_fine_midtones",fine.midtones);
+    obs_data_set_default_double(data,"nr_fine_highlights",fine.highlights);
+    obs_data_set_default_double(data,"nr_fine_tone",fine.tone);
+    obs_data_set_default_double(data,"nr_fine_texture",fine.texture);
+    obs_data_set_default_double(data,"nr_fine_clarity",fine.clarity);
+    obs_data_set_default_double(data,"nr_fine_radius",fine.radius);
+    obs_data_set_default_double(data,"nr_fine_dark_halo",fine.darkHalo);
+    obs_data_set_default_double(data,"nr_fine_bright_halo",fine.brightHalo);
     obs_data_set_default_int(data,"nr_quick_preset",0);
     obs_data_set_default_int(data,"nr_fps_overlay",0);
 }
 static bool within(double value,double low,double high)
 {
     return std::isfinite(value) && value>=low && value<=high;
+}
+static bool has_key(obs_data_t* data,const char* key)
+{
+    return obs_data_has_user_value(data,key) || obs_data_has_default_value(data,key);
+}
+static double read_double_or(obs_data_t* data,const char* key,double fallback)
+{
+    return has_key(data,key)?obs_data_get_double(data,key):fallback;
+}
+static long long read_int_or(obs_data_t* data,const char* key,long long fallback)
+{
+    return has_key(data,key)?obs_data_get_int(data,key):fallback;
 }
 static ModelTuning read_tuning_keys(obs_data_t* data,const char* prefix,bool& valid)
 {
@@ -113,12 +142,40 @@ static Values read(obs_data_t* data)
         obs_data_get_int(data,"nr_motion_mode"):0;
     const bool stabValid=within(temporal,0,1) && within(holdStrength,0.1,1) && within(holdTolerance,0.005,0.10) &&
         motionMode>=0 && motionMode<=2;
+    const auto rawTier=read_int_or(data,"nr_temporal_tier",static_cast<long long>(NrTemporalTier::Flow));
+    const bool tierValid=rawTier>=0 && rawTier<=3 && valid_nr_temporal_tier(static_cast<NrTemporalTier>(rawTier));
     if(stabValid) {
         v.stabilize={static_cast<float>(temporal),holdOn?static_cast<float>(holdStrength):0.0f,
             static_cast<float>(holdTolerance),static_cast<uint32_t>(motionMode)};
     }
+    if(stabValid && tierValid) {
+        v.temporal={static_cast<NrTemporalTier>(rawTier),static_cast<float>(temporal),
+            {holdOn?static_cast<float>(holdStrength):0.0f,static_cast<float>(holdTolerance)}};
+    }
+    const auto rawReuse=read_int_or(data,"nr_reuse_mode",static_cast<long long>(NrReuseMode::Off));
+    const bool reuseValid=rawReuse>=0 && rawReuse<=4 && valid_nr_reuse_mode(static_cast<NrReuseMode>(rawReuse));
+    if(reuseValid)v.reuse=static_cast<NrReuseMode>(rawReuse);
+    const NrFineTuneSettings fineDefault{};
+    const NrFineTuneSettings fine{
+        has_key(data,"nr_fine_enabled") && obs_data_get_bool(data,"nr_fine_enabled"),
+        static_cast<float>(read_double_or(data,"nr_fine_max_brighten",fineDefault.maxBrighten)),
+        static_cast<float>(read_double_or(data,"nr_fine_max_darken",fineDefault.maxDarken)),
+        static_cast<float>(read_double_or(data,"nr_fine_hue",fineDefault.hue)),
+        static_cast<float>(read_double_or(data,"nr_fine_max_chroma",fineDefault.maxChroma)),
+        static_cast<float>(read_double_or(data,"nr_fine_shadows",fineDefault.shadows)),
+        static_cast<float>(read_double_or(data,"nr_fine_midtones",fineDefault.midtones)),
+        static_cast<float>(read_double_or(data,"nr_fine_highlights",fineDefault.highlights)),
+        static_cast<float>(read_double_or(data,"nr_fine_tone",fineDefault.tone)),
+        static_cast<float>(read_double_or(data,"nr_fine_texture",fineDefault.texture)),
+        static_cast<float>(read_double_or(data,"nr_fine_clarity",fineDefault.clarity)),
+        static_cast<float>(read_double_or(data,"nr_fine_radius",fineDefault.radius)),
+        static_cast<float>(read_double_or(data,"nr_fine_dark_halo",fineDefault.darkHalo)),
+        static_cast<float>(read_double_or(data,"nr_fine_bright_halo",fineDefault.brightHalo)),
+    };
+    const bool fineValid=fine.valid();
+    if(fineValid)v.fineTune=fine;
     if(!std::isfinite(strength) || strength<0 || strength>1)v.reason="invalidStrength";
-    else if(!tuningValid || !pass2Valid || !stabValid)v.reason="invalidTuning";
+    else if(!tuningValid || !pass2Valid || !stabValid || !tierValid || !reuseValid || !fineValid)v.reason="invalidTuning";
     else if(!passesValid)v.reason="invalidPasses";
     else if(!scaleValid)v.reason="invalidWorkScale";
     v.perfModel=obs_data_get_bool(data,"nr_perf_model");
@@ -173,11 +230,18 @@ std::shared_ptr<const Settings> updated(const std::shared_ptr<const Settings>& o
     if(old && old->enabled==v.enabled && old->runtimePath==v.runtimePath && old->tuning==v.tuning &&
        old->passes==v.passes && old->workScale==v.workScale && old->pass2Tuning==v.pass2Tuning &&
        old->stabilize==v.stabilize && old->perfModel==v.perfModel && old->dedupReuse==v.dedupReuse &&
+       old->fineTune==v.fineTune && old->temporal==v.temporal && old->reuse==v.reuse &&
+       old->stackStrength==v.stackStrength &&
        (old->strength.value==v.strength.value || (std::isnan(old->strength.value) && std::isnan(v.strength.value))))return old;
     return std::make_shared<const Settings>(Settings{{old?old->revision.value+1:1},v.enabled,v.runtimePath,
-        v.strength,v.tuning,v.passes,v.workScale,v.pass2Tuning,v.stabilize,v.perfModel,v.dedupReuse});
+        v.strength,v.tuning,v.passes,v.workScale,v.pass2Tuning,v.stabilize,v.perfModel,v.dedupReuse,
+        v.fineTune,v.temporal,v.reuse,v.stackStrength});
 }
 bool effective_enabled(bool configured,bool sourceEnabled) {return configured && sourceEnabled;}
+NrReuseMode effective_reuse(NrReuseMode configured,bool videoOutputActive)
+{
+    return videoOutputActive?NrReuseMode::Off:configured;
+}
 StatusSnapshot status(Status state,Reason reason)
 {
     StatusSnapshot result;
@@ -215,10 +279,16 @@ void sync_visibility(obs_properties_t* props,obs_data_t* data)
     const bool twoPass=obs_data_get_int(data,"nr_passes")>=2;
     const bool pass2Custom=obs_data_get_bool(data,"nr_pass2_custom");
     const bool holdOn=obs_data_get_bool(data,"nr_hold_enabled");
+    const bool fineOn=obs_data_get_bool(data,"nr_fine_enabled");
     if(auto* g=obs_properties_get(props,"nr_grp_pass2"))obs_property_set_visible(g,twoPass);
     for(const auto* k:{"nr_pass2_preset","nr_pass2_style","nr_pass2_intensity","nr_pass2_local_structure",
         "nr_pass2_local_tone","nr_pass2_skin_structure","nr_pass2_auto_mask"}) {
         if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,twoPass && pass2Custom);
+    }
+    for(const auto* k:{"nr_fine_max_brighten","nr_fine_max_darken","nr_fine_hue","nr_fine_max_chroma",
+        "nr_fine_shadows","nr_fine_midtones","nr_fine_highlights","nr_fine_tone","nr_fine_texture",
+        "nr_fine_clarity","nr_fine_radius","nr_fine_dark_halo","nr_fine_bright_halo"}) {
+        if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,fineOn);
     }
     for(const auto* k:{"nr_hold_strength","nr_hold_tolerance"}) {
         if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,holdOn);
@@ -328,6 +398,13 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
         auto* pUnavailable=obs_properties_add_text(grpBasic,"nr_perf_model_unavailable",labels.perfModelUnavailable,OBS_TEXT_INFO);
         obs_property_set_enabled(pUnavailable,false);
     }
+    auto* pReuse=obs_properties_add_list(grpBasic,"nr_reuse_mode",labels.reuseMode,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(pReuse,labels.reuseOff,static_cast<long long>(NrReuseMode::Off));
+    obs_property_list_add_int(pReuse,labels.reuseAuto,static_cast<long long>(NrReuseMode::Auto));
+    obs_property_list_add_int(pReuse,labels.reuseHalf,static_cast<long long>(NrReuseMode::Half));
+    obs_property_list_add_int(pReuse,labels.reuseThird,static_cast<long long>(NrReuseMode::Third));
+    obs_property_list_add_int(pReuse,labels.reuseQuarter,static_cast<long long>(NrReuseMode::Quarter));
+    obs_property_set_long_description(pReuse,labels.hintReuseMode);
     obs_properties_add_group(props,"nr_grp_basic",labels.groupBasic,OBS_GROUP_NORMAL,grpBasic);
 
     auto* grpPass1=obs_properties_create();
@@ -359,7 +436,32 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_properties_add_bool(grpPass2,"nr_pass2_auto_mask",labels.pass2AutoMask);
     obs_properties_add_group(props,"nr_grp_pass2",labels.groupPass2,OBS_GROUP_NORMAL,grpPass2);
 
+    auto* grpFine=obs_properties_create();
+    auto* pFine=obs_properties_add_bool(grpFine,"nr_fine_enabled",labels.fineEnabled);
+    obs_property_set_long_description(pFine,labels.hintFineTune);
+    obs_property_set_modified_callback(pFine,on_nr_preset_or_layout_changed);
+    obs_properties_add_float_slider(grpFine,"nr_fine_max_brighten",labels.fineMaxBrighten,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_max_darken",labels.fineMaxDarken,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_hue",labels.fineHue,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_max_chroma",labels.fineMaxChroma,0,2,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_shadows",labels.fineShadows,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_midtones",labels.fineMidtones,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_highlights",labels.fineHighlights,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_tone",labels.fineTone,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_texture",labels.fineTexture,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_clarity",labels.fineClarity,0,4,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_radius",labels.fineRadius,1,4,.1);
+    obs_properties_add_float_slider(grpFine,"nr_fine_dark_halo",labels.fineDarkHalo,0,1,.05);
+    obs_properties_add_float_slider(grpFine,"nr_fine_bright_halo",labels.fineBrightHalo,0,1,.05);
+    obs_properties_add_group(props,"nr_grp_finetune",labels.groupFineTune,OBS_GROUP_NORMAL,grpFine);
+
     auto* grpStab=obs_properties_create();
+    auto* pTier=obs_properties_add_list(grpStab,"nr_temporal_tier",labels.temporalTier,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(pTier,labels.temporalTierStatic,static_cast<long long>(NrTemporalTier::Static));
+    obs_property_list_add_int(pTier,labels.temporalTierFlow,static_cast<long long>(NrTemporalTier::Flow));
+    obs_property_list_add_int(pTier,labels.temporalTierFlowPlus,static_cast<long long>(NrTemporalTier::FlowPlus));
+    obs_property_list_add_int(pTier,labels.temporalTierLowFreq,static_cast<long long>(NrTemporalTier::LowFrequency));
+    obs_property_set_long_description(pTier,labels.hintTemporalTier);
     auto* pTemp=obs_properties_add_float_slider(grpStab,"nr_temporal_stability",labels.temporalStability,0,1,.05);
     obs_property_set_long_description(pTemp,labels.hintTemporal);
     auto* pHold=obs_properties_add_bool(grpStab,"nr_hold_enabled",labels.holdEnabled);
