@@ -14,6 +14,7 @@ class CaptureHalfRate {
 public:
     static constexpr unsigned kSecondCopies = 3;
     static constexpr unsigned kHitchSlots = 5;
+    static constexpr unsigned kAdaptiveUniqueRun = 4;
 
     void reset() noexcept
     {
@@ -22,6 +23,7 @@ public:
         previousNew_ = false;
         shift_ = false;
         secondCopies_ = 0;
+        uniqueRun_ = 0;
         lastSequence_ = 0;
         nextSequence_ = 0;
         keptValid_ = false;
@@ -33,6 +35,14 @@ public:
     {
         if (skipRepeats_ == enabled) return false;
         skipRepeats_ = enabled;
+        reset();
+        return true;
+    }
+
+    bool setAdaptive(bool enabled) noexcept
+    {
+        if (adaptive_ == enabled) return false;
+        adaptive_ = enabled;
         reset();
         return true;
     }
@@ -69,10 +79,15 @@ public:
             last_ = pts;
             shift_ = false;
             secondCopies_ = 0;
+            uniqueRun_ = picture ? 1u : 0u;
             holding_ = false;
             waiting_ = false;
             kept(pts, picture, sequence);
             return true;
+        }
+        if (picture) {
+            if (repeat) uniqueRun_ = 0;
+            else if (uniqueRun_ < kAdaptiveUniqueRun) ++uniqueRun_;
         }
         last_ = pts;
         if (sequence != 0 && nextSequence_ == 0) nextSequence_ = sequence;
@@ -101,6 +116,17 @@ public:
                 next_ = pts + transportInterval * 2;
                 nextSequence_ = sequence != 0 ? sequence + 2 : 0;
                 ++grid_;
+                kept(pts, picture, sequence);
+                return true;
+            }
+            if (adaptive_ && picture && !repeat && uniqueRun_ < kAdaptiveUniqueRun) {
+                holding_ = false;
+                waiting_ = false;
+                shift_ = false;
+                secondCopies_ = 0;
+                next_ = pts + transportInterval * 2;
+                nextSequence_ = sequence != 0 ? sequence + 2 : 0;
+                ++shifts_;
                 kept(pts, picture, sequence);
                 return true;
             }
@@ -181,6 +207,8 @@ private:
     uint64_t secondKept_ = 0;
     unsigned secondCopies_ = 0;
     bool skipRepeats_ = true;
+    bool adaptive_ = false;
+    unsigned uniqueRun_ = 0;
     bool keptValid_ = false;
     bool holding_ = false;
     bool waiting_ = false;

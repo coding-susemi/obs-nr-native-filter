@@ -428,6 +428,70 @@ void test_live_timing_half_rate_and_flash_suppression()
     expect(halfRate.repeatsSkipped() >= 1, "repeatsSkipped incremented");
     expect(halfRate.accept(3 * kT60, kT60, false, &p2, 4), "new picture accepted immediately on slot 4");
 
+    // 3b. Live Adaptive60To30: 30fps inverted start + NR DedupReused + phase jitter keeps all unique Copy-1 frames,
+    // while unbroken 60fps locks cleanly to 2:1 decimation (~30fps).
+    {
+        CaptureHalfRate adapt;
+        ContentDedup adaptDedup;
+        adapt.setSkipRepeats(true);
+        adapt.setAdaptive(true);
+        uint64_t picId = 1;
+        uint64_t origs = 0, reps = 0, decims = 0;
+        bool lastCopy = false;
+        const auto stepTick = [&](uint64_t seq, bool isRepeat, bool nrReused) {
+            const int64_t t = static_cast<int64_t>(seq - 1) * kT60;
+            if (!isRepeat) ++picId;
+            const bool accepted = adapt.accept(t, kT60, seq == 1, &picId, seq, false);
+            ContentDedup::Decision dec{};
+            if (accepted || isRepeat)
+                dec = adaptDedup.observe(&picId, t, kT60, seq == 1, 0, seq, true);
+            const bool sk = !accepted || nrReused || !dec.keep;
+            if (sk && seq > 1) {
+                if (isRepeat) ++reps;
+                else ++decims;
+            } else {
+                ++origs;
+            }
+            lastCopy = isRepeat;
+        };
+        // Start on 2nd copy (seq 1 = pic 2), then 30fps with periodic 3-1-2 and 2-1-2 phase jitter.
+        uint64_t seq = 1;
+        stepTick(seq++, false, false);
+        for (int cyc = 0; cyc < 140; ++cyc) {
+            if (cyc % 25 == 5) {
+                stepTick(seq++, true, true);
+                stepTick(seq++, true, true);
+                stepTick(seq++, false, false); // 1-slot 3rd repeat before new
+            } else if (cyc % 25 == 15) {
+                stepTick(seq++, false, false); // 1-tick beat (2-1-2)
+                stepTick(seq++, false, false);
+                stepTick(seq++, true, true);
+            } else {
+                stepTick(seq++, false, false);
+                stepTick(seq++, true, true);
+            }
+        }
+        (void)lastCopy;
+        expect(decims == 0 && origs > 130 && reps > 130,
+            "Adaptive60To30 with NR DedupReused must not decimate unique 30fps frames on phase slips");
+
+        // Unbroken 60fps must cleanly lock 2:1 after confirmation run (kAdaptiveUniqueRun=4).
+        adapt.reset();
+        adaptDedup.reset();
+        picId = 1;
+        uint64_t orig60 = 0, dec60 = 0;
+        for (uint64_t s = 1; s <= 120; ++s) {
+            if (s > 1) ++picId;
+            const int64_t t = static_cast<int64_t>(s - 1) * kT60;
+            const bool accepted = adapt.accept(t, kT60, s == 1, &picId, s, false);
+            if (accepted) (void)adaptDedup.observe(&picId, t, kT60, s == 1, 0, s, true);
+            if (!accepted && s > 1) ++dec60;
+            else ++orig60;
+        }
+        expect(orig60 == 61 && dec60 == 59 && adaptDedup.contentFps() > 58.0 && adaptDedup.contentFps() < 62.0,
+            "Adaptive60To30 decimates unbroken 60fps cleanly 2:1 while observing 60fps source rate");
+    }
+
     // 4. ContentDedup offBeatOverlay + SceneCadenceAnalyzer flash suppression.
     ContentDedup dedup;
     uint64_t seqId = 1;

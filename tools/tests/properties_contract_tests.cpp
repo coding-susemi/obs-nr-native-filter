@@ -333,8 +333,9 @@ void multipass_controls(const std::shared_ptr<const nr::Settings>& initial)
         auto* sdata=obs_data_create();defaults(sdata);
         const auto def=decode(sdata,default_runtime,initial->runtimePath);
         expect(def.reason.empty() && def.stabilize.temporalStrength==0.15f &&
-            def.stabilize.holdStrength==0.0f && def.stabilize.holdTolerance==0.015f && def.dedupReuse,
-            "fresh settings use light temporal stability and exact reuse without static hold");
+            def.stabilize.holdStrength==0.0f && def.stabilize.holdTolerance==0.015f &&
+            def.stabilize.motionMode==1 && def.dedupReuse,
+            "fresh settings use light temporal stability, 4x4 bilinear flow, and exact reuse without static hold");
         obs_data_set_bool(sdata,"nr_hold_enabled",true);
         expect(decode(sdata,default_runtime,initial->runtimePath).stabilize.holdStrength==0.25f,
             "enabling hold without an override uses the safe default");
@@ -531,7 +532,21 @@ void vfg_locale_parity()
     // is a contract here. The strings below are machine-consumed values.
     expect(en.at("VFG.SharedNvof.FromNr")=="\"Shared from NR (OFA 0 local)\"" &&
         en.at("VFG.SharedNvof.LocalFallback")=="\"Local NVOF fallback\"","VFG English status strings are exact");
-    std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, exact XeFG/Shared NVOF strings");
+    for(const char* key:{"NR.QuickPreset.Veyra","NR.PerfModel","NR.DedupReuse","NR.MotionMode.Bilinear",
+            "NR.TemporalTier.LowFrequency","VFG.QuickPreset.Game60","VFG.Backend.Native",
+            "VFG.Quality.Balanced","VFG.FlowResolution.540","VFG.DedupMode.Auto",
+            "VFG.PerfOptimized","VFG.LowLatency","VFG.LiveAnchor","VFG.SubtitleHold",
+            "VFG.AntiFlicker","VFG.BorderGuard","VFG.PacingRepair",
+            "Upscale.Dlss","Upscale.DlssModelM","Upscale.DeblurQuality.13"}) {
+        expect(en.at(key).find("[Recommended]")!=std::string::npos,key);
+        expect(ko.at(key).find("[\xEC\xB6\x94\xEC\xB2\x9C]")!=std::string::npos,key);
+    }
+    for(const char* key:{"VFG.QuickPreset","VFG.QuickPreset.Custom","VFG.QuickPreset.Game60",
+            "VFG.QuickPreset.Console30","VFG.QuickPreset.Fast","VFG.Hint.QuickPreset",
+            "NR.ShowAdvanced","NR.Hint.ShowAdvanced","VFG.ShowAdvanced","VFG.Hint.ShowAdvanced",
+            "Upscale.ShowAdvanced","Upscale.Hint.ShowAdvanced"})
+        expect(en.contains(key) && !en.at(key).empty() && ko.contains(key) && !ko.at(key).empty(),key);
+    std::puts("vfg_locale_parity: en-US/ko-KR 1:1 key parity, unified [Recommended]/[추천] tags, exact XeFG/Shared NVOF strings");
 }
 void veyra_nr_controls(const std::shared_ptr<const nr::Settings>& initial)
 {
@@ -548,9 +563,9 @@ void veyra_nr_controls(const std::shared_ptr<const nr::Settings>& initial)
     const auto legacyDecoded=decode(legacy,default_runtime,initial->runtimePath);
     expect(legacyDecoded.reason.empty() && legacyDecoded.fineTune==nr::NrFineTuneSettings{} &&
         !legacyDecoded.fineTune.enabled && legacyDecoded.fineTune.radius==2.0f &&
-        legacyDecoded.temporal.tier==nr::NrTemporalTier::Flow &&
+        legacyDecoded.temporal.tier==nr::NrTemporalTier::LowFrequency &&
         legacyDecoded.temporal.strength==0.15f && legacyDecoded.reuse==nr::NrReuseMode::Off,
-        "0.3.8 saved config loads cleanly with safe Veyra defaults");
+        "0.3.8 saved config loads cleanly with safe Veyra LowFrequency defaults");
     obs_data_release(legacy);
 
     auto* data=obs_data_create();defaults(data);

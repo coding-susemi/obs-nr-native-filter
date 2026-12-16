@@ -114,26 +114,27 @@ auto source(const char* id, obs_data_t* data = nullptr)
     return result;
 }
 
+struct ScopedVendorEnv {
+    std::wstring prior;
+    bool had{};
+    explicit ScopedVendorEnv(const wchar_t* value)
+    {
+        wchar_t buf[64]{};
+        const auto n = GetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", buf, ARRAYSIZE(buf));
+        if (n && n < ARRAYSIZE(buf)) {
+            had = true;
+            prior.assign(buf, n);
+        }
+        SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", value);
+    }
+    ~ScopedVendorEnv()
+    {
+        SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", had ? prior.c_str() : nullptr);
+    }
+};
+
 void quality_contract()
 {
-    struct ScopedVendorEnv {
-        std::wstring prior;
-        bool had{};
-        explicit ScopedVendorEnv(const wchar_t* value)
-        {
-            wchar_t buf[64]{};
-            const auto n = GetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", buf, ARRAYSIZE(buf));
-            if (n && n < ARRAYSIZE(buf)) {
-                had = true;
-                prior.assign(buf, n);
-            }
-            SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", value);
-        }
-        ~ScopedVendorEnv()
-        {
-            SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", had ? prior.c_str() : nullptr);
-        }
-    };
     const auto list_values = [](obs_property_t* property) {
         std::vector<long long> out;
         for (size_t i = 0; i < obs_property_list_item_count(property); ++i)
@@ -431,15 +432,16 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         const auto saved = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
             obs_source_get_settings(filter.get()), obs_data_release);
         for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int>>{
-                 {"vfg_multiplier", 2}, {"vfg_quality_mode", 1}, {"vfg_fps_overlay", 1}, {"vfg_dedup_mode", 1},
-                 {"vfg_backend", 0}, {"vfg_adaptive_target_fps", 0},
+                 {"vfg_quick_preset", 0}, {"vfg_multiplier", 2}, {"vfg_quality_mode", 1}, {"vfg_fps_overlay", 1},
+                 {"vfg_dedup_mode", 1}, {"vfg_backend", 0}, {"vfg_adaptive_target_fps", 0},
                  {"vfg_flow_resolution", 540}, {"vfg_backoff_max_sec", 60},
                  {"cas_strength", 35}, {"scaling_backend", 0}, {"dlss_model", 1}, {"split_compare_position", 50}})
             expect(obs_data_get_int(saved.get(), key) == expected, key);
         for (const auto* key : {"vfg_low_latency", "vfg_gpu_priority", "vfg_live_anchor", "vfg_shared_nvof",
                  "vfg_pacing_repair", "vfg_perf_optimized"})
             expect(obs_data_get_bool(saved.get(), key), key);
-        for (const auto* key : {"vfg_hide_from_capture", "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
+        for (const auto* key : {"vfg_show_advanced", "upscale_show_advanced", "vfg_hide_from_capture",
+                 "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
                  "split_compare_enabled", "vfg_hud_lock", "vfg_fg_smooth", "vfg_subtitle_hold",
                  "vfg_dynamic_hud", "vfg_anti_flicker", "vfg_border_guard",
                  "vfg_gpu_shot_change", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
@@ -491,6 +493,10 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         expect(std::string_view(obs_property_description(coreGroup)) == text("VFG.Group.Core"),
             "core group header is locale-driven");
         expect(obs_property_next(&coreGroup) && coreGroup == get("vfg_grp_ab"), "A/B group follows core");
+        auto* upscaleGroup = get("vfg_upscale");
+        expect(obs_property_next(&upscaleGroup) && upscaleGroup == get("vfg_grp_control"),
+            "preview control group sits at bottom after upscale");
+        expect(!obs_property_next(&upscaleGroup), "preview control group is the final top-level group");
     }
     auto* backend = get("vfg_backend");
     auto* target = get("vfg_adaptive_target_fps");
@@ -579,25 +585,49 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
     obs_data_set_int(values.get(), "vfg_quality_mode", 0);
     expect(obs_property_modified(qualityChoice, values.get()) && obs_property_visible(qualityWarning),
         "Fast quality shows the warning on Native");
-    // Native consumes the gated controls: the quality mode and Reflex. GPU cut
-    // detection and the FPS overlay stay visible for every backend, and the
-    // Shared NVOF toggle has no presenter reader.
-    expect(obs_property_visible(qualityChoice) && obs_property_visible(get("vfg_low_latency")) &&
-        obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")),
-        "Native keeps quality, low latency, cut detection, and FPS overlay");
+    // Native consumes the gated controls: the quality mode, perf toggle, and Reflex.
+    // Core rows stay visible while vfg_show_advanced=false; advanced rows fold until toggled on.
+    expect(obs_property_visible(get("vfg_quick_preset")) && obs_property_visible(backend) &&
+        obs_property_visible(get("vfg_multiplier")) && obs_property_visible(qualityChoice) &&
+        obs_property_visible(get("vfg_perf_optimized")) && obs_property_visible(get("vfg_low_latency")) &&
+        obs_property_visible(get("vfg_show_advanced")),
+        "Native keeps quick preset, backend, multiplier, quality, perf, low latency, and show-advanced visible");
+    for (const auto* folded : {"vfg_flow_resolution", "vfg_fg_smooth", "vfg_dedup_mode", "vfg_live_anchor",
+             "vfg_monitor", "vfg_fps_overlay", "vfg_gpu_priority", "vfg_grp_ab", "vfg_gpu_shot_change",
+             "vfg_backoff_max_sec", "vfg_dynamic_hud", "vfg_border_guard", "vfg_hide_from_capture",
+             "vfg_hide_source_canvas", "split_compare_enabled", "split_compare_position",
+             "split_compare_swap", "vfg_upscale_compare"})
+        expect(!obs_property_visible(get(folded)), folded);
     expect(!obs_property_visible(get("vfg_shared_nvof")), "Shared NVOF toggle stays hidden without a reader");
     expect(!obs_property_visible(get("vfg_xess_runtime_info")), "Native hides the XeSS runtime row");
+    obs_data_set_bool(values.get(), "vfg_show_advanced", true);
+    expect(obs_property_modified(get("vfg_show_advanced"), values.get()), "unfold VFG advanced controls");
+    expect(obs_property_visible(get("vfg_gpu_shot_change")) && obs_property_visible(get("vfg_fps_overlay")) &&
+        obs_property_visible(get("vfg_flow_resolution")) && obs_property_visible(get("vfg_dedup_mode")) &&
+        obs_property_visible(get("vfg_grp_ab")) && obs_property_visible(get("vfg_hide_from_capture")) &&
+        obs_property_visible(get("vfg_hide_source_canvas")) && obs_property_visible(get("split_compare_enabled")) &&
+        obs_property_visible(get("vfg_upscale_compare")),
+        "Unfolding vfg_show_advanced exposes all advanced controls");
     {
         auto savedValues = settings();
         obs_data_set_int(savedValues.get(), "vfg_backend", 3);
         auto savedFilter = source(filterId, savedValues.get());
         const auto savedProps = properties(savedFilter.get());
         expect(!obs_property_visible(obs_properties_get(savedProps.get(), "vfg_quality_mode")) &&
+            !obs_property_visible(obs_properties_get(savedProps.get(), "vfg_gpu_shot_change")) &&
+            !obs_property_visible(obs_properties_get(savedProps.get(), "vfg_fps_overlay")) &&
+            obs_property_visible(obs_properties_get(savedProps.get(), "vfg_xess_runtime_info")),
+            "libobs applies the saved XeFG backend when it opens the sheet (advanced folded)");
+        obs_data_set_bool(savedValues.get(), "vfg_show_advanced", true);
+        expect(obs_property_modified(obs_properties_get(savedProps.get(), "vfg_show_advanced"), savedValues.get()) &&
+            !obs_property_visible(obs_properties_get(savedProps.get(), "vfg_quality_mode")) &&
             obs_property_visible(obs_properties_get(savedProps.get(), "vfg_gpu_shot_change")) &&
             obs_property_visible(obs_properties_get(savedProps.get(), "vfg_fps_overlay")) &&
             obs_property_visible(obs_properties_get(savedProps.get(), "vfg_xess_runtime_info")),
-            "libobs applies the saved XeFG backend when it opens the sheet");
+            "libobs unfolds XeFG advanced rows while keeping quality hidden");
     }
+    obs_data_set_bool(values.get(), "vfg_show_advanced", false);
+    expect(obs_property_modified(get("vfg_show_advanced"), values.get()), "refold VFG advanced controls");
     std::printf("PASS VFG Veyra controls: dedup default=1 live_anchor default=true warning_gated_by_quality (label=%s)\n",
         text("VFG.QualityWarning").c_str());
     std::fflush(stdout);
@@ -612,6 +642,182 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
             obs_data_get_bool(nrDefaults.get(), "nr_dedup_reuse") ? 1 : 0);
         std::fflush(stdout);
     }
+    // VFG Quick Preset contracts (NVIDIA + AMD + XeFG opt-in ship-off invariant + custom demotion).
+    {
+        const ScopedVendorEnv nvidia(L"0x10DE");
+        auto qpData = settings();
+        auto qpFilter = source(filterId, qpData.get());
+        const auto qpProps = properties(qpFilter.get());
+        auto* qp = obs_properties_get(qpProps.get(), "vfg_quick_preset");
+        list(qp, {0, 1, 2, 3});
+        expect(std::string_view(obs_property_list_item_name(qp, 1)) == text("VFG.QuickPreset.Game60"),
+            "VFG quick preset Game60 uses [Recommended] locale label");
+
+        obs_data_set_int(qpData.get(), "vfg_quick_preset", 1);
+        expect(obs_property_modified(qp, qpData.get()), "apply Game60 preset");
+        expect(obs_data_get_int(qpData.get(), "vfg_backend") == 0 &&
+            obs_data_get_int(qpData.get(), "vfg_multiplier") == 2 &&
+            obs_data_get_bool(qpData.get(), "vfg_perf_optimized") &&
+            obs_data_get_int(qpData.get(), "vfg_quality_mode") == 1 &&
+            obs_data_get_int(qpData.get(), "vfg_dedup_mode") == 1 &&
+            !obs_data_get_bool(qpData.get(), "vfg_fg_smooth") &&
+            obs_data_get_bool(qpData.get(), "vfg_live_anchor") &&
+            obs_data_get_bool(qpData.get(), "vfg_subtitle_hold") &&
+            obs_data_get_bool(qpData.get(), "vfg_anti_flicker") &&
+            obs_data_get_bool(qpData.get(), "vfg_low_latency") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_mfg_unlock") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_pacing"),
+            "Game60 sets recommended 2x profile and leaves XeFG opt-ins off");
+
+        obs_source_update(qpFilter.get(), qpData.get());
+        const auto reopenedProps = properties(qpFilter.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> afterReopen(
+            obs_source_get_settings(qpFilter.get()), obs_data_release);
+        expect(obs_data_get_int(afterReopen.get(), "vfg_quick_preset") == 1,
+            "reopening VFG properties preserves active Game60 quick preset");
+        (void)reopenedProps;
+
+        obs_data_set_int(qpData.get(), "vfg_multiplier", 4);
+        expect(obs_property_modified(obs_properties_get(qpProps.get(), "vfg_multiplier"), qpData.get()) &&
+            obs_data_get_int(qpData.get(), "vfg_quick_preset") == 0,
+            "modifying multiplier demotes Game60 to Custom");
+
+        obs_data_set_int(qpData.get(), "vfg_quick_preset", 2);
+        expect(obs_property_modified(qp, qpData.get()), "apply Console30 preset");
+        expect(obs_data_get_int(qpData.get(), "vfg_backend") == 0 &&
+            obs_data_get_int(qpData.get(), "vfg_multiplier") == 3 &&
+            obs_data_get_int(qpData.get(), "vfg_dedup_mode") == 5 &&
+            obs_data_get_bool(qpData.get(), "vfg_fg_smooth") &&
+            obs_data_get_bool(qpData.get(), "vfg_subtitle_hold") &&
+            obs_data_get_bool(qpData.get(), "vfg_anti_flicker") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_mfg_unlock") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_pacing"),
+            "Console30 sets 3x adaptive smooth profile and leaves XeFG opt-ins off");
+
+        obs_data_set_int(qpData.get(), "vfg_quick_preset", 3);
+        expect(obs_property_modified(qp, qpData.get()), "apply Fast preset on NVIDIA");
+        expect(obs_data_get_int(qpData.get(), "vfg_backend") == 0 &&
+            obs_data_get_int(qpData.get(), "vfg_multiplier") == 2 &&
+            obs_data_get_int(qpData.get(), "vfg_quality_mode") == 0 &&
+            obs_data_get_bool(qpData.get(), "vfg_low_latency") &&
+            !obs_data_get_bool(qpData.get(), "vfg_hud_lock") &&
+            !obs_data_get_bool(qpData.get(), "vfg_subtitle_hold") &&
+            !obs_data_get_bool(qpData.get(), "vfg_dynamic_hud") &&
+            !obs_data_get_bool(qpData.get(), "vfg_anti_flicker") &&
+            !obs_data_get_bool(qpData.get(), "vfg_border_guard") &&
+            !obs_data_get_bool(qpData.get(), "vfg_gpu_shot_change") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_mfg_unlock") &&
+            !obs_data_get_bool(qpData.get(), "vfg_xefg_pacing"),
+            "Fast sets 2x Low quality + low latency with extra passes off and XeFG opt-ins off");
+        expect(obs_property_visible(obs_properties_get(qpProps.get(), "vfg_quality_warning")),
+            "Fast on NVIDIA shows quality warning");
+
+        obs_data_set_int(qpData.get(), "vfg_quality_mode", 2);
+        expect(obs_property_modified(obs_properties_get(qpProps.get(), "vfg_quality_mode"), qpData.get()) &&
+            obs_data_get_int(qpData.get(), "vfg_quick_preset") == 0,
+            "modifying quality demotes Fast to Custom");
+    }
+    {
+        const ScopedVendorEnv amd(L"0x1002");
+        auto amdData = settings();
+        auto amdFilter = source(filterId, amdData.get());
+        const auto amdProps = properties(amdFilter.get());
+        auto* qp = obs_properties_get(amdProps.get(), "vfg_quick_preset");
+        obs_data_set_int(amdData.get(), "vfg_quick_preset", 3);
+        expect(obs_property_modified(qp, amdData.get()), "apply Fast preset on AMD");
+        expect(obs_data_get_int(amdData.get(), "vfg_quality_mode") == 1 &&
+            obs_data_get_bool(amdData.get(), "vfg_perf_optimized") &&
+            !obs_property_visible(obs_properties_get(amdProps.get(), "vfg_quality_warning")) &&
+            !obs_data_get_bool(amdData.get(), "vfg_xefg_mfg_unlock") &&
+            !obs_data_get_bool(amdData.get(), "vfg_xefg_pacing"),
+            "AMD Fast preset clamps quality to Medium and keeps DML + XeFG off");
+    }
+    // Persisted non-default settings (PS5 MFG style) survive UI fold state, plus standalone Upscale & NR fold tests.
+    {
+        auto ps5 = settings();
+        obs_data_set_bool(ps5.get(), "vfg_show_advanced", false);
+        obs_data_set_bool(ps5.get(), "vfg_gpu_shot_change", true);
+        obs_data_set_bool(ps5.get(), "vfg_subtitle_hold", true);
+        obs_data_set_bool(ps5.get(), "vfg_anti_flicker", true);
+        obs_data_set_bool(ps5.get(), "vfg_hide_from_capture", true);
+        obs_data_set_bool(ps5.get(), "split_compare_enabled", true);
+        obs_data_set_bool(ps5.get(), "vfg_upscale", true);
+        obs_data_set_int(ps5.get(), "scaling_backend", 1);
+        obs_data_set_int(ps5.get(), "dlss_model", 2);
+        auto ps5Filter = source(filterId, ps5.get());
+        const auto ps5Props = properties(ps5Filter.get());
+        expect(!obs_property_visible(obs_properties_get(ps5Props.get(), "vfg_gpu_shot_change")) &&
+            !obs_property_visible(obs_properties_get(ps5Props.get(), "split_compare_enabled")) &&
+            !obs_property_visible(obs_properties_get(ps5Props.get(), "dlss_model")),
+            "folded UI hides advanced VFG, split compare, and upscale detail rows");
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> persisted(
+            obs_source_get_settings(ps5Filter.get()), obs_data_release);
+        expect(obs_data_get_bool(persisted.get(), "vfg_gpu_shot_change") &&
+            obs_data_get_bool(persisted.get(), "vfg_subtitle_hold") &&
+            obs_data_get_bool(persisted.get(), "vfg_anti_flicker") &&
+            obs_data_get_bool(persisted.get(), "vfg_hide_from_capture") &&
+            obs_data_get_bool(persisted.get(), "split_compare_enabled") &&
+            obs_data_get_int(persisted.get(), "scaling_backend") == 1 &&
+            obs_data_get_int(persisted.get(), "dlss_model") == 2,
+            "persisted non-default settings stay intact while advanced UI is folded");
+    }
+    {
+        auto upData = settings();
+        obs_data_set_int(upData.get(), "output_mode", 3);
+        obs_data_set_int(upData.get(), "scaling_backend", 1);
+        obs_data_set_bool(upData.get(), "smart_sr", true);
+        auto upFilter = source("susemi_upscale_filter", upData.get());
+        const auto upProps = properties(upFilter.get());
+        expect(obs_property_visible(obs_properties_get(upProps.get(), "output_mode")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "scaling_backend")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "upscale_show_advanced")),
+            "Upscale core controls visible when folded");
+        for (const auto* folded : {"dlss_model", "dlss_hint", "smart_sr", "deblur_quality",
+                 "deblur_strength", "deblur_hint", "cas_strength", "upscale_info",
+                 "split_compare_enabled", "split_compare_position", "split_compare_swap"})
+            expect(!obs_property_visible(obs_properties_get(upProps.get(), folded)), folded);
+        obs_data_set_bool(upData.get(), "upscale_show_advanced", true);
+        expect(obs_property_modified(obs_properties_get(upProps.get(), "upscale_show_advanced"), upData.get()),
+            "unfold Upscale advanced controls");
+        expect(obs_property_visible(obs_properties_get(upProps.get(), "dlss_model")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "dlss_hint")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "cas_strength")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "upscale_info")) &&
+            obs_property_visible(obs_properties_get(upProps.get(), "split_compare_enabled")) &&
+            !obs_property_visible(obs_properties_get(upProps.get(), "smart_sr")) &&
+            !obs_property_visible(obs_properties_get(upProps.get(), "deblur_quality")),
+            "Upscale unfolded DLSS exposes DLSS/CAS/split controls while gating NIS/Deblur rows");
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> upSaved(
+            obs_source_get_settings(upFilter.get()), obs_data_release);
+        expect(obs_data_get_bool(upSaved.get(), "smart_sr"), "persisted Upscale smart_sr preserved");
+    }
+    {
+        auto nrData = settings();
+        obs_data_set_bool(nrData.get(), "nr_fine_enabled", true);
+        obs_data_set_bool(nrData.get(), "split_compare_enabled", true);
+        auto nrFilter = source("susemi_nr_filter", nrData.get());
+        const auto nrProps = properties(nrFilter.get());
+        expect(obs_property_visible(obs_properties_get(nrProps.get(), "nr_enabled")) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "nr_quick_preset")) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "nr_show_advanced")) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "nr_status")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "nr_grp_pass1")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "nr_grp_finetune")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "nr_grp_stabilize")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "nr_reuse_mode")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "nr_fps_overlay")) &&
+            !obs_property_visible(obs_properties_get(nrProps.get(), "split_compare_enabled")),
+            "Native NR folds advanced groups, FPS overlay, and split compare while keeping core + status visible");
+        obs_data_set_bool(nrData.get(), "nr_show_advanced", true);
+        expect(obs_property_modified(obs_properties_get(nrProps.get(), "nr_show_advanced"), nrData.get()) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "nr_grp_pass1")) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "nr_grp_finetune")) &&
+            obs_property_visible(obs_properties_get(nrProps.get(), "split_compare_enabled")),
+            "Native NR unfolds advanced groups and split compare");
+    }
+    std::puts("PASS v0.4.0 UX polish: VFG presets, AMD/XeFG invariants, Upscale & NR fold/unfold, settings preservation");
+    std::fflush(stdout);
+    obs_data_set_bool(values.get(), "vfg_show_advanced", true);
     obs_data_set_int(values.get(), "vfg_multiplier", 4);
     obs_data_set_int(values.get(), "vfg_backend", 3);
     expect(obs_property_modified(backend, values.get()), "refresh XeFG");

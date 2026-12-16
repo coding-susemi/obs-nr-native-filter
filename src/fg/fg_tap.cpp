@@ -32,6 +32,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr char qualityKey[] = "vfg_quality_mode";
 constexpr char legacyQualityKey[] = "vfg_quality";
+constexpr char quickPresetKey[] = "vfg_quick_preset";
+constexpr char showAdvancedKey[] = "vfg_show_advanced";
 constexpr char dedupModeKey[] = "vfg_dedup_mode";
 constexpr char liveAnchorKey[] = "vfg_live_anchor";
 constexpr char xefgMfgUnlockKey[] = "vfg_xefg_mfg_unlock";
@@ -574,7 +576,11 @@ FlowPublish resolve_flow(Tap& tap, uint64_t displayTick, const FlowRequest& requ
         return out;
     }
     out.bundle.pair.owner = static_cast<ipc::FlowOwner>(static_cast<uint32_t>(displayed->owner));
-    out.bundle.pair.provenance = static_cast<ipc::FlowProvenance>(static_cast<uint32_t>(displayed->provenance));
+    out.bundle.pair.provenance =
+        (displayed->owner == nr::FlowOwnerPolicy::Unavailable &&
+         displayed->provenance == nr::FlowProvenance::Unknown)
+            ? ipc::FlowProvenance::Discontinuity
+            : static_cast<ipc::FlowProvenance>(static_cast<uint32_t>(displayed->provenance));
     out.bundle.pair.reset = true;
     return out;
 }
@@ -1494,27 +1500,156 @@ bool quality_warning_visible(const ui::Policy& policy, obs_data_t* settings)
     return !isAmd && policy.quality_visible && settings && obs_data_get_int(settings, qualityKey) == 0;
 }
 
-bool refresh_quality_warning(obs_properties_t* properties, obs_property_t*, obs_data_t* settings)
+// Forward declaration for preset/detail callbacks defined below.
+void sync_visibility(obs_properties_t* properties, obs_data_t* settings);
+
+enum class QuickPreset : long long {
+    Custom = 0,
+    Game60 = 1,
+    Console30 = 2,
+    Fast = 3,
+};
+
+bool matches_quick_preset(obs_data_t* settings, QuickPreset preset, bool isAmd)
 {
+    if (!settings) return false;
+    if (obs_data_get_int(settings, "vfg_backend") != static_cast<long long>(Backend::NativeVfg))
+        return false;
+    if (!obs_data_get_bool(settings, perfOptimizedKey))
+        return false;
+    if (!obs_data_get_bool(settings, liveAnchorKey))
+        return false;
+    if (!obs_data_get_bool(settings, "vfg_low_latency"))
+        return false;
+    switch (preset) {
+    case QuickPreset::Game60:
+        return obs_data_get_int(settings, "vfg_multiplier") == 2 &&
+            obs_data_get_int(settings, qualityKey) == static_cast<long long>(Quality::Medium) &&
+            obs_data_get_int(settings, dedupModeKey) == static_cast<long long>(DedupMode::Auto) &&
+            !obs_data_get_bool(settings, fgSmoothKey) &&
+            obs_data_get_bool(settings, subtitleHoldKey) &&
+            obs_data_get_bool(settings, fgAntiFlickerKey);
+    case QuickPreset::Console30:
+        return obs_data_get_int(settings, "vfg_multiplier") == 3 &&
+            obs_data_get_int(settings, qualityKey) == static_cast<long long>(Quality::Medium) &&
+            obs_data_get_int(settings, dedupModeKey) == static_cast<long long>(DedupMode::Adaptive60To30) &&
+            obs_data_get_bool(settings, fgSmoothKey) &&
+            obs_data_get_bool(settings, subtitleHoldKey) &&
+            obs_data_get_bool(settings, fgAntiFlickerKey);
+    case QuickPreset::Fast:
+        return obs_data_get_int(settings, "vfg_multiplier") == 2 &&
+            obs_data_get_int(settings, qualityKey) == static_cast<long long>(isAmd ? Quality::Medium : Quality::Low) &&
+            obs_data_get_int(settings, dedupModeKey) == static_cast<long long>(DedupMode::Auto) &&
+            !obs_data_get_bool(settings, fgSmoothKey) &&
+            !obs_data_get_bool(settings, "vfg_hud_lock") &&
+            !obs_data_get_bool(settings, subtitleHoldKey) &&
+            !obs_data_get_bool(settings, dynamicHudKey) &&
+            !obs_data_get_bool(settings, fgAntiFlickerKey) &&
+            !obs_data_get_bool(settings, borderGuardKey) &&
+            !obs_data_get_bool(settings, "vfg_gpu_shot_change");
+    case QuickPreset::Custom:
+    default:
+        return false;
+    }
+}
+
+void apply_quick_preset(obs_data_t* settings, QuickPreset preset, bool isAmd)
+{
+    if (!settings) return;
+    // Invariant: vfg_xefg_mfg_unlock and vfg_xefg_pacing remain opt-in off;
+    // no quick preset ever turns either switch on.
+    switch (preset) {
+    case QuickPreset::Game60:
+        obs_data_set_int(settings, "vfg_backend", static_cast<long long>(Backend::NativeVfg));
+        obs_data_set_int(settings, "vfg_multiplier", 2);
+        obs_data_set_bool(settings, perfOptimizedKey, true);
+        obs_data_set_int(settings, qualityKey, static_cast<long long>(Quality::Medium));
+        obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Auto));
+        obs_data_set_bool(settings, fgSmoothKey, false);
+        obs_data_set_bool(settings, liveAnchorKey, true);
+        obs_data_set_bool(settings, subtitleHoldKey, true);
+        obs_data_set_bool(settings, fgAntiFlickerKey, true);
+        obs_data_set_bool(settings, "vfg_low_latency", true);
+        break;
+    case QuickPreset::Console30:
+        obs_data_set_int(settings, "vfg_backend", static_cast<long long>(Backend::NativeVfg));
+        obs_data_set_int(settings, "vfg_multiplier", 3);
+        obs_data_set_bool(settings, perfOptimizedKey, true);
+        obs_data_set_int(settings, qualityKey, static_cast<long long>(Quality::Medium));
+        obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Adaptive60To30));
+        obs_data_set_bool(settings, fgSmoothKey, true);
+        obs_data_set_bool(settings, liveAnchorKey, true);
+        obs_data_set_bool(settings, subtitleHoldKey, true);
+        obs_data_set_bool(settings, fgAntiFlickerKey, true);
+        obs_data_set_bool(settings, "vfg_low_latency", true);
+        break;
+    case QuickPreset::Fast:
+        obs_data_set_int(settings, "vfg_backend", static_cast<long long>(Backend::NativeVfg));
+        obs_data_set_int(settings, "vfg_multiplier", 2);
+        obs_data_set_bool(settings, perfOptimizedKey, true);
+        obs_data_set_int(settings, qualityKey, static_cast<long long>(isAmd ? Quality::Medium : Quality::Low));
+        obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Auto));
+        obs_data_set_bool(settings, fgSmoothKey, false);
+        obs_data_set_bool(settings, liveAnchorKey, true);
+        obs_data_set_bool(settings, "vfg_low_latency", true);
+        obs_data_set_bool(settings, "vfg_hud_lock", false);
+        obs_data_set_bool(settings, subtitleHoldKey, false);
+        obs_data_set_bool(settings, dynamicHudKey, false);
+        obs_data_set_bool(settings, fgAntiFlickerKey, false);
+        obs_data_set_bool(settings, borderGuardKey, false);
+        obs_data_set_bool(settings, "vfg_gpu_shot_change", false);
+        break;
+    case QuickPreset::Custom:
+    default:
+        break;
+    }
+}
+
+void demote_quick_preset_on_detail_edit(obs_property_t* prop, obs_data_t* settings)
+{
+    if (!prop || !settings) return;
+    const char* name = obs_property_name(prop);
+    if (!name || std::strcmp(name, quickPresetKey) == 0 || std::strcmp(name, showAdvancedKey) == 0)
+        return;
+    const auto rawPreset = obs_data_get_int(settings, quickPresetKey);
+    if (rawPreset < static_cast<long long>(QuickPreset::Game60) ||
+        rawPreset > static_cast<long long>(QuickPreset::Fast))
+        return;
+    const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
+    if (!matches_quick_preset(settings, static_cast<QuickPreset>(rawPreset), isAmd))
+        obs_data_set_int(settings, quickPresetKey, static_cast<long long>(QuickPreset::Custom));
+}
+
+bool refresh_quality_warning(obs_properties_t* properties, obs_property_t* prop, obs_data_t* settings)
+{
+    demote_quick_preset_on_detail_edit(prop, settings);
     const auto policy = ui::policy(selection_from(settings, false));
     obs_property_set_visible(obs_properties_get(properties, qualityWarningKey),
         quality_warning_visible(policy, settings));
     return true;
 }
 
-bool refresh_fg_smooth(obs_properties_t*, obs_property_t*, obs_data_t* settings)
+bool refresh_fg_smooth(obs_properties_t*, obs_property_t* prop, obs_data_t* settings)
 {
     if (!settings) return false;
     if (obs_data_get_bool(settings, fgSmoothKey))
         obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Adaptive60To30));
+    demote_quick_preset_on_detail_edit(prop, settings);
     return true;
 }
 
-bool refresh_dedup_mode(obs_properties_t*, obs_property_t*, obs_data_t* settings)
+bool refresh_dedup_mode(obs_properties_t*, obs_property_t* prop, obs_data_t* settings)
 {
     if (!settings) return false;
     if (obs_data_get_int(settings, dedupModeKey) != static_cast<long long>(DedupMode::Adaptive60To30))
         obs_data_set_bool(settings, fgSmoothKey, false);
+    demote_quick_preset_on_detail_edit(prop, settings);
+    return true;
+}
+
+bool on_vfg_detail_modified(obs_properties_t*, obs_property_t* prop, obs_data_t* settings)
+{
+    demote_quick_preset_on_detail_edit(prop, settings);
     return true;
 }
 
@@ -1623,6 +1758,7 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     // the shared compare feeds every backend's cut reset and record_present_copy
     // also draws the HUD, XeFG's proxy backbuffer included.
     const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
+    const bool showAdvanced = obs_data_get_bool(settings, showAdvancedKey);
     set_visible(properties, qualityKey, policy.quality_visible);
     if (auto* qual = obs_properties_get(properties, qualityKey)) {
         populate_quality_list(qual, isAmd, policy.effective_multiplier >= 3);
@@ -1638,9 +1774,19 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
             isAmd ? "VFG.Hint.PerfOptimizedAmd" : "VFG.Hint.PerfOptimized"));
         if (isAmd) obs_data_set_bool(settings, perfOptimizedKey, true);
     }
-    set_visible(properties, flowResolutionKey, policy.quality_visible);
-    set_visible(properties, fgSmoothKey, policy.quality_visible);
-    set_visible(properties, backoffMaxSecKey, policy.quality_visible);
+    set_visible(properties, flowResolutionKey, showAdvanced && policy.quality_visible);
+    set_visible(properties, fgSmoothKey, showAdvanced && policy.quality_visible);
+    set_visible(properties, dedupModeKey, showAdvanced);
+    set_visible(properties, liveAnchorKey, showAdvanced);
+    set_visible(properties, "vfg_monitor", showAdvanced);
+    set_visible(properties, "vfg_fps_overlay", showAdvanced);
+    set_visible(properties, "vfg_gpu_priority", showAdvanced);
+    set_visible(properties, "vfg_grp_ab", showAdvanced);
+    set_visible(properties, backoffMaxSecKey, showAdvanced && policy.quality_visible);
+    set_visible(properties, "vfg_gpu_shot_change", showAdvanced);
+    set_visible(properties, "vfg_pacing_repair", showAdvanced);
+    set_visible(properties, "vfg_adaptive_fg", showAdvanced);
+    set_visible(properties, "vfg_adaptive_target_fps", showAdvanced && obs_data_get_bool(settings, "vfg_adaptive_fg"));
     set_visible(properties, "vfg_shared_nvof", policy.shared_nvof_visible);
     set_visible(properties, "vfg_xess_runtime_info", policy.xess_runtime_visible);
 
@@ -1687,24 +1833,28 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     }
 
     for (const auto* key : {"split_compare_enabled", "split_compare_position", "split_compare_swap"})
-        set_visible(properties, key, policy.split_compare_enabled);
+        set_visible(properties, key, showAdvanced && policy.split_compare_enabled);
     if (!policy.split_compare_enabled) obs_data_set_bool(settings, "split_compare_enabled", false);
     if (auto* notice = obs_properties_get(properties, "vfg_split_compare_notice")) {
-        obs_property_set_visible(notice, !policy.split_compare_enabled);
+        obs_property_set_visible(notice, showAdvanced && !policy.split_compare_enabled);
         obs_property_set_description(notice, obs_module_text(
             policy.split_reason_key ? policy.split_reason_key : "VFG.Status.SplitCompareXeFg"));
     }
 
-    set_visible(properties, "vfg_hud_lock", policy.hud_lock_enabled);
-    set_visible(properties, subtitleHoldKey, policy.hud_lock_enabled);
-    set_visible(properties, dynamicHudKey, policy.hud_lock_enabled);
-    set_visible(properties, fgAntiFlickerKey, policy.hud_lock_enabled);
-    set_visible(properties, borderGuardKey, policy.hud_lock_enabled);
+    set_visible(properties, "vfg_hud_lock", showAdvanced && policy.hud_lock_enabled);
+    set_visible(properties, subtitleHoldKey, showAdvanced && policy.hud_lock_enabled);
+    set_visible(properties, dynamicHudKey, showAdvanced && policy.hud_lock_enabled);
+    set_visible(properties, fgAntiFlickerKey, showAdvanced && policy.hud_lock_enabled);
+    set_visible(properties, borderGuardKey, showAdvanced && policy.hud_lock_enabled);
     if (auto* notice = obs_properties_get(properties, "vfg_hud_lock_notice")) {
         obs_property_set_visible(notice, !policy.hud_lock_enabled);
         obs_property_set_description(notice, obs_module_text(
             policy.hud_lock_reason_key ? policy.hud_lock_reason_key : "VFG.Status.HudLockXeFg"));
     }
+    set_visible(properties, "vfg_hide_from_capture", showAdvanced);
+    set_visible(properties, "vfg_hide_source_canvas", showAdvanced);
+    set_visible(properties, "vfg_upscale_compare", showAdvanced);
+    obs_upscale::sync_visibility(properties, settings);
 
     if (auto* lowLatency = obs_properties_get(properties, "vfg_low_latency")) {
         const bool forced = policy.low_latency_reason_key != nullptr;
@@ -1791,9 +1941,20 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     set_info(properties, "vfg_shared_nvof_status", shared);
 }
 
-bool refresh_backend_properties(obs_properties_t* properties, obs_property_t*, obs_data_t* settings)
+bool refresh_backend_properties(obs_properties_t* properties, obs_property_t* prop, obs_data_t* settings)
 {
     if (!properties || !settings) return false;
+    const char* name = prop ? obs_property_name(prop) : nullptr;
+    if (name && std::strcmp(name, quickPresetKey) == 0) {
+        const auto rawPreset = obs_data_get_int(settings, quickPresetKey);
+        if (rawPreset >= static_cast<long long>(QuickPreset::Game60) &&
+            rawPreset <= static_cast<long long>(QuickPreset::Fast)) {
+            const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
+            apply_quick_preset(settings, static_cast<QuickPreset>(rawPreset), isAmd);
+        }
+    } else {
+        demote_quick_preset_on_detail_edit(prop, settings);
+    }
     sync_visibility(properties, settings);
     return true;
 }
@@ -1804,6 +1965,19 @@ obs_properties_t* properties(void* opaque)
     // so this is the one that must carry the live Tap.
     auto* p = obs_properties_create_param(opaque, nullptr);
     auto* coreGrp = obs_properties_create();
+    auto* quickPreset = obs_properties_add_list(coreGrp, quickPresetKey, obs_module_text("VFG.QuickPreset"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(quickPreset, obs_module_text("VFG.QuickPreset.Custom"),
+        static_cast<long long>(QuickPreset::Custom));
+    obs_property_list_add_int(quickPreset, obs_module_text("VFG.QuickPreset.Game60"),
+        static_cast<long long>(QuickPreset::Game60));
+    obs_property_list_add_int(quickPreset, obs_module_text("VFG.QuickPreset.Console30"),
+        static_cast<long long>(QuickPreset::Console30));
+    obs_property_list_add_int(quickPreset, obs_module_text("VFG.QuickPreset.Fast"),
+        static_cast<long long>(QuickPreset::Fast));
+    obs_property_set_long_description(quickPreset, obs_module_text("VFG.Hint.QuickPreset"));
+    obs_property_set_modified_callback(quickPreset, refresh_backend_properties);
+
     auto* backend = obs_properties_add_list(coreGrp, "vfg_backend", obs_module_text("VFG.Backend"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.Native"), static_cast<long long>(Backend::NativeVfg));
@@ -1855,6 +2029,7 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_long_description(perfOpt, obs_module_text(
         isAmd ? "VFG.Hint.PerfOptimizedAmd" : "VFG.Hint.PerfOptimized"));
     obs_property_set_enabled(perfOpt, !isAmd);
+    obs_property_set_modified_callback(perfOpt, on_vfg_detail_modified);
 
     auto* flowRes = obs_properties_add_list(coreGrp, flowResolutionKey, obs_module_text("VFG.FlowResolution"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1863,6 +2038,7 @@ obs_properties_t* properties(void* opaque)
     obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.864"), 864);
     obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.1080"), 1080);
     obs_property_set_long_description(flowRes, obs_module_text("VFG.Hint.FlowResolution"));
+    obs_property_set_modified_callback(flowRes, on_vfg_detail_modified);
 
     auto* fgSmooth = obs_properties_add_bool(coreGrp, fgSmoothKey, obs_module_text("VFG.FgSmooth"));
     obs_property_set_long_description(fgSmooth, obs_module_text("VFG.Hint.FgSmooth"));
@@ -1881,6 +2057,7 @@ obs_properties_t* properties(void* opaque)
 
     auto* liveAnchor = obs_properties_add_bool(coreGrp, liveAnchorKey, obs_module_text("VFG.LiveAnchor"));
     obs_property_set_long_description(liveAnchor, obs_module_text("VFG.Hint.LiveAnchor"));
+    obs_property_set_modified_callback(liveAnchor, on_vfg_detail_modified);
 
     auto* sharedNvof = obs_properties_add_bool(coreGrp, "vfg_shared_nvof", obs_module_text("VFG.SharedNvof"));
     obs_property_set_long_description(sharedNvof, obs_module_text("VFG.Hint.SharedNvof"));
@@ -1910,6 +2087,9 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_visible(llNotice, false);
     auto* gp = obs_properties_add_bool(coreGrp, "vfg_gpu_priority", obs_module_text("VFG.GpuPriority"));
     obs_property_set_long_description(gp, obs_module_text("VFG.Hint.GpuPriority"));
+    auto* showAdvanced = obs_properties_add_bool(coreGrp, showAdvancedKey, obs_module_text("VFG.ShowAdvanced"));
+    obs_property_set_long_description(showAdvanced, obs_module_text("VFG.Hint.ShowAdvanced"));
+    obs_property_set_modified_callback(showAdvanced, refresh_backend_properties);
     obs_properties_add_group(p, "vfg_grp_core", obs_module_text("VFG.Group.Core"), OBS_GROUP_NORMAL, coreGrp);
 
     auto* abGrp = obs_properties_create();
@@ -1921,12 +2101,16 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_visible(hudLockNotice, false);
     auto* subtitleHold = obs_properties_add_bool(abGrp, subtitleHoldKey, obs_module_text("VFG.SubtitleHold"));
     obs_property_set_long_description(subtitleHold, obs_module_text("VFG.Hint.SubtitleHold"));
+    obs_property_set_modified_callback(subtitleHold, on_vfg_detail_modified);
     auto* dynamicHud = obs_properties_add_bool(abGrp, dynamicHudKey, obs_module_text("VFG.DynamicHud"));
     obs_property_set_long_description(dynamicHud, obs_module_text("VFG.Hint.DynamicHud"));
+    obs_property_set_modified_callback(dynamicHud, on_vfg_detail_modified);
     auto* antiFlicker = obs_properties_add_bool(abGrp, fgAntiFlickerKey, obs_module_text("VFG.AntiFlicker"));
     obs_property_set_long_description(antiFlicker, obs_module_text("VFG.Hint.AntiFlicker"));
+    obs_property_set_modified_callback(antiFlicker, on_vfg_detail_modified);
     auto* borderGuard = obs_properties_add_bool(abGrp, borderGuardKey, obs_module_text("VFG.BorderGuard"));
     obs_property_set_long_description(borderGuard, obs_module_text("VFG.Hint.BorderGuard"));
+    obs_property_set_modified_callback(borderGuard, on_vfg_detail_modified);
     auto* backoffMax = obs_properties_add_list(abGrp, backoffMaxSecKey, obs_module_text("VFG.BackoffMaxSec"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(backoffMax, obs_module_text("VFG.BackoffMaxSec.60"), 60);
@@ -1935,6 +2119,7 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_long_description(backoffMax, obs_module_text("VFG.Hint.BackoffMaxSec"));
     auto* shot = obs_properties_add_bool(abGrp, "vfg_gpu_shot_change", obs_module_text("VFG.GpuShotChange"));
     obs_property_set_long_description(shot, obs_module_text("VFG.Hint.GpuShotChange"));
+    obs_property_set_modified_callback(shot, on_vfg_detail_modified);
     obs_properties_add_bool(abGrp, "vfg_pacing_repair", obs_module_text("VFG.PacingRepair"));
     auto* adaptive = obs_properties_add_bool(abGrp, "vfg_adaptive_fg", obs_module_text("VFG.AdaptiveFG"));
     auto* target = obs_properties_add_list(abGrp, "vfg_adaptive_target_fps", obs_module_text("VFG.AdaptiveTargetFPS"),
@@ -1944,10 +2129,21 @@ obs_properties_t* properties(void* opaque)
         obs_property_list_add_int(target, std::to_string(fps).c_str(), fps);
     obs_property_set_modified_callback(adaptive, [](obs_properties_t* props, obs_property_t*, obs_data_t* settings) {
         obs_property_set_visible(obs_properties_get(props, "vfg_adaptive_target_fps"),
-            obs_data_get_bool(settings, "vfg_adaptive_fg"));
+            obs_data_get_bool(settings, showAdvancedKey) && obs_data_get_bool(settings, "vfg_adaptive_fg"));
         return true;
     });
-    obs_properties_add_group(p, "vfg_grp_ab", obs_module_text("VFG.Group.AB"), OBS_GROUP_NORMAL, abGrp);
+    auto* abGroupProp = obs_properties_add_group(p, "vfg_grp_ab", obs_module_text("VFG.Group.AB"), OBS_GROUP_NORMAL, abGrp);
+    obs_property_set_visible(abGroupProp, false);
+    split::add_properties(p);
+    auto* splitNotice = obs_properties_add_text(p, "vfg_split_compare_notice",
+        obs_module_text("VFG.Status.SplitCompareXeFg"), OBS_TEXT_INFO);
+    obs_property_set_enabled(splitNotice, false);
+    obs_property_set_visible(splitNotice, false);
+    auto* upscale = obs_properties_create();
+    auto* compare = obs_properties_add_bool(upscale, "vfg_upscale_compare", obs_module_text("VFG.Upscale.Compare"));
+    obs_property_set_long_description(compare, obs_module_text("VFG.Upscale.CompareHint"));
+    obs_upscale::add_properties(upscale);
+    obs_properties_add_group(p, "vfg_upscale", obs_module_text("VFG.Group.Upscale"), OBS_GROUP_CHECKABLE, upscale);
 
     auto* ctrlGrp = obs_properties_create();
     bool running = false;
@@ -1985,16 +2181,19 @@ obs_properties_t* properties(void* opaque)
     auto* hideCanvas = obs_properties_add_bool(ctrlGrp, "vfg_hide_source_canvas", obs_module_text("VFG.HideSourceCanvas"));
     obs_property_set_long_description(hideCanvas, obs_module_text("VFG.Hint.HideSourceCanvas"));
     obs_properties_add_group(p, "vfg_grp_control", obs_module_text("VFG.Group.Control"), OBS_GROUP_NORMAL, ctrlGrp);
-    split::add_properties(p);
-    auto* splitNotice = obs_properties_add_text(p, "vfg_split_compare_notice",
-        obs_module_text("VFG.Status.SplitCompareXeFg"), OBS_TEXT_INFO);
-    obs_property_set_enabled(splitNotice, false);
-    obs_property_set_visible(splitNotice, false);
-    auto* upscale = obs_properties_create();
-    auto* compare = obs_properties_add_bool(upscale, "vfg_upscale_compare", obs_module_text("VFG.Upscale.Compare"));
-    obs_property_set_long_description(compare, obs_module_text("VFG.Upscale.CompareHint"));
-    obs_upscale::add_properties(upscale);
-    obs_properties_add_group(p, "vfg_upscale", obs_module_text("VFG.Group.Upscale"), OBS_GROUP_CHECKABLE, upscale);
+    if (opaque) {
+        if (auto* cur = obs_source_get_settings(static_cast<Tap*>(opaque)->source)) {
+            sync_visibility(p, cur);
+            obs_data_release(cur);
+        }
+    } else {
+        for (const auto* key : {flowResolutionKey, fgSmoothKey, dedupModeKey, liveAnchorKey,
+                 "vfg_monitor", "vfg_fps_overlay", "vfg_gpu_priority", "vfg_hide_from_capture",
+                 "vfg_hide_source_canvas", "vfg_upscale_compare",
+                 "split_compare_enabled", "split_compare_position", "split_compare_swap"}) {
+            set_visible(p, key, false);
+        }
+    }
     return p;
 }
 } // namespace
@@ -2010,6 +2209,8 @@ extern "C" void nr_register_vfg_tap()
     info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB;
     info.get_name = [](void*) -> const char* { return obs_module_text("VFG.Name"); };
     info.get_defaults = [](obs_data_t* settings) {
+        obs_data_set_default_int(settings, quickPresetKey, static_cast<long long>(QuickPreset::Custom));
+        obs_data_set_default_bool(settings, showAdvancedKey, false);
         obs_data_set_default_int(settings, "vfg_multiplier", ui::defaults.multiplier);
         obs_data_set_default_int(settings, qualityKey, static_cast<long long>(Quality::Medium));
         obs_data_set_default_bool(settings, perfOptimizedKey, ui::defaults.vfg_perf_optimized);

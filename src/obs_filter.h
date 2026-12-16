@@ -19,6 +19,7 @@ inline uint64_t canonical_tick(uint64_t time, uint64_t interval)
 extern "C" {
 #endif
 void nr_register_obs_filter(void);
+void nr_unregister_obs_filter(void);
 #ifdef __cplusplus
 }
 #endif

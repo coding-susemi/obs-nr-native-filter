@@ -18,4 +18,8 @@ bool obs_module_load(void)
     blog(LOG_INFO, "obs-nr-filter: susemi_nr_filter registered; processing status is per instance");
     return true;
 }
-void obs_module_unload(void) { blog(LOG_INFO, "obs-nr-filter: foundation unloaded"); }
+void obs_module_unload(void)
+{
+    nr_unregister_obs_filter();
+    blog(LOG_INFO, "obs-nr-filter: foundation unloaded");
+}

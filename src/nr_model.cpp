@@ -1835,8 +1835,12 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
             std::array<wchar_t,32768> pluginPath{};
             const auto length=GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase),pluginPath.data(),DWORD(pluginPath.size()));
             require(length && length<pluginPath.size(),"NR companion shader directory");
-            p.temporal=std::make_unique<NrTemporal>(device,size,
-                std::filesystem::path(pluginPath.data()).parent_path()/L"NrTemporalReduce.dxil");
+            const auto pluginDir=std::filesystem::path(pluginPath.data()).parent_path();
+            const auto beside=pluginDir/L"NrTemporalReduce.dxil";
+            const auto bin64=pluginDir/L".."/L".."/L"bin"/L"64bit"/L"NrTemporalReduce.dxil";
+            std::error_code ec;
+            const auto reducer=std::filesystem::exists(beside,ec)?beside:bin64;
+            p.temporal=std::make_unique<NrTemporal>(device,size,reducer);
         }
         stampAt(6);
         canonicalOutput=p.temporal->record({list,r.colors[2].Get(),canonicalOutput,guide->motion,

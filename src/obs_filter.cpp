@@ -10,9 +10,13 @@
 #include <obs-module.h>
 #include <graphics/vec4.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -20,6 +24,74 @@ using nr::sampler::Admission;
 bool is_linear_16f(gs_color_space space) noexcept
 {
     return space == GS_CS_SRGB_16F || space == GS_CS_709_EXTENDED || space == GS_CS_709_SCRGB;
+}
+class VideoOutputProbe {
+public:
+    void set(bool& held, bool want)
+    {
+        std::lock_guard lifecycle(lifecycleMu_);
+        bool needStart = false;
+        bool needStop = false;
+        {
+            std::lock_guard state(mu_);
+            if (held == want) return;
+            held = want;
+            if (want) {
+                if (++count_ == 1) {
+                    stopping_ = false;
+                    needStart = true;
+                }
+            } else if (count_ > 0 && --count_ == 0) {
+                stopping_ = true;
+                cv_.notify_all();
+                needStop = true;
+            }
+        }
+        if (needStop && worker_.joinable()) worker_.join();
+        if (needStart) {
+            if (worker_.joinable()) worker_.join();
+            worker_ = std::thread([this] { run(); });
+        }
+    }
+    void stop_all()
+    {
+        std::lock_guard lifecycle(lifecycleMu_);
+        {
+            std::lock_guard state(mu_);
+            count_ = 0;
+            stopping_ = true;
+            cv_.notify_all();
+        }
+        if (worker_.joinable()) worker_.join();
+        active_.store(false, std::memory_order_release);
+    }
+    bool is_active() const noexcept { return active_.load(std::memory_order_acquire); }
+private:
+    void run()
+    {
+        for (;;) {
+            {
+                std::unique_lock lock(mu_);
+                if (stopping_) break;
+            }
+            const bool v = obs_video_active();
+            active_.store(v, std::memory_order_release);
+            std::unique_lock lock(mu_);
+            cv_.wait_for(lock, std::chrono::milliseconds(150), [this] { return stopping_; });
+        }
+    }
+    std::mutex lifecycleMu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    size_t count_{0};
+    bool stopping_{false};
+    std::atomic<bool> active_{false};
+};
+VideoOutputProbe& video_output_probe()
+{
+    static auto* instance = new VideoOutputProbe();
+    return *instance;
 }
 std::atomic<uint64_t> nextInstance{1};
 std::atomic<uint64_t> nextLifetime{1};
@@ -63,6 +135,7 @@ struct Filter {
     nr::Reason lifecycleReason=nr::Reason::None;
     gs_color_format captureFormat=GS_UNKNOWN;
     bool stopping = false, nativeFailed = false, deterministicQa = false;
+    bool reuseProbeHeld = false;
     bool destroyed = false; // Graphics-owned: destroy() ran; deletion waits for the graphics thread.
     bool capacityEvidence = false;
     bool captureExclusion = false; // Graphics-owned: holds nr::capture_exclusion (parent is a shown display capture).
@@ -353,6 +426,7 @@ void update(void* opaque,obs_data_t* values)
     if(!old && !f.initialAdmissionReason.empty())decoded.reason=f.initialAdmissionReason;
     if(old && !f.native && !f.nativeFailed && decoded.reason.empty())decoded.reason="filterRecreateRequired";
     const auto next=nr::properties::updated(old,decoded);
+    video_output_probe().set(f.reuseProbeHeld, next->reuse != nr::NrReuseMode::Off);
     f.configuration.store(std::make_shared<const nr::properties::Configuration>(nr::properties::Configuration{
         next,decoded.reason}),std::memory_order_release);
     if(next!=old || !before || before->reason!=decoded.reason)f.callback->cut.store(true,std::memory_order_release);
@@ -484,6 +558,7 @@ void destroy(void *opaque)
     const bool schedule=!reclaimScheduled;reclaimScheduled=true;
     destroyedFilters.emplace_back(f);
     obs_leave_graphics();
+    video_output_probe().set(f->reuseProbeHeld, false);
     if(exclusion)nr::capture_exclusion::leave();
     if(schedule)obs_add_main_render_callback(reclaim,nullptr);
 }
@@ -548,6 +623,8 @@ obs_properties_t *properties(void *opaque)
     labels.quickPresetCombo=obs_module_text("NR.QuickPreset.Combo");
     labels.quickPresetNatural=obs_module_text("NR.QuickPreset.Natural");
     labels.quickPresetFast=obs_module_text("NR.QuickPreset.Fast");
+    labels.showAdvanced=obs_module_text("NR.ShowAdvanced");
+    labels.hintShowAdvanced=obs_module_text("NR.Hint.ShowAdvanced");
     labels.temporalStability=obs_module_text("NR.TemporalStability");
     labels.holdEnabled=obs_module_text("NR.HoldEnabled");
     labels.holdStrength=obs_module_text("NR.HoldStrength");
@@ -642,6 +719,10 @@ obs_properties_t *properties(void *opaque)
         if(auto* cur=obs_source_get_settings(static_cast<Filter*>(opaque)->source)) {
             nr::properties::sync_visibility(props,cur);
             obs_data_release(cur);
+        }
+    } else {
+        for(const auto* k:{"split_compare_enabled","split_compare_position","split_compare_swap"}) {
+            if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,false);
         }
     }
     return props;
@@ -838,7 +919,9 @@ std::optional<nr::lifecycle::Observation> observe(Filter& f,uint64_t tick,bool f
          !control->reason.empty()?std::string{}:configured->runtimePath,configured->strength,configured->tuning,
          configured->passes,configured->workScale,configured->pass2Tuning,configured->stabilize,
          configured->perfModel,configured->dedupReuse,configured->fineTune,configured->temporal,
-         nr::properties::effective_reuse(configured->reuse,obs_video_active()),configured->stackStrength}};
+         nr::properties::effective_reuse(configured->reuse,
+             configured->reuse!=nr::NrReuseMode::Off && video_output_probe().is_active()),
+         configured->stackStrength}};
     const bool cut=f.cut.exchange(false);
     const bool signalled=f.callback->cut.exchange(false,std::memory_order_acq_rel);
     auto* parent=attached?obs_filter_get_parent(f.source):nullptr;
@@ -1125,4 +1208,8 @@ extern "C" void nr_register_obs_filter(void)
     info.video_render = render;
     info.video_get_color_space = color_space;
     obs_register_source(&info);
+}
+extern "C" void nr_unregister_obs_filter(void)
+{
+    video_output_probe().stop_all();
 }

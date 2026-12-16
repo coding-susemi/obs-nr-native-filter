@@ -12,6 +12,7 @@ void destroy(Filter*);
 bool update(Filter*, obs_data_t*, bool enabled, bool keepSize = false);
 void defaults(obs_data_t*);
 void add_properties(obs_properties_t*);
+void sync_visibility(obs_properties_t*, obs_data_t*);
 Extent dimensions(const Filter&);
 void render(Filter&);
 }

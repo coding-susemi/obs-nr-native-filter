@@ -705,6 +705,7 @@ void frames(Feed& f)
     HalfRate halfRate;
     DedupMode lastMode = DedupMode::OffExact;
     bool wasLive = false;
+    bool lastDecimated = false;
     uint64_t dedupSamples = 0, repeats = 0, decimated = 0;
     struct FrameSummary {
         uint64_t originals{}, repeats{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropOrigLate{}, dropFlow{}, resets{}, tailEnqueues{};
@@ -783,6 +784,7 @@ void frames(Feed& f)
         transport.reset(); previousObsTick = 0;
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
         sawRepeat = staticHold = menuHold = false;
+        lastDecimated = false;
         validSharedChain = false;
         xefgHeldAnchor = false;
     };
@@ -1183,7 +1185,9 @@ void frames(Feed& f)
                 })) ++shotParity;
                 // Fixed phase follows adjacent transport images, including frames
                 // it skipped. The shot detector still follows the output pair.
-                const auto compareIndex = fixed ? incoming->previousTransport.value_or(anchor->index) : anchor->index;
+                const auto compareIndex = (fixed || lastDecimated)
+                    ? incoming->previousTransport.value_or(anchor->index)
+                    : anchor->index;
                 if (!gpu.begin_compare(compareIndex, index, compareReady.h, static_cast<uint32_t>(mode),
                     shotParity, anchor->index)) return false;
                 incoming->compareStart = clock_ns();
@@ -1219,12 +1223,17 @@ void frames(Feed& f)
         bool skip{};
         if (captureTiming) {
             const auto pts = to_100ns(b.timestampNs);
-            content = dedup.observe(&picture, pts, transportTicks, !continuous, 0, b.serial, true);
             if (transport60 && (fixed || mode == DedupMode::Adaptive60To30)) {
                 capture.setSkipRepeats(!fixed);
-                skip = !capture.accept(pts, transportTicks, !continuous, &picture, b.serial, nrDedupReused);
-                skip |= nrDedupReused || (!fixed && !content.keep);
-            } else skip = !content.keep;
+                capture.setAdaptive(!fixed);
+                const bool accepted = capture.accept(pts, transportTicks, !continuous, &picture, b.serial, false);
+                if (accepted || same)
+                    content = dedup.observe(&picture, pts, transportTicks, !continuous, 0, b.serial, true);
+                skip = !accepted || nrDedupReused || (!fixed && !content.keep);
+            } else {
+                content = dedup.observe(&picture, pts, transportTicks, !continuous, 0, b.serial, true);
+                skip = !content.keep;
+            }
         } else {
             skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
         }
@@ -1237,6 +1246,7 @@ void frames(Feed& f)
         if ((skip || held) && anchor && !(xefg && hardFlowBreak)) {
             if (same) { ++repeats; ++summary.repeats; }
             else { ++decimated; ++summary.decimated; }
+            lastDecimated = !same;
             if (lastChangedNs && b.timestampNs >= lastChangedNs && b.timestampNs - lastChangedNs >= 500 * ms) staticHold = true;
             contentFps = rate.observe(b.timestampNs, uniqueOrdinal, staticHold);
             sawRepeat = true;
@@ -1282,6 +1292,7 @@ void frames(Feed& f)
             if (imported[index].provenance == ipc::FlowProvenance::Valid)
                 imported[index].provenance = ipc::FlowProvenance::Reset;
         }
+        lastDecimated = false;
         staticHold = false;
         if (!same) lastChangedNs = b.timestampNs;
         if (repairing != wasRepairing) {

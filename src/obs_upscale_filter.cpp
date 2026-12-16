@@ -34,6 +34,7 @@ namespace {
 constexpr char modeKey[] = "output_mode";
 constexpr char sharpnessKey[] = "cas_strength";
 constexpr char backendKey[] = "scaling_backend";
+constexpr char showAdvancedKey[] = "upscale_show_advanced";
 constexpr char modelKey[] = "dlss_model";
 constexpr char runtimeKey[] = "dlss_runtime_path";
 constexpr char dlssHintKey[] = "dlss_hint";
@@ -1234,6 +1235,7 @@ void defaults(obs_data_t* settings)
     obs_data_set_default_int(settings, modeKey, native);
     obs_data_set_default_int(settings, sharpnessKey, 35);
     obs_data_set_default_int(settings, backendKey, static_cast<long long>(ScaleBackend::Bilinear));
+    obs_data_set_default_bool(settings, showAdvancedKey, false);
     obs_data_set_default_int(settings, modelKey, 1);
     obs_data_set_default_string(settings, runtimeKey, "");
     obs_data_set_default_bool(settings, smartSrKey, false);
@@ -1291,7 +1293,16 @@ static void sr_plan_snapshot(void* data, calldata_t* params)
 
 static bool sync_controls(obs_properties_t* props, obs_property_t*, obs_data_t* settings)
 {
+    sync_visibility(props, settings);
+    return true;
+}
+
+void sync_visibility(obs_properties_t* props, obs_data_t* settings)
+{
+    if (!props || !settings)
+        return;
     const bool enabled = obs_data_get_int(settings, modeKey) != 0;
+    const bool showAdvanced = obs_data_get_bool(settings, showAdvancedKey);
     const auto rawBackend = obs_data_get_int(settings, backendKey);
     const auto backend = valid_backend(rawBackend) ? static_cast<ScaleBackend>(rawBackend) : ScaleBackend::Bilinear;
     const bool dlss = enabled && backend == ScaleBackend::Dlss;
@@ -1299,15 +1310,22 @@ static bool sync_controls(obs_properties_t* props, obs_property_t*, obs_data_t* 
     const bool deblur = enabled && backend == ScaleBackend::Deblur;
     const bool sharpCapable = enabled && (backend == ScaleBackend::Bilinear || backend == ScaleBackend::Dlss ||
                                           backend == ScaleBackend::Nis);
-    obs_property_set_enabled(obs_properties_get(props, backendKey), enabled);
-    obs_property_set_enabled(obs_properties_get(props, sharpnessKey), sharpCapable);
+    if (auto* p = obs_properties_get(props, backendKey))
+        obs_property_set_enabled(p, enabled);
+    if (auto* p = obs_properties_get(props, sharpnessKey))
+        obs_property_set_enabled(p, sharpCapable);
     for (const auto* key : {modelKey, dlssHintKey})
-        if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, dlss);
+        if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, showAdvanced && dlss);
     if (auto* p = obs_properties_get(props, smartSrKey))
-        obs_property_set_visible(p, smartSrCapable);
+        obs_property_set_visible(p, showAdvanced && smartSrCapable);
     for (const auto* key : {deblurQualityKey, deblurStrengthKey, deblurHintKey})
-        if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, deblur);
-    return true;
+        if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, showAdvanced && deblur);
+    for (const auto* key : {sharpnessKey, "upscale_info"})
+        if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, showAdvanced);
+    if (obs_properties_get(props, "vfg_upscale") == nullptr) {
+        for (const auto* key : {"split_compare_enabled", "split_compare_position", "split_compare_swap"})
+            if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, showAdvanced);
+    }
 }
 
 void add_properties(obs_properties_t* props)
@@ -1327,24 +1345,35 @@ void add_properties(obs_properties_t* props)
     obs_property_list_add_int(backend, obs_module_text("Upscale.Lanczos2"), static_cast<long long>(ScaleBackend::Lanczos2));
     obs_property_list_add_int(backend, obs_module_text("Upscale.Deblur"), static_cast<long long>(ScaleBackend::Deblur));
     obs_property_set_modified_callback(backend, sync_controls);
+    auto* showAdv = obs_properties_add_bool(props, showAdvancedKey, obs_module_text("Upscale.ShowAdvanced"));
+    obs_property_set_long_description(showAdv, obs_module_text("Upscale.Hint.ShowAdvanced"));
+    obs_property_set_modified_callback(showAdv, sync_controls);
     auto* model = obs_properties_add_list(props, modelKey, obs_module_text("Upscale.DlssModel"),
                                          OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(model, obs_module_text("Upscale.DlssModelK"), 0);
     obs_property_list_add_int(model, obs_module_text("Upscale.DlssModelM"), 1);
     obs_property_list_add_int(model, obs_module_text("Upscale.DlssModelL"), 2);
-    obs_properties_add_text(props, dlssHintKey, obs_module_text("Upscale.DlssHint"), OBS_TEXT_INFO);
+    obs_property_set_visible(model, false);
+    auto* dlssHint = obs_properties_add_text(props, dlssHintKey, obs_module_text("Upscale.DlssHint"), OBS_TEXT_INFO);
+    obs_property_set_visible(dlssHint, false);
     auto* smartSr = obs_properties_add_bool(props, smartSrKey, obs_module_text("Upscale.SmartSr"));
     obs_property_set_long_description(smartSr, obs_module_text("Upscale.Hint.SmartSr"));
+    obs_property_set_visible(smartSr, false);
     auto* deblurQ = obs_properties_add_list(props, deblurQualityKey, obs_module_text("Upscale.DeblurQuality"),
                                             OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(deblurQ, obs_module_text("Upscale.DeblurQuality.12"), 12);
     obs_property_list_add_int(deblurQ, obs_module_text("Upscale.DeblurQuality.13"), 13);
     obs_property_list_add_int(deblurQ, obs_module_text("Upscale.DeblurQuality.14"), 14);
     obs_property_list_add_int(deblurQ, obs_module_text("Upscale.DeblurQuality.15"), 15);
-    obs_properties_add_int_slider(props, deblurStrengthKey, obs_module_text("Upscale.DeblurStrength"), 0, 100, 1);
-    obs_properties_add_text(props, deblurHintKey, obs_module_text("Upscale.DeblurHint"), OBS_TEXT_INFO);
-    obs_properties_add_int_slider(props, sharpnessKey, obs_module_text("Upscale.Strength"), 0, 100, 1);
-    obs_properties_add_text(props, "upscale_info", obs_module_text("Upscale.Hint"), OBS_TEXT_INFO);
+    obs_property_set_visible(deblurQ, false);
+    auto* deblurStr = obs_properties_add_int_slider(props, deblurStrengthKey, obs_module_text("Upscale.DeblurStrength"), 0, 100, 1);
+    obs_property_set_visible(deblurStr, false);
+    auto* deblurHint = obs_properties_add_text(props, deblurHintKey, obs_module_text("Upscale.DeblurHint"), OBS_TEXT_INFO);
+    obs_property_set_visible(deblurHint, false);
+    auto* sharp = obs_properties_add_int_slider(props, sharpnessKey, obs_module_text("Upscale.Strength"), 0, 100, 1);
+    obs_property_set_visible(sharp, false);
+    auto* infoText = obs_properties_add_text(props, "upscale_info", obs_module_text("Upscale.Hint"), OBS_TEXT_INFO);
+    obs_property_set_visible(infoText, false);
 }
 }
 
@@ -1372,10 +1401,19 @@ extern "C" void nr_register_upscale_filter(void)
         defaults(settings);
         nr::split::defaults(settings);
     };
-    info.get_properties = [](void*) {
+    info.get_properties = [](void* opaque) {
         auto* props = obs_properties_create();
         add_properties(props);
         nr::split::add_properties(props);
+        if (opaque) {
+            if (auto* cur = obs_source_get_settings(static_cast<Filter*>(opaque)->source)) {
+                sync_visibility(props, cur);
+                obs_data_release(cur);
+            }
+        } else {
+            for (const auto* key : {"split_compare_enabled", "split_compare_position", "split_compare_swap"})
+                if (auto* p = obs_properties_get(props, key)) obs_property_set_visible(p, false);
+        }
         return props;
     };
     info.get_width = [](void* data) { return dimensions(*static_cast<Filter*>(data)).width; };

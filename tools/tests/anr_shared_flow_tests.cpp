@@ -293,6 +293,8 @@ void routing_contract()
     flow.owner = ipc::FlowOwner::Unavailable;
     flow.provenance = ipc::FlowProvenance::Reset;
     expect(flow_routing(flow) == FlowRouting::NrUnavailable, "explicit reset provenance stays NR-owned");
+    flow.provenance = ipc::FlowProvenance::Discontinuity;
+    expect(flow_routing(flow) == FlowRouting::NrUnavailable, "active-NR discontinuity stays NR-owned");
 }
 
 // Follow-up to Todo 5: the SR colour delay must come from the SR's own per-draw

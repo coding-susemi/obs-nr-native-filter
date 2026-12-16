@@ -186,7 +186,7 @@ void test_nr_4tier_temporal_gpu()
     auto* legacy = obs_data_create_from_json(
         R"({"nr_enabled":true,"nr_strength":0.85,"nr_passes":1,"nr_work_scale":75,"nr_preset":0,"nr_style":0,"nr_intensity":1,"nr_local_structure":1,"nr_local_tone":0,"nr_skin_structure":-1,"nr_auto_mask":true,"nr_temporal_stability":0.35,"nr_hold_enabled":false,"nr_hold_strength":0.25,"nr_hold_tolerance":0.015,"nr_motion_mode":0})");
     const auto compat = properties::decode(legacy, properties::default_runtime, "C:/dummy/nvngx_dlssnr.dll");
-    expect(compat.reason.empty() && compat.temporal.tier == NrTemporalTier::Flow &&
+    expect(compat.reason.empty() && compat.temporal.tier == NrTemporalTier::LowFrequency &&
            compat.fineTune == NrFineTuneSettings{} && compat.reuse == NrReuseMode::Off, "0.3.8 NR compat");
     obs_data_release(legacy);
 

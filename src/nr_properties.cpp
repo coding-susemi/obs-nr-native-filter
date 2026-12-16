@@ -56,11 +56,11 @@ void defaults(obs_data_t* data)
     obs_data_set_default_double(data,"nr_pass2_skin_structure",tuning.skinStructure);
     obs_data_set_default_bool(data,"nr_pass2_auto_mask",tuning.autoMask);
     obs_data_set_default_double(data,"nr_temporal_stability",defaultTemporalStability);
-    obs_data_set_default_int(data,"nr_temporal_tier",static_cast<int>(NrTemporalTier::Flow));
+    obs_data_set_default_int(data,"nr_temporal_tier",static_cast<int>(NrTemporalTier::LowFrequency));
     obs_data_set_default_bool(data,"nr_hold_enabled",false);
     obs_data_set_default_double(data,"nr_hold_strength",defaultHoldStrength);
     obs_data_set_default_double(data,"nr_hold_tolerance",defaultHoldTolerance);
-    obs_data_set_default_int(data,"nr_motion_mode",0);
+    obs_data_set_default_int(data,"nr_motion_mode",1);
     obs_data_set_default_int(data,"nr_reuse_mode",static_cast<int>(NrReuseMode::Off));
     const NrFineTuneSettings fine{};
     obs_data_set_default_bool(data,"nr_fine_enabled",fine.enabled);
@@ -78,6 +78,7 @@ void defaults(obs_data_t* data)
     obs_data_set_default_double(data,"nr_fine_dark_halo",fine.darkHalo);
     obs_data_set_default_double(data,"nr_fine_bright_halo",fine.brightHalo);
     obs_data_set_default_int(data,"nr_quick_preset",0);
+    obs_data_set_default_bool(data,"nr_show_advanced",false);
     obs_data_set_default_int(data,"nr_fps_overlay",0);
 }
 static bool within(double value,double low,double high)
@@ -139,10 +140,10 @@ static Values read(obs_data_t* data)
     const double holdTolerance=obs_data_has_user_value(data,"nr_hold_tolerance") || obs_data_has_default_value(data,"nr_hold_tolerance")?
         obs_data_get_double(data,"nr_hold_tolerance"):defaultHoldTolerance;
     const auto motionMode=obs_data_has_user_value(data,"nr_motion_mode") || obs_data_has_default_value(data,"nr_motion_mode")?
-        obs_data_get_int(data,"nr_motion_mode"):0;
+        obs_data_get_int(data,"nr_motion_mode"):1;
     const bool stabValid=within(temporal,0,1) && within(holdStrength,0.1,1) && within(holdTolerance,0.005,0.10) &&
         motionMode>=0 && motionMode<=2;
-    const auto rawTier=read_int_or(data,"nr_temporal_tier",static_cast<long long>(NrTemporalTier::Flow));
+    const auto rawTier=read_int_or(data,"nr_temporal_tier",static_cast<long long>(NrTemporalTier::LowFrequency));
     const bool tierValid=rawTier>=0 && rawTier<=3 && valid_nr_temporal_tier(static_cast<NrTemporalTier>(rawTier));
     if(stabValid) {
         v.stabilize={static_cast<float>(temporal),holdOn?static_cast<float>(holdStrength):0.0f,
@@ -274,24 +275,63 @@ StatusSnapshot status(Status state,Reason reason)
     }
     return result;
 }
+static bool matches_nr_preset(obs_data_t* data,long long preset)
+{
+    if(!data || preset<1 || preset>4)return false;
+    auto close=[](double a,double b){return std::abs(a-b)<1e-6;};
+    if(!close(obs_data_get_double(data,"nr_strength"),0.85) || obs_data_get_int(data,"nr_preset")!=2 ||
+       !close(obs_data_get_double(data,"nr_local_tone"),0.0) || !close(obs_data_get_double(data,"nr_skin_structure"),-1.0) ||
+       !obs_data_get_bool(data,"nr_auto_mask") || !close(obs_data_get_double(data,"nr_temporal_stability"),defaultTemporalStability) ||
+       obs_data_get_int(data,"nr_temporal_tier")!=static_cast<long long>(NrTemporalTier::LowFrequency) ||
+       obs_data_get_int(data,"nr_motion_mode")!=1 ||
+       obs_data_get_bool(data,"nr_hold_enabled") || obs_data_get_bool(data,"nr_perf_model")!=(preset==1) ||
+       !obs_data_get_bool(data,"nr_dedup_reuse"))
+        return false;
+    if(preset==1)return obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==100 &&
+        obs_data_get_int(data,"nr_style")==0 && close(obs_data_get_double(data,"nr_intensity"),1.0) &&
+        close(obs_data_get_double(data,"nr_local_structure"),1.0) && !obs_data_get_bool(data,"nr_pass2_custom");
+    if(preset==2)return obs_data_get_int(data,"nr_passes")==2 && obs_data_get_int(data,"nr_work_scale")==100 &&
+        obs_data_get_int(data,"nr_style")==0 && close(obs_data_get_double(data,"nr_intensity"),1.0) &&
+        close(obs_data_get_double(data,"nr_local_structure"),1.0) && obs_data_get_bool(data,"nr_pass2_custom") &&
+        obs_data_get_int(data,"nr_pass2_preset")==2 && obs_data_get_int(data,"nr_pass2_style")==2 &&
+        close(obs_data_get_double(data,"nr_pass2_intensity"),1.0) && close(obs_data_get_double(data,"nr_pass2_local_structure"),1.0) &&
+        close(obs_data_get_double(data,"nr_pass2_local_tone"),0.0) && close(obs_data_get_double(data,"nr_pass2_skin_structure"),-1.0) &&
+        obs_data_get_bool(data,"nr_pass2_auto_mask");
+    if(preset==3)return obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==100 &&
+        obs_data_get_int(data,"nr_style")==1 && close(obs_data_get_double(data,"nr_intensity"),0.85) &&
+        close(obs_data_get_double(data,"nr_local_structure"),0.85) && !obs_data_get_bool(data,"nr_pass2_custom");
+    return obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==75 &&
+        obs_data_get_int(data,"nr_style")==0 && close(obs_data_get_double(data,"nr_intensity"),1.0) &&
+        close(obs_data_get_double(data,"nr_local_structure"),1.0) && !obs_data_get_bool(data,"nr_pass2_custom");
+}
+
 void sync_visibility(obs_properties_t* props,obs_data_t* data)
 {
+    const bool showAdvanced=obs_data_get_bool(data,"nr_show_advanced");
     const bool twoPass=obs_data_get_int(data,"nr_passes")>=2;
     const bool pass2Custom=obs_data_get_bool(data,"nr_pass2_custom");
     const bool holdOn=obs_data_get_bool(data,"nr_hold_enabled");
     const bool fineOn=obs_data_get_bool(data,"nr_fine_enabled");
-    if(auto* g=obs_properties_get(props,"nr_grp_pass2"))obs_property_set_visible(g,twoPass);
+    if(auto* p=obs_properties_get(props,"nr_reuse_mode"))obs_property_set_visible(p,showAdvanced);
+    if(auto* g=obs_properties_get(props,"nr_grp_pass1"))obs_property_set_visible(g,showAdvanced);
+    if(auto* g=obs_properties_get(props,"nr_grp_pass2"))obs_property_set_visible(g,showAdvanced && twoPass);
     for(const auto* k:{"nr_pass2_preset","nr_pass2_style","nr_pass2_intensity","nr_pass2_local_structure",
         "nr_pass2_local_tone","nr_pass2_skin_structure","nr_pass2_auto_mask"}) {
         if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,twoPass && pass2Custom);
     }
+    if(auto* g=obs_properties_get(props,"nr_grp_finetune"))obs_property_set_visible(g,showAdvanced);
     for(const auto* k:{"nr_fine_max_brighten","nr_fine_max_darken","nr_fine_hue","nr_fine_max_chroma",
         "nr_fine_shadows","nr_fine_midtones","nr_fine_highlights","nr_fine_tone","nr_fine_texture",
         "nr_fine_clarity","nr_fine_radius","nr_fine_dark_halo","nr_fine_bright_halo"}) {
         if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,fineOn);
     }
+    if(auto* g=obs_properties_get(props,"nr_grp_stabilize"))obs_property_set_visible(g,showAdvanced);
     for(const auto* k:{"nr_hold_strength","nr_hold_tolerance"}) {
         if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,holdOn);
+    }
+    if(auto* p=obs_properties_get(props,"nr_fps_overlay"))obs_property_set_visible(p,showAdvanced);
+    for(const auto* k:{"split_compare_enabled","split_compare_position","split_compare_swap"}) {
+        if(auto* p=obs_properties_get(props,k))obs_property_set_visible(p,showAdvanced);
     }
 }
 static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_t* prop,obs_data_t* data)
@@ -306,6 +346,8 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
             obs_data_set_double(data,"nr_local_tone",0.0);
             obs_data_set_double(data,"nr_skin_structure",-1.0);
             obs_data_set_bool(data,"nr_auto_mask",true);
+            obs_data_set_int(data,"nr_temporal_tier",static_cast<long long>(NrTemporalTier::LowFrequency));
+            obs_data_set_int(data,"nr_motion_mode",1);
             obs_data_set_double(data,"nr_temporal_stability",defaultTemporalStability);
             obs_data_set_bool(data,"nr_hold_enabled",false);
             obs_data_set_double(data,"nr_hold_strength",defaultHoldStrength);
@@ -349,6 +391,10 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
                 obs_data_set_bool(data,"nr_pass2_custom",false);
             }
         }
+    } else if(pname && std::string(pname)!="nr_show_advanced") {
+        const auto preset=obs_data_get_int(data,"nr_quick_preset");
+        if(preset>=1 && preset<=4 && !matches_nr_preset(data,preset))
+            obs_data_set_int(data,"nr_quick_preset",0);
     }
     sync_visibility(props,data);
     return true;
@@ -405,6 +451,10 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_property_list_add_int(pReuse,labels.reuseThird,static_cast<long long>(NrReuseMode::Third));
     obs_property_list_add_int(pReuse,labels.reuseQuarter,static_cast<long long>(NrReuseMode::Quarter));
     obs_property_set_long_description(pReuse,labels.hintReuseMode);
+    obs_property_set_visible(pReuse,false);
+    auto* pAdv=obs_properties_add_bool(grpBasic,"nr_show_advanced",labels.showAdvanced);
+    obs_property_set_long_description(pAdv,labels.hintShowAdvanced);
+    obs_property_set_modified_callback(pAdv,on_nr_preset_or_layout_changed);
     obs_properties_add_group(props,"nr_grp_basic",labels.groupBasic,OBS_GROUP_NORMAL,grpBasic);
 
     auto* grpPass1=obs_properties_create();
@@ -418,7 +468,8 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_properties_add_float_slider(grpPass1,"nr_local_tone",labels.localTone,0,2,.05);
     obs_properties_add_float_slider(grpPass1,"nr_skin_structure",labels.skinStructure,-1,2,.05);
     obs_properties_add_bool(grpPass1,"nr_auto_mask",labels.autoMask);
-    obs_properties_add_group(props,"nr_grp_pass1",labels.groupPass1,OBS_GROUP_NORMAL,grpPass1);
+    auto* gPass1=obs_properties_add_group(props,"nr_grp_pass1",labels.groupPass1,OBS_GROUP_NORMAL,grpPass1);
+    obs_property_set_visible(gPass1,false);
 
     auto* grpPass2=obs_properties_create();
     auto* p2Custom=obs_properties_add_bool(grpPass2,"nr_pass2_custom",labels.pass2Custom);
@@ -434,7 +485,8 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_properties_add_float_slider(grpPass2,"nr_pass2_local_tone",labels.pass2LocalTone,0,2,.05);
     obs_properties_add_float_slider(grpPass2,"nr_pass2_skin_structure",labels.pass2SkinStructure,-1,2,.05);
     obs_properties_add_bool(grpPass2,"nr_pass2_auto_mask",labels.pass2AutoMask);
-    obs_properties_add_group(props,"nr_grp_pass2",labels.groupPass2,OBS_GROUP_NORMAL,grpPass2);
+    auto* gPass2=obs_properties_add_group(props,"nr_grp_pass2",labels.groupPass2,OBS_GROUP_NORMAL,grpPass2);
+    obs_property_set_visible(gPass2,false);
 
     auto* grpFine=obs_properties_create();
     auto* pFine=obs_properties_add_bool(grpFine,"nr_fine_enabled",labels.fineEnabled);
@@ -453,7 +505,8 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_properties_add_float_slider(grpFine,"nr_fine_radius",labels.fineRadius,1,4,.1);
     obs_properties_add_float_slider(grpFine,"nr_fine_dark_halo",labels.fineDarkHalo,0,1,.05);
     obs_properties_add_float_slider(grpFine,"nr_fine_bright_halo",labels.fineBrightHalo,0,1,.05);
-    obs_properties_add_group(props,"nr_grp_finetune",labels.groupFineTune,OBS_GROUP_NORMAL,grpFine);
+    auto* gFine=obs_properties_add_group(props,"nr_grp_finetune",labels.groupFineTune,OBS_GROUP_NORMAL,grpFine);
+    obs_property_set_visible(gFine,false);
 
     auto* grpStab=obs_properties_create();
     auto* pTier=obs_properties_add_list(grpStab,"nr_temporal_tier",labels.temporalTier,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
@@ -474,13 +527,15 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
     obs_property_list_add_int(pMot,labels.motionBilinear,1);
     obs_property_list_add_int(pMot,labels.motionZero,2);
     obs_property_set_long_description(pMot,labels.hintMotion);
-    obs_properties_add_group(props,"nr_grp_stabilize",labels.groupStabilize,OBS_GROUP_NORMAL,grpStab);
+    auto* gStab=obs_properties_add_group(props,"nr_grp_stabilize",labels.groupStabilize,OBS_GROUP_NORMAL,grpStab);
+    obs_property_set_visible(gStab,false);
 
     auto* grpStatus=obs_properties_create();
     auto* fpsList=obs_properties_add_list(grpStatus,"nr_fps_overlay",labels.fpsOverlay,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(fpsList,labels.fpsOverlayOff,0);
     obs_property_list_add_int(fpsList,labels.fpsOverlayTopLeft,1);
     obs_property_list_add_int(fpsList,labels.fpsOverlayTopRight,2);
+    obs_property_set_visible(fpsList,false);
     obs_properties_add_text(grpStatus,"nr_status",labels.statusText?labels.statusText:snapshot.state.c_str(),OBS_TEXT_INFO);
     obs_properties_add_text(grpStatus,"nr_reason",labels.reasonText?labels.reasonText:snapshot.reason.c_str(),OBS_TEXT_INFO);
     obs_property_set_enabled(obs_properties_get(grpStatus,"nr_status"),false);
