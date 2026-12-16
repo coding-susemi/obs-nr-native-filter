@@ -454,7 +454,28 @@
    "status": "comparison-only; terms UNKNOWN/unresolved",
    "reason": "no AGNYA content is selected or copied; R4 Feed/Kernel guides are comparison references only"
   },
-  "copy_normalization": "source-notices/CREDITS.md and source-notices/RenoDX-MIT.txt are LF-normalized copies of S/docs/CREDITS.md and S/Licenses/RenoDX_ATTRIBUTION.txt; content is identical modulo CRLF to LF (the native editor writes LF only). Source sha256 values are recorded in notices.credits and notices.renodx_mit."
+  "copy_normalization": "source-notices/CREDITS.md and source-notices/RenoDX-MIT.txt are LF-normalized copies of S/docs/CREDITS.md and S/Licenses/RenoDX_ATTRIBUTION.txt; content is identical modulo CRLF to LF (the native editor writes LF only). Source sha256 values are recorded in notices.credits and notices.renodx_mit.",
+  "veyra_2_2_5": {
+   "license_ids": [
+    "GPL-3.0-only"
+   ],
+   "notice_file": "provenance/source-notices/Veyra-2.2.5-NOTICE.md",
+   "source_notice": "V/NOTICE.md",
+   "source_notice_sha256": "73e7722b89a760163a3c51db40fbef0162cb9c6e46eab5437044db09a2ccc42d",
+   "third_party_notices_source": "V/THIRD_PARTY_NOTICES.md",
+   "third_party_notices_sha256": "4a6b3b43f853c7a58f4994ee244d7bd1e0ae02705caa2a86c4c358352df2be65",
+   "nis_notice_file": "provenance/source-notices/NIS-MIT.txt",
+   "nis_source": "V/third_party/nis/licence.txt",
+   "nis_sha256": "c3215a1d464122f1f6a5b17c4267ae67b2b753cd9d48d7d9733ef0154b5a9615",
+   "directml_notice_file": "provenance/source-notices/DirectML-License.txt",
+   "directml_source": "Microsoft.AI.DirectML 1.15.4 LICENSE.txt",
+   "directml_sha256": "a05138e3a085ff60a44881eedfa58dccb03ecc1d7b1f6ae888418e8c2fec4b8d",
+   "rtx30_mit_notice_file": "provenance/source-notices/RTX30-Broadcast-FrameGen-MIT.txt",
+   "rtx30_mit_source": "V/licenses/RTX30-Broadcast-FrameGen-MIT.txt",
+   "rtx30_mit_sha256": "7cf63d94c3e7c003ff12536afc5fe0ba21413f9378d45db14655ff4a9940a2e7",
+   "onnxruntime_notice_file": "provenance/source-notices/ONNXRuntime-MIT.txt",
+   "section7": "V/NOTICE.md grants GPL-3.0 section 7 additional permission for NVIDIA RTX SDKs, NVIDIA Video Effects/Video Frame Generation/Optical Flow SDKs, NVIDIA CUDA driver API headers, Intel XeSS SDK, AMD FidelityFX SDK, and (official Veyra builds) AMD AMF, Microsoft DirectML and ONNX Runtime, and Microsoft Edge WebView2 SDK; PushFPS-authored portions carry a separate scoped Section 7 permission in PushFPS-NOTICE.md that does not extend to Veyra or OptiScaler code."
+  }
  },
  "limits": [
   "Static per-file sha256 and bytes identify the selected read-only source only; they are behavior-of-record, not a build, test or native/GPU proof.",
@@ -466,5 +487,181 @@
   "Runtime/model/settings are not copied or modified; the owner-selected live runtime path/hash is out of this subunit scope.",
   "No test, build, GPU, OBS or owner-process action was taken; no source was mutated or copied.",
   "Inspector, SDK lock and the full independent task-1 verifier are separate subunits."
- ]
+ ],
+ "veyra_2_2_5": {
+  "version": "2.2.5",
+  "license_ids": [
+   "GPL-3.0-only"
+  ],
+  "source_root": "C:/Users/USER/tools/veyra-2.2.5-src/Veyra-2.2.5-source",
+  "plan_cited_sha256": "9d60fdc14f28adb37bae6adc0e792016f775f2aa2923030f283cb5992a1f1732",
+  "plan_cited_sha256_status": "not matched to any local source-tree file and no source archive present locally; treated as plan citation only; verified per-file hashes below are binding",
+  "notice_file": "provenance/source-notices/Veyra-2.2.5-NOTICE.md",
+  "notice_file_sha256": "99d36c245d5dbff1a8b1f97062cf30b58c915a5735878a92c7635efaf7df1099",
+  "source_files": [
+   {
+    "relative_path": "LICENSE",
+    "sha256": "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
+    "bytes": 35823,
+    "license_ids": [
+     "GPL-3.0-only"
+    ]
+   },
+   {
+    "relative_path": "NOTICE.md",
+    "sha256": "73e7722b89a760163a3c51db40fbef0162cb9c6e46eab5437044db09a2ccc42d",
+    "bytes": 2584,
+    "license_ids": [
+     "GPL-3.0-only"
+    ],
+    "copied_to": "provenance/source-notices/Veyra-2.2.5-NOTICE.md"
+   },
+   {
+    "relative_path": "THIRD_PARTY_NOTICES.md",
+    "sha256": "4a6b3b43f853c7a58f4994ee244d7bd1e0ae02705caa2a86c4c358352df2be65",
+    "bytes": 125588,
+    "license_ids": [
+     "GPL-3.0-only"
+    ],
+    "copied_to": "provenance/source-notices/Veyra-2.2.5-NOTICE.md"
+   },
+   {
+    "relative_path": "third_party/nis/licence.txt",
+    "sha256": "c3215a1d464122f1f6a5b17c4267ae67b2b753cd9d48d7d9733ef0154b5a9615",
+    "bytes": 1193,
+    "license_ids": [
+     "MIT"
+    ],
+    "copied_to": "provenance/source-notices/NIS-MIT.txt"
+   },
+   {
+    "relative_path": "licenses/RTX30-Broadcast-FrameGen-MIT.txt",
+    "sha256": "7cf63d94c3e7c003ff12536afc5fe0ba21413f9378d45db14655ff4a9940a2e7",
+    "bytes": 1075,
+    "license_ids": [
+     "MIT"
+    ],
+    "copied_to": "provenance/source-notices/RTX30-Broadcast-FrameGen-MIT.txt"
+   },
+   {
+    "relative_path": "third_party/nis/NIS_Config.h",
+    "sha256": "d9199b216eca49b3e36c7ff18834aed97b2e7bdc77a92f8dea5241b2f814512e",
+    "bytes": 27875,
+    "license_ids": [
+     "MIT"
+    ]
+   },
+   {
+    "relative_path": "third_party/nis/NIS_Scaler.h",
+    "sha256": "0817b0ead4dbe6926e025facbb4bd7ec928fe1d0f4b82a30100812b4a1cfcf23",
+    "bytes": 38696,
+    "license_ids": [
+     "MIT"
+    ]
+   }
+  ],
+  "nuget_notices": [
+   {
+    "package": "Microsoft.AI.DirectML",
+    "version": "1.15.4",
+    "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
+    "package_sha256": "4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9",
+    "package_bytes": 202292617,
+    "license_file": "provenance/source-notices/DirectML-License.txt",
+    "license_sha256": "a05138e3a085ff60a44881eedfa58dccb03ecc1d7b1f6ae888418e8c2fec4b8d",
+    "headers_root": "deps/ort-dml/dml/include",
+    "headers": [
+     {
+      "path": "deps/ort-dml/dml/include/DirectML.h",
+      "sha256": "3daeed73aa64905c07b6f5394c7b45eabf0ac17bbca54b1584c871e03e4f54ad",
+      "bytes": 79871
+     },
+     {
+      "path": "deps/ort-dml/dml/include/DirectMLConfig.h",
+      "sha256": "2363f2f6cf6b4a8fbebd266d295e09ba43d6d4722c981afe7454917d1e927d7a",
+      "bytes": 224
+     }
+    ]
+   },
+   {
+    "package": "Microsoft.ML.OnnxRuntime.DirectML",
+    "version": "1.24.4",
+    "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+    "package_sha256": "57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681",
+    "package_bytes": 12458649,
+    "license_file": "deps/ort-dml/ort/LICENSE.txt",
+    "license_sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+    "third_party_notices_file": "deps/ort-dml/ort/ThirdPartyNotices.txt",
+    "third_party_notices_sha256": "fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866",
+    "headers_root": "deps/ort-dml/ort/build/native/include",
+    "headers": [
+     {
+      "path": "deps/ort-dml/ort/build/native/include/cpu_provider_factory.h",
+      "sha256": "e2f658eeace78d79a8df82f233dcdeea135db498a77766156054bfc0d1d06c21",
+      "bytes": 416
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/dml_provider_factory.h",
+      "sha256": "e0bf35c3a45df1e41aa3659d8502ca525a669134c0f537a549ff555ae8c12261",
+      "bytes": 6864
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_c_api.h",
+      "sha256": "7f03541b0233c53b8c91855910c9382c4fb4a26b8fe099965c7c3cad1af2ced6",
+      "bytes": 382197
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_cxx_api.h",
+      "sha256": "e87667c6b012dbc558d30f9ba20c0c45409115250cf464d239289ffdaad64af2",
+      "bytes": 160295
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_cxx_inline.h",
+      "sha256": "4384055d20a0f329e5201c26a3b8cc39961c19aa0816bbe7062de21919261696",
+      "bytes": 148288
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_env_config_keys.h",
+      "sha256": "e56d37fd1e6497e9c8e8e5bd81732cd5414b4dc0867f3e8badb60101502d0435",
+      "bytes": 1339
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_ep_c_api.h",
+      "sha256": "7de0ebae527f18b39fbeb3129d5781a995e76f685842c2e16aa0468230e6368b",
+      "bytes": 104606
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_ep_device_ep_metadata_keys.h",
+      "sha256": "1c38be37547202840fa73207b3e572bbb1d40ce676523ff8ae04254226c75f27",
+      "bytes": 1488
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_float16.h",
+      "sha256": "9b45e1bc0fe19d9d53f272b168f5cab616e26eb00136c3a1b78f394c9b1b6757",
+      "bytes": 18528
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_lite_custom_op.h",
+      "sha256": "dc8c07b23fa4f3de619f23e793ea965be922d52add62409866ce7aef03acec01",
+      "bytes": 62353
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_run_options_config_keys.h",
+      "sha256": "38cfec5817e67990f242bbf7177db730a4d60f5ed256b4832f02ac38c3fd6d06",
+      "bytes": 3006
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/onnxruntime_session_options_config_keys.h",
+      "sha256": "c8f53bc7723293fee23fcb606e6a2199d1588abcebd539a50e690d4607e00af5",
+      "bytes": 28194
+     },
+     {
+      "path": "deps/ort-dml/ort/build/native/include/provider_options.h",
+      "sha256": "74f8accd5b30fbfe8abb24ca279e634657b446bf5b9be520badaaebcea63cade",
+      "bytes": 498
+     }
+    ]
+   }
+  ]
+ }
 }

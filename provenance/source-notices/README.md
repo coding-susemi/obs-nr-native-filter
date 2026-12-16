@@ -84,6 +84,23 @@ hashes remain in source-lock.json. CREDITS.md now also records OBS additions.
   is intentionally NOT required because valid community builds are unsigned. The Intel
   companion pair still requires the strict Intel signature and pinned hashes above.
 
+## Veyra 2.2.5 port notices (GPL-3.0-only, Section 7, DirectML, ONNX Runtime, NIS)
+
+- [Veyra-2.2.5-NOTICE.md](Veyra-2.2.5-NOTICE.md): verbatim `V/NOTICE.md` and the
+  relevant sections of `V/THIRD_PARTY_NOTICES.md` (GPL-3.0-only Section 7 SDK linking
+  permissions, PushFPS, RIFE/DirectML/ONNX Runtime, NIS, RTX 30 Broadcast FrameGen).
+- [NIS-MIT.txt](NIS-MIT.txt): exact copy of `V/third_party/nis/licence.txt`
+  (NVIDIA Image Scaling SDK, MIT, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES).
+- [DirectML-License.txt](DirectML-License.txt): copy of `LICENSE.txt` from the official
+  NuGet package `Microsoft.AI.DirectML` 1.15.4.
+- [RTX30-Broadcast-FrameGen-MIT.txt](RTX30-Broadcast-FrameGen-MIT.txt): exact copy of
+  `V/licenses/RTX30-Broadcast-FrameGen-MIT.txt` (MIT, Copyright (c) 2026).
+
+Build-time DirectML 1.15.4 and ONNX Runtime 1.24.4 headers are provisioned under the
+ignored `deps/ort-dml/` cache (`OBS_ORT_DML_ROOT`); no NuGet package or runtime binary is
+committed or bundled by this repository. Per-file hashes for the Veyra 2.2.5 notices and
+the cached headers are recorded in `provenance/source-lock.json`.
+
 See [CREDITS.md](CREDITS.md) for the attribution chain. These notices do not
 imply that the ZIP contains any third-party model or addon. The only third-party
 runtime in the full 0.3.0 ZIP is the owner-selected, hash-pinned nvngx_dlssnr.dll

@@ -6,6 +6,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -48,6 +49,85 @@ struct StabilizeSettings {
     }
     bool active() const { return temporalStrength > 0.0f || holdStrength > 0.0f; }
     bool operator==(const StabilizeSettings&) const = default;
+};
+// Veyra 2.2.5 port (Wave 2): NR fine-tune, temporal tier/hold, and preview reuse contracts.
+// Values and ranges mirror V/include/veyra/engine/NrFineTuneSettings.h and
+// EnhancementSettings.h; GPU wiring lands in Todos 8 and 13.
+inline constexpr std::size_t kNrFineTuneConstantOffset = 42;
+inline constexpr std::size_t kNrFineTuneConstantCount = 14;
+inline constexpr std::size_t kNrResidualConstantCount = kNrFineTuneConstantOffset + kNrFineTuneConstantCount;
+enum class NrTemporalTier : uint8_t { Static, Flow, FlowPlus, LowFrequency };
+inline constexpr bool valid_nr_temporal_tier(NrTemporalTier tier) noexcept
+{
+    switch (tier) {
+    case NrTemporalTier::Static: case NrTemporalTier::Flow:
+    case NrTemporalTier::FlowPlus: case NrTemporalTier::LowFrequency: return true;
+    }
+    return false;
+}
+enum class NrReuseMode : uint8_t { Off, Auto, Half, Third, Quarter };
+inline constexpr bool valid_nr_reuse_mode(NrReuseMode mode) noexcept
+{
+    switch (mode) {
+    case NrReuseMode::Off: case NrReuseMode::Auto: case NrReuseMode::Half:
+    case NrReuseMode::Third: case NrReuseMode::Quarter: return true;
+    }
+    return false;
+}
+struct NrFineTuneSettings {
+    bool enabled = false;
+    float maxBrighten = 0.0f, maxDarken = 0.0f; // Stops, zero disables that limit.
+    float hue = 1.0f, maxChroma = 0.0f; // Chroma excursion in units of diffuse white.
+    float shadows = 1.0f, midtones = 1.0f, highlights = 1.0f;
+    float tone = 1.0f, texture = 1.0f, clarity = 1.0f;
+    float radius = 2.0f; // Broad sampling radius is twice this value in NR working pixels.
+    float darkHalo = 0.0f, brightHalo = 0.0f;
+    bool operator==(const NrFineTuneSettings&) const = default;
+    bool valid() const noexcept
+    {
+        const auto in_range = [](float value, float lower, float upper) {
+            return std::isfinite(value) && value >= lower && value <= upper;
+        };
+        for (float value : {maxBrighten, maxDarken, hue, shadows, midtones, highlights, tone, texture, clarity})
+            if (!in_range(value, 0.0f, 4.0f)) return false;
+        return in_range(maxChroma, 0.0f, 2.0f) && in_range(radius, 1.0f, 4.0f) &&
+               in_range(darkHalo, 0.0f, 1.0f) && in_range(brightHalo, 0.0f, 1.0f);
+    }
+    bool active() const noexcept
+    {
+        return enabled && (maxBrighten != 0.0f || maxDarken != 0.0f || hue != 1.0f || maxChroma != 0.0f ||
+                           shadows != 1.0f || midtones != 1.0f || highlights != 1.0f || tone != 1.0f ||
+                           texture != 1.0f || clarity != 1.0f || darkHalo != 0.0f || brightHalo != 0.0f);
+    }
+    std::array<float, kNrFineTuneConstantCount> constants() const noexcept
+    {
+        return {active() ? 1.0f : 0.0f, maxBrighten, maxDarken, hue, maxChroma, shadows, midtones,
+                highlights, tone, texture, clarity, radius, darkHalo, brightHalo};
+    }
+};
+inline constexpr float kNrHoldDarkFloor = 0.05f;
+struct NrHoldSettings {
+    float strength = 0.0f;  // 0..1 (0 disables output hold)
+    float tolerance = 0.02f; // 0.005..0.10 relative luma tolerance
+    bool operator==(const NrHoldSettings&) const = default;
+    bool valid() const noexcept
+    {
+        return std::isfinite(strength) && strength >= 0.0f && strength <= 1.0f &&
+               std::isfinite(tolerance) && tolerance >= 0.005f && tolerance <= 0.10f;
+    }
+    bool active() const noexcept { return strength > 0.0f; }
+};
+struct NrTemporalSettings {
+    NrTemporalTier tier = NrTemporalTier::Flow;
+    float strength = 0.0f; // 0..1 (0 disables motion-reprojected residual accumulation)
+    NrHoldSettings hold{};
+    bool operator==(const NrTemporalSettings&) const = default;
+    bool valid() const noexcept
+    {
+        return valid_nr_temporal_tier(tier) && std::isfinite(strength) &&
+               strength >= 0.0f && strength <= 1.0f && hold.valid();
+    }
+    bool active() const noexcept { return strength > 0.0f || hold.active(); }
 };
 struct Settings {
     const SettingsRevision revision;
