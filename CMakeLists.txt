@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28...3.30)
-project(obs-nr-filter VERSION 0.3.8 LANGUAGES C CXX)
+project(obs-nr-filter VERSION 0.4.0 LANGUAGES C CXX)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # D2: the closure gate reads CodeView/COFF sections of every object, so whole-program
 # optimization (/GL IL objects) and /LTCG are forbidden in every configuration, for both
@@ -300,7 +300,7 @@ add_custom_target(package
     -File "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/make-release.ps1"
     -BuildDir "${CMAKE_CURRENT_BINARY_DIR}" -OutDir "${CMAKE_CURRENT_BINARY_DIR}/package"
     -Version "${PROJECT_VERSION}" -Configuration "$<CONFIG>"
-  DEPENDS obs-nr-filter
+  DEPENDS obs-nr-filter obs-nr-fg-presenter
   VERBATIM)
 
 # UG04 H05/H06: CPU-only seams for the readback owner-retention decision and the model

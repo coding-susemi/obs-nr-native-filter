@@ -462,9 +462,13 @@ function Test-ReleasePackaging {
     Assert-ReleaseArtifacts @($plugin, $runtime) $plugin $runtime 'bundled fixture'
     foreach ($bad in @('files/bin/64bit/other.dll', 'files/models/model.onnx', 'files/model.7z', 'files/model.lib',
             'files/bin/64bit/xess-fg/libxess_fg.dll', 'files/bin/64bit/xess-fg/libxell.dll',
+            'files/bin/64bit/vfg-dml/DirectML.dll', 'files/bin/64bit/vfg-dml/onnxruntime.dll',
+            'files/bin/64bit/vfg-dml/onnxruntime_providers_shared.dll', 'files/bin/64bit/vfg-dml/nvVFXVideoFrameGeneration.dll',
+            'files/bin/64bit/vsr/nvngx_vsr.dll', 'files/bin/64bit/nvinfer_10.dll', 'files/bin/64bit/cudart64_12.dll',
             'files/bin/64bit/MFGUnlocker.dll', 'files/bin/64bit/pushflow/onnxruntime.dll',
             'files/pushfps-ab-guide.md',
-            'obs-nr-native-filter-0.3.0-zero-windows-x64/files/bin/64bit/xess-fg/libxess_fg.dll')) {
+            'obs-nr-native-filter-0.4.0-windows-x64/files/bin/64bit/xess-fg/libxess_fg.dll',
+            'obs-nr-native-filter-0.4.0-windows-x64/files/bin/64bit/vfg-dml/DirectML.dll')) {
         $message = $null
         try { Assert-ReleaseArtifacts @($plugin, $bad) $plugin '' 'fixture' } catch { $message = $_.Exception.Message }
         if ($message -notmatch 'forbidden release artifact') { throw "release allowlist must reject $bad (got '$message')" }
@@ -490,7 +494,17 @@ function Test-ReleasePackaging {
     function New-FakeBuild([string]$buildDir) {
         Put (Join-Path $buildDir 'Release\obs-nr-filter.dll') 'fixture-plugin'
         Put (Join-Path $buildDir 'Release\obs-nr-fg-presenter.exe') 'fixture-presenter'
-        foreach ($shader in 'nr_codec.dxil', 'nr_color.dxil', 'nr_stabilize.dxil', 'nr_cas.dxil', 'nr_guides.cso', 'nr_interop_vertex.cso', 'nr_interop_pixel.cso', 'nr_obs_analysis.cso') {
+        $shaders = @(
+            'nr_codec.dxil', 'nr_color.dxil', 'nr_stabilize.dxil', 'nr_cas.dxil',
+            'nr_guides.cso', 'nr_interop_vertex.cso', 'nr_interop_pixel.cso', 'nr_obs_analysis.cso',
+            'NrResidualComposite.dxil', 'ParityEncode.dxil', 'ParityDecode.dxil',
+            'NrDownsampleEncode.dxil', 'NrDownsampleEncode2x.dxil', 'NrTemporal.dxil',
+            'NrTemporalReduce.dxil', 'NrHold.dxil', 'NrReuseCompose.dxil', 'NrReuseWarp.dxil',
+            'NisSdr.dxil', 'NisSdrFp16.dxil', 'NisHdr.dxil', 'NisHdrFp16.dxil',
+            'ScaleBlit.dxil', 'SmartSrProbeReduce.dxil', 'SmartSrProbeResidual.dxil',
+            'SmartSrReduce.dxil', 'HdrVideoSrRestore.dxil', 'Lanczos2Reduce.dxil'
+        )
+        foreach ($shader in $shaders) {
             Put (Join-Path $buildDir $shader) "fixture-$shader"
         }
     }
@@ -511,8 +525,8 @@ function Test-ReleasePackaging {
     $zeroBuild = Join-Path $zeroRoot 'build'
     $zeroOut = Join-Path $zeroRoot 'out'
     New-FakeBuild $zeroBuild
-    Invoke-MakeRelease @('-BuildDir', $zeroBuild, '-OutDir', $zeroOut, '-Version', '0.3.0-zero', '-NoBundleNrDll')
-    $zeroName = 'obs-nr-native-filter-0.3.0-zero-windows-x64'
+    Invoke-MakeRelease @('-BuildDir', $zeroBuild, '-OutDir', $zeroOut, '-Version', '0.4.0', '-NoBundleNrDll')
+    $zeroName = 'obs-nr-native-filter-0.4.0-windows-x64'
     $zeroZip = Join-Path $zeroOut "$zeroName.zip"
     Assert-Equal (Test-Path -LiteralPath $zeroZip) $true 'zero-runtime zip must exist'
     $zeroSums = [IO.File]::ReadAllText((Join-Path $zeroOut 'SHA256SUMS.txt'))
@@ -521,18 +535,30 @@ function Test-ReleasePackaging {
     $archive = [IO.Compression.ZipFile]::OpenRead($zeroZip)
     try { $names = @($archive.Entries.FullName) } finally { $archive.Dispose() }
     if (@($names | Where-Object { $_ -match 'nvngx_dlssnr\.dll$' }).Count) { throw 'zero-runtime zip must not contain nvngx_dlssnr.dll' }
-    foreach ($forbidden in 'libxess_fg\.dll$', 'libxell\.dll$', 'MFGUnlocker\.dll$') {
+    foreach ($forbidden in 'libxess_fg\.dll$', 'libxell\.dll$', 'MFGUnlocker\.dll$',
+            'DirectML\.dll$', 'onnxruntime\.dll$', 'onnxruntime_providers_shared\.dll$',
+            'nvVFXVideoFrameGeneration\.dll$', 'nvngx_vsr\.dll$', 'nvinfer_10\.dll$', 'cudart64_12\.dll$') {
         if (@($names | Where-Object { $_ -match $forbidden }).Count) { throw "zero-runtime zip must not contain $forbidden" }
     }
     Assert-Equal @($names | Where-Object { $_ -match 'pushfps-ab-guide\.md$' }).Count 0 'zero-runtime zip must not ship the removed PushFlow guide'
     Assert-Equal @($names | Where-Object { $_ -match '(?:^|/)pushflow/' }).Count 0 'zero-runtime zip must not ship PushFlow files'
-    Assert-Equal @($names | Where-Object { $_ -match '/notices/Intel-XeSS-License\.txt$' }).Count 1 'zero-runtime zip must ship the Intel XeSS notice'
-    Assert-Equal @($names | Where-Object { $_ -match '/notices/MFG-Unlocker-MIT\.txt$' }).Count 1 'zero-runtime zip must ship the MFGUnlocker MIT notice'
+    foreach ($notice in 'Intel-XeSS-License\.txt', 'MFG-Unlocker-MIT\.txt', 'RTX30-Broadcast-FrameGen-MIT\.txt',
+            'DirectML-License\.txt', 'ONNXRuntime-MIT\.txt', 'GPL-3\.0-NOTICE\.txt', 'Veyra-2\.2\.5-NOTICE\.md', 'NIS-MIT\.txt') {
+        Assert-Equal @($names | Where-Object { $_ -match "/notices/$notice$" }).Count 1 "zero-runtime zip must ship notices/$notice"
+    }
     $zeroExtract = Join-Path $zeroRoot 'extracted'
     [IO.Compression.ZipFile]::ExtractToDirectory($zeroZip, $zeroExtract)
     $zeroPkg = Join-Path $zeroExtract $zeroName
     Assert-Equal (Test-Path -LiteralPath (Join-Path $zeroPkg 'notices\Intel-XeSS-License.txt')) $true 'extracted package must ship the Intel XeSS notice'
     Assert-Equal (Test-Path -LiteralPath (Join-Path $zeroPkg 'notices\MFG-Unlocker-MIT.txt')) $true 'extracted package must ship the MFGUnlocker MIT notice'
+    $zipMitPath = Join-Path $zeroPkg 'notices\RTX30-Broadcast-FrameGen-MIT.txt'
+    Assert-Equal (Test-Path -LiteralPath $zipMitPath) $true 'extracted package must ship RTX30-Broadcast-FrameGen-MIT.txt'
+    $repoMitPath = (Resolve-Path (Join-Path $PSScriptRoot '..\..\provenance\source-notices\RTX30-Broadcast-FrameGen-MIT.txt')).Path
+    Assert-Equal (Get-Sha $zipMitPath) (Get-Sha $repoMitPath) 'RTX30-Broadcast-FrameGen-MIT.txt must match repo provenance byte-for-byte'
+    $veyraMitPath = 'C:\Users\USER\tools\veyra-2.2.5-src\Veyra-2.2.5-source\licenses\RTX30-Broadcast-FrameGen-MIT.txt'
+    if (Test-Path -LiteralPath $veyraMitPath -PathType Leaf) {
+        Assert-Equal (Get-Sha $zipMitPath) (Get-Sha $veyraMitPath) 'RTX30-Broadcast-FrameGen-MIT.txt must match Veyra reference byte-for-byte'
+    }
     $zeroObs = Join-Path $zeroRoot 'obs'
     Put (Join-Path $zeroObs 'bin\64bit\obs64.exe') 'fixture-obs'
     $zeroState = Join-Path $zeroRoot 'state'
@@ -621,12 +647,221 @@ function Test-ReleasePackaging {
     Write-Host "PASS bundled ZIP generation, hash install, and uninstall ($realNrSha)"
 }
 
+function Test-DmlAndVsrRuntime {
+    $droot = Join-Path $root 'dml-vsr-runtime'
+    $obs = Join-Path $droot 'obs'
+    $StateDir = Join-Path $droot 'state'
+    $Payload = Join-Path $droot 'payload'
+    $stage = Join-Path $droot 'stage'
+    New-Item -ItemType Directory -Force -Path $Payload, $stage | Out-Null
+    Put (Join-Path $obs 'bin\64bit\obs64.exe') 'mock-obs'
+    $manifest = [ordered]@{}
+    Put (Join-Path $Payload $rel) 'fixture-plugin'
+    $manifest[$rel] = Get-Sha (Join-Path $Payload $rel)
+
+    $dmlSpec = Get-DmlSpec
+    $vsrSpec = Get-VsrSpec
+    $whlSha = '5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6fc'
+
+    Assert-Equal (Get-DmlPaths).Count 4 'DML receipt allowlist must cover exactly DirectML, ORT, ORT shared, and standalone nvVFXVideoFrameGeneration'
+    foreach ($allowed in (Get-DmlPaths) + (Get-VsrPaths)) { Assert-ReceiptFile $allowed '' }
+    foreach ($badCuda in 'bin\64bit\vfg-dml\cudart64_12.dll', 'bin\64bit\vfg-dml\NVVideoEffects.dll', 'bin\64bit\vfg-dml\NVCVImage.dll', 'bin\64bit\vfg-dml\nvngxruntime.dll') {
+        Assert-Rejected { Assert-ReceiptFile $badCuda '' } 'Invalid installer receipt path'
+    }
+
+    # Build fixture DirectML 1.15.4 nupkg, ORT 1.24.4 nupkg, and NVIDIA VFX wheel containing CUDA DLLs alongside model DLL.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    function New-FixtureZip([string]$File, [hashtable]$Members) {
+        $archive = [IO.Compression.ZipFile]::Open($File, 'Create')
+        try {
+            foreach ($member in $Members.Keys) {
+                $writer = [IO.StreamWriter]::new($archive.CreateEntry($member).Open())
+                try { $writer.Write([string]$Members[$member]) } finally { $writer.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+    }
+    $dmlPkg = Join-Path $droot 'microsoft.ai.directml.1.15.4.nupkg'
+    $ortPkg = Join-Path $droot 'microsoft.ml.onnxruntime.directml.1.24.4.nupkg'
+    $vfxWhl = Join-Path $droot 'nvidia_vfx-0.2.0.0-cp311-cp311-win_amd64.whl'
+    $vsrSrc = Join-Path $droot 'nvngx_vsr.dll'
+    New-FixtureZip $dmlPkg @{ 'bin/x64-win/DirectML.dll' = 'fixture-dml-1.15.4' }
+    New-FixtureZip $ortPkg @{
+        'runtimes/win-x64/native/onnxruntime.dll' = 'fixture-ort-1.24.4'
+        'runtimes/win-x64/native/onnxruntime_providers_shared.dll' = 'fixture-ort-shared-1.24.4'
+    }
+    New-FixtureZip $vfxWhl @{
+        'nvvfx/libs/nvVFXVideoFrameGeneration.dll' = 'fixture-vfg-model-only'
+        'nvvfx/libs/cudart64_12.dll' = 'fixture-cuda-do-not-extract'
+        'nvvfx/libs/NVVideoEffects.dll' = 'fixture-cuda-do-not-extract'
+        'nvvfx/libs/NVCVImage.dll' = 'fixture-cuda-do-not-extract'
+        'nvvfx/libs/nvngxruntime.dll' = 'fixture-cuda-do-not-extract'
+    }
+    Put $vsrSrc 'fixture-vsr-1.8.3.0'
+
+    $realSha = ${function:Get-Sha}
+    $script:mockVendors = @('10DE')
+    function Get-GpuAdapterVendors { return $script:mockVendors }
+    function Test-MicrosoftSigned([string]$Path) { return $true }
+    function Test-NvidiaSigned([string]$Path) { return $true }
+    function Get-Sha([string]$Path) {
+        $full = Get-FullPath $Path
+        if ($full -eq (Get-FullPath $dmlPkg)) { return $dmlSpec.DmlSha }
+        if ($full -eq (Get-FullPath $ortPkg)) { return $dmlSpec.OrtSha }
+        if ($full -eq (Get-FullPath $vfxWhl)) { return $whlSha }
+        $text = ''
+        try { $text = [IO.File]::ReadAllText($full) } catch { return (& $realSha $Path) }
+        switch -CaseSensitive ($text) {
+            'fixture-dml-1.15.4'        { return $dmlSpec.MicrosoftDlls['DirectML.dll'] }
+            'fixture-ort-1.24.4'        { return $dmlSpec.MicrosoftDlls['onnxruntime.dll'] }
+            'fixture-ort-shared-1.24.4' { return $dmlSpec.MicrosoftDlls['onnxruntime_providers_shared.dll'] }
+            'fixture-vfg-model-only'    { return $dmlSpec.ModelSha }
+            'fixture-vsr-1.8.3.0'       { return $vsrSpec.Sha }
+            default { return (& $realSha $Path) }
+        }
+    }
+
+    # Absent and unsupported (Intel-only) adapter rejection
+    $DmlSourceDir = ''; $VfgDmlSourceDir = ''; $VfgModelFile = ''; $VfgWhlPath = $vfxWhl
+    $DmlNupkgPath = $dmlPkg; $OrtNupkgPath = $ortPkg; $InstallDml = $false; $VsrRuntime = $vsrSrc
+    $Yes = $true; $SkipOptional = $true; $RuntimeDecided = $false; $DownloadOptional = $false
+    $script:mockVendors = @()
+    Assert-Rejected { Resolve-DmlRuntime $obs $stage } 'VFG DirectML requires a supported NVIDIA or AMD GPU adapter'
+    Assert-Rejected { Resolve-VsrRuntime $obs } 'NVIDIA VSR requires an NVIDIA GPU adapter'
+    $script:mockVendors = @('8086')
+    Assert-Rejected { Resolve-DmlRuntime $obs $stage } 'VFG DirectML requires a supported NVIDIA or AMD GPU adapter'
+    Assert-Rejected { Resolve-VsrRuntime $obs } 'NVIDIA VSR requires an NVIDIA GPU adapter'
+    $script:mockVendors = @('1002')
+    $amdDml = Resolve-DmlRuntime $obs $stage
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $amdDml 'DirectML.dll')) $true 'AMD adapter admitted for DML'
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $amdDml 'cudart64_12.dll')) $false 'CUDA DLL must never be extracted into vfg-dml'
+    Assert-Rejected { Resolve-VsrRuntime $obs } 'NVIDIA VSR requires an NVIDIA GPU adapter'
+    Write-Host 'PASS absent/Intel adapter rejected for DML+VSR and AMD admitted for DML without CUDA DLLs'
+
+    # Full NVIDIA DML (NuGet + standalone model from wheel) + VSR install, reinstall, and clean uninstall
+    $script:mockVendors = @('10DE')
+    $dmlStage = Resolve-DmlRuntime $obs $stage
+    $vsrResolved = Resolve-VsrRuntime $obs
+    Assert-Equal (Get-FullPath $vsrResolved) (Get-FullPath $vsrSrc) 'VSR resolved cleanly'
+    foreach ($cudaDll in 'cudart64_12.dll', 'NVVideoEffects.dll', 'NVCVImage.dll', 'nvngxruntime.dll') {
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $dmlStage $cudaDll)) $false "Standalone wheel extract must omit $cudaDll"
+    }
+    $foreignVsr = Join-Path $obs $vsrSpec.Rel
+    Put $foreignVsr 'foreign-vsr'
+    Install-Files $obs '' '' '' $manifest '' $dmlStage $vsrResolved
+    foreach ($relDml in Get-DmlPaths) {
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $obs $relDml)) $true "Installed $relDml"
+    }
+    Assert-Equal (Get-Sha $foreignVsr) $vsrSpec.Sha 'Installed VSR matches pinned SHA-256'
+    # Reinstall (idempotent) + uninstall
+    Install-Files $obs '' '' '' $manifest '' $dmlStage $vsrResolved
+    Remove-Files $obs $manifest (Read-State)
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $obs $dmlSpec.DirRel)) $false 'Uninstall removes empty vfg-dml dir'
+    Assert-Equal ([IO.File]::ReadAllText($foreignVsr)) 'foreign-vsr' 'Uninstall restores pre-existing foreign VSR'
+
+    # Clean OBS VSR + offline -DmlSourceDir install and full directory cleanup on uninstall
+    $cleanObs = Join-Path $droot 'clean-obs'
+    Put (Join-Path $cleanObs 'bin\64bit\obs64.exe') 'mock-obs'
+    $DmlSourceDir = $dmlStage; $VfgDmlSourceDir = ''; $DmlNupkgPath = ''; $OrtNupkgPath = ''; $VfgWhlPath = ''
+    $offlineStage = Resolve-DmlRuntime $cleanObs $stage
+    Install-Files $cleanObs '' '' '' $manifest '' $offlineStage $vsrResolved
+    Remove-Files $cleanObs $manifest (Read-State)
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $cleanObs $dmlSpec.DirRel)) $false 'Clean uninstall removes vfg-dml'
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $cleanObs $vsrSpec.DirRel)) $false 'Clean uninstall removes vsr'
+    $DmlSourceDir = ''; $VsrRuntime = ''
+
+    # Reparse-point refusal on vfg-dml and vsr (Install-Files + legacy Remove-Files destination & backup junctions)
+    $jObs = Join-Path $droot 'junction-dml-obs'
+    Put (Join-Path $jObs 'bin\64bit\obs64.exe') 'mock-obs'
+    $jTarget = Join-Path $droot 'foreign-dml-target'
+    New-Item -ItemType Directory -Force -Path $jTarget | Out-Null
+    Put (Join-Path $jTarget 'sentinel.txt') 'FOREIGN_DML_KEEP'
+    $dmlJunction = Join-Path $jObs $dmlSpec.DirRel
+    New-Item -ItemType Junction -Path $dmlJunction -Target $jTarget | Out-Null
+    Assert-Rejected { Install-Files $jObs '' '' '' $manifest '' $dmlStage '' } 'DirectML runtime path must not contain a reparse point'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $jTarget 'sentinel.txt'))) 'FOREIGN_DML_KEEP' 'Junction refusal preserves target'
+    [IO.Directory]::Delete($dmlJunction)
+
+    $jVsrTarget = Join-Path $droot 'foreign-vsr-target'
+    New-Item -ItemType Directory -Force -Path $jVsrTarget | Out-Null
+    Put (Join-Path $jVsrTarget 'sentinel.txt') 'FOREIGN_VSR_KEEP'
+    $vsrJunction = Join-Path $jObs $vsrSpec.DirRel
+    New-Item -ItemType Junction -Path $vsrJunction -Target $jVsrTarget | Out-Null
+    Assert-Rejected { Install-Files $jObs '' '' '' $manifest '' '' $vsrResolved } 'VSR runtime path must not contain a reparse point'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $jVsrTarget 'sentinel.txt'))) 'FOREIGN_VSR_KEEP' 'VSR junction refusal preserves target'
+    [IO.Directory]::Delete($vsrJunction)
+
+    # Legacy receipt Remove-Files must refuse DML, VSR, and package destination & backup junctions before any delete/restore
+    $savedStateDir = $StateDir
+    $createdJunctions = @()
+    try {
+        $legacyCases = @(
+            @{ name = 'legacy-dml-dest'; rel = "$($dmlSpec.DirRel)\DirectML.dll"; junctionRel = $dmlSpec.DirRel; isBackup = $false; expected = 'DirectML runtime path must not contain a reparse point' },
+            @{ name = 'legacy-dml-backup'; rel = "$($dmlSpec.DirRel)\DirectML.dll"; junctionRel = $dmlSpec.DirRel; isBackup = $true; expected = 'DirectML runtime path must not contain a reparse point' },
+            @{ name = 'legacy-vsr-dest'; rel = $vsrSpec.Rel; junctionRel = $vsrSpec.DirRel; isBackup = $false; expected = 'VSR runtime path must not contain a reparse point' },
+            @{ name = 'legacy-vsr-backup'; rel = $vsrSpec.Rel; junctionRel = $vsrSpec.DirRel; isBackup = $true; expected = 'VSR runtime path must not contain a reparse point' },
+            @{ name = 'legacy-pkg-dest'; rel = 'obs-plugins\64bit\obs-nr-filter.dll'; junctionRel = 'obs-plugins\64bit'; isBackup = $false; expected = 'Installer path must not contain a reparse point' },
+            @{ name = 'legacy-pkg-backup'; rel = 'obs-plugins\64bit\obs-nr-filter.dll'; junctionRel = 'obs-plugins\64bit'; isBackup = $true; expected = 'Installer path must not contain a reparse point' }
+        )
+        foreach ($case in $legacyCases) {
+            $cRoot = Join-Path $droot $case.name
+            $cObs = Join-Path $cRoot 'obs'
+            $cState = Join-Path $cRoot 'state'
+            $cForeign = Join-Path $cRoot 'foreign'
+            Put (Join-Path $cObs 'bin\64bit\obs64.exe') 'mock-obs'
+            Put (Join-Path $cForeign 'sentinel.txt') ('KEEP_' + $case.name)
+            $cBackupDir = Join-Path $cState 'backup-20261120-010100'
+            $leaf = Split-Path -Leaf $case.rel
+            $pkgPath = Join-Path $cObs 'obs-plugins\64bit\obs-nr-filter.dll'
+            if ($case.name -notin @('legacy-pkg-dest', 'legacy-pkg-backup')) { Put $pkgPath 'dml-test-payload' }
+            Put (Join-Path $cState 'install-state.json') '{}'
+            if ($case.isBackup) {
+                $jPath = Join-Path $cBackupDir $case.junctionRel
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $jPath) | Out-Null
+                Put (Join-Path $cForeign $leaf) 'FOREIGN_BACKUP'
+                New-Item -ItemType Junction -Path $jPath -Target $cForeign | Out-Null
+                $createdJunctions += $jPath
+            } else {
+                $jPath = Join-Path $cObs $case.junctionRel
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $jPath) | Out-Null
+                New-Item -ItemType Junction -Path $jPath -Target $cForeign | Out-Null
+                $createdJunctions += $jPath
+                Put (Join-Path $cBackupDir $case.rel) 'BACKUP_BYTES'
+            }
+            $StateDir = $cState
+            $legacyReceipt = [pscustomobject]@{
+                obsDir    = $cObs
+                files     = @('obs-plugins\64bit\obs-nr-filter.dll')
+                backedUp  = @($case.rel)
+                backupDir = $cBackupDir
+            }
+            Assert-Rejected { Remove-Files $cObs $manifest $legacyReceipt } $case.expected
+            if ($case.isBackup) {
+                Assert-Equal (Test-Path -LiteralPath (Join-Path $cObs $case.rel)) $false "$($case.name) must not restore through backup junction"
+            } else {
+                Assert-Equal (Test-Path -LiteralPath (Join-Path $cForeign $leaf)) $false "$($case.name) must not restore into destination junction"
+            }
+            if ($case.name -notin @('legacy-pkg-dest', 'legacy-pkg-backup')) {
+                Assert-Equal ([IO.File]::ReadAllText($pkgPath)) 'dml-test-payload' "$($case.name) refusal must not delete payload"
+            }
+            Assert-Equal (Test-Path -LiteralPath (Join-Path $cState 'install-state.json')) $true "$($case.name) refusal must preserve install-state.json"
+            Assert-Equal ([IO.File]::ReadAllText((Join-Path $cForeign 'sentinel.txt'))) ('KEEP_' + $case.name) "$($case.name) must preserve foreign sentinel"
+        }
+    } finally {
+        $StateDir = $savedStateDir
+        foreach ($j in $createdJunctions) {
+            if (Test-Path -LiteralPath $j) { [IO.Directory]::Delete($j) }
+        }
+    }
+    Write-Host 'PASS DML (DirectML 1.15.4 + ORT 1.24.4 + standalone VFG model) + VSR install/reinstall/uninstall & current/legacy reparse guard'
+}
+
 try {
     Test-NrRuntimeAdmission
     Test-BundledNrRuntime
     Test-LegacyPushFlowReceipt
     Test-XeFgRuntime
     Test-XeFgElevation
+    Test-DmlAndVsrRuntime
     Test-ReleasePackaging
     $target = Join-Path $dir $rel
     $src = Join-Path $Payload $rel
@@ -770,6 +1005,26 @@ try {
     if ($partialResult -notmatch 'nr_cas\.dxil') { throw "installer must identify the missing shader: $partialResult" }
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $realObs $rel))) 'entry-foreign' 'incomplete manifest must not write the OBS plugin'
     [IO.File]::WriteAllLines($manifestFile, $complete)
+
+    # Negative: tampered SHA-256 on a Wave 2-4 shader must be rejected non-zero without touching mock OBS
+    $tamperedTarget = Join-Path $packagePayload 'bin\64bit\NisSdr.dxil'
+    $origNis = [IO.File]::ReadAllText($tamperedTarget)
+    [IO.File]::WriteAllText($tamperedTarget, 'TAMPERED_SHADER_BYTES')
+    $tamperResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional | Out-String
+    Assert-Equal $LASTEXITCODE 1 'installer must reject tampered shader SHA-256'
+    if ($tamperResult -notmatch 'NisSdr\.dxil') { throw "installer must identify tampered shader: $tamperResult" }
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $realObs $rel))) 'entry-foreign' 'tampered shader must not write OBS plugin'
+    [IO.File]::WriteAllText($tamperedTarget, $origNis)
+
+    # Negative: unregistered shader dropped into payload/bin/64bit must be rejected non-zero
+    $rogueShader = Join-Path $packagePayload 'bin\64bit\RogueUnregistered.dxil'
+    Put $rogueShader 'rogue-bytes'
+    $rogueResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $packageScript -ObsDir $realObs -StateDir $realState -Lang en -Yes -NoPause -SkipOptional | Out-String
+    Remove-Item -LiteralPath $rogueShader -Force
+    Assert-Equal $LASTEXITCODE 1 'installer must reject unregistered shader in payload dir'
+    if ($rogueResult -notmatch 'RogueUnregistered\.dxil') { throw "installer must identify unregistered shader: $rogueResult" }
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $realObs $rel))) 'entry-foreign' 'unregistered shader must not write OBS plugin'
+    Write-Host 'PASS tampered shader SHA-256 and unregistered shader rejected with mock OBS untouched'
     $badRuntimeFile = Join-Path $root 'bad-runtime.dll'
     Put $badRuntimeFile 'truncated-or-arbitrary-runtime'
     $realRuntimeTarget = Join-Path $realObs $RuntimeRel

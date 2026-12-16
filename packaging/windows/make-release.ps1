@@ -7,7 +7,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
     [string]$OutDir = '',
-    [string]$Version = '0.3.8',
+    [string]$Version = '0.4.0',
     [string]$Configuration = 'Release',
     [string]$BundleNrDll = '',
     [switch]$NoBundleNrDll
@@ -64,7 +64,13 @@ function Find-VeyraNrRuntime {
 function Assert-ReleaseArtifacts([string[]]$Entries, [string]$PluginPath, [string]$RuntimePath, [string]$Surface) {
     $pluginCount = 0
     $runtimeCount = 0
-    $forbiddenDlls = @('libxess_fg.dll', 'libxell.dll', 'mfgUnlocker.dll')
+    $forbiddenDlls = @(
+        'libxess_fg.dll', 'libxell.dll', 'mfgunlocker.dll',
+        'nvinfer_10.dll', 'cudart64_12.dll', 'nvcvimage.dll',
+        'nvngxruntime.dll', 'nvvideoeffects.dll', 'nvvfxvideoframegeneration.dll',
+        'nvngx_vsr.dll', 'nvngx_dlss.dll',
+        'directml.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll'
+    )
     foreach ($entry in $Entries) {
         # ZipFile may emit Windows separators; compare the full normalized path.
         $path = $entry.Replace('\', '/')
@@ -128,7 +134,17 @@ $payload = [ordered]@{
     'data\obs-plugins\obs-nr-filter\locale\ko-KR.ini' = Join-Path $repo 'data\locale\ko-KR.ini'
 }
 if ($runtimeSource) { $payload[$RuntimeRel] = $runtimeSource }
-foreach ($shader in 'nr_codec.dxil', 'nr_color.dxil', 'nr_stabilize.dxil', 'nr_cas.dxil', 'nr_guides.cso', 'nr_interop_vertex.cso', 'nr_interop_pixel.cso', 'nr_obs_analysis.cso') {
+$shaders = @(
+    'nr_codec.dxil', 'nr_color.dxil', 'nr_stabilize.dxil', 'nr_cas.dxil',
+    'nr_guides.cso', 'nr_interop_vertex.cso', 'nr_interop_pixel.cso', 'nr_obs_analysis.cso',
+    'NrResidualComposite.dxil', 'ParityEncode.dxil', 'ParityDecode.dxil',
+    'NrDownsampleEncode.dxil', 'NrDownsampleEncode2x.dxil', 'NrTemporal.dxil',
+    'NrTemporalReduce.dxil', 'NrHold.dxil', 'NrReuseCompose.dxil', 'NrReuseWarp.dxil',
+    'NisSdr.dxil', 'NisSdrFp16.dxil', 'NisHdr.dxil', 'NisHdrFp16.dxil',
+    'ScaleBlit.dxil', 'SmartSrProbeReduce.dxil', 'SmartSrProbeResidual.dxil',
+    'SmartSrReduce.dxil', 'HdrVideoSrRestore.dxil', 'Lanczos2Reduce.dxil'
+)
+foreach ($shader in $shaders) {
     $payload["bin\64bit\$shader"] = Join-Path $BuildDir $shader
 }
 $lines = @()
@@ -163,8 +179,14 @@ $extra = [ordered]@{
     'notices\NR-R3.md'    = Join-Path $repo 'provenance\source-notices\NR-R3.md'
     'notices\RenoDX-MIT.txt' = Join-Path $repo 'provenance\source-notices\RenoDX-MIT.txt'
     'notices\AMD-FidelityFX-CAS-MIT.txt' = Join-Path $repo 'provenance\source-notices\AMD-FidelityFX-CAS-MIT.txt'
+    'notices\DirectML-License.txt' = Join-Path $repo 'provenance\source-notices\DirectML-License.txt'
+    'notices\GPL-3.0-NOTICE.txt' = Join-Path $repo 'provenance\source-notices\GPL-3.0-NOTICE.txt'
+    'notices\Intel-XeFG-Unlock.md' = Join-Path $repo 'provenance\source-notices\Intel-XeFG-Unlock.md'
     'notices\Intel-XeSS-License.txt' = Join-Path $repo 'provenance\source-notices\Intel-XeSS-License.txt'
     'notices\MFG-Unlocker-MIT.txt' = Join-Path $repo 'provenance\source-notices\MFG-Unlocker-MIT.txt'
+    'notices\NIS-MIT.txt' = Join-Path $repo 'provenance\source-notices\NIS-MIT.txt'
+    'notices\RTX30-Broadcast-FrameGen-MIT.txt' = Join-Path $repo 'provenance\source-notices\RTX30-Broadcast-FrameGen-MIT.txt'
+    'notices\Veyra-2.2.5-NOTICE.md' = Join-Path $repo 'provenance\source-notices\Veyra-2.2.5-NOTICE.md'
 }
 foreach ($rel in $extra.Keys) {
     $dst = Join-Path $stage $rel

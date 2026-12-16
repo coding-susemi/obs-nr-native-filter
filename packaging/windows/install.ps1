@@ -7,13 +7,21 @@ param(
     [ValidateSet('', 'ko', 'en')][string]$Lang = '',
     [string]$Runtime = '',
     [string]$SrRuntime = '',
+    [string]$VsrRuntime = '',
     [string]$VfgRuntimeDir = '',
+    [string]$DmlSourceDir = '',
+    [string]$VfgDmlSourceDir = '',
+    [string]$VfgModelFile = '',
+    [string]$VfgWhlPath = '',
+    [string]$DmlNupkgPath = '',
+    [string]$OrtNupkgPath = '',
     [string]$XeSsRuntimeDir = '',
     [string]$XeSsSdkZip = '',
     [string]$StageCleanupDir = '',
     [switch]$RuntimeDecided,
     [switch]$DownloadOptional,
     [switch]$SkipOptional,
+    [switch]$InstallDml,
     [switch]$InstallXeFg,
     [switch]$Uninstall,
     [switch]$Yes,
@@ -21,7 +29,7 @@ param(
     [string]$StateDir = ''
 )
 $ErrorActionPreference = 'Stop'
-$Version = '0.3.8'
+$Version = '0.4.0'
 $RuntimeRel = 'bin\64bit\nvngx_dlssnr.dll'
 function Get-AllowedRuntimeShas {
     return @{
@@ -98,6 +106,14 @@ $Text = @{
         xefgLocal  = '검증된 XeSS 3.0.2 런타임을 재사용합니다: {0}'
         xefgOk     = 'XeSS 3.0.2 런타임 확인됨: {0}'
         xefgFail   = 'XeSS 설치 건너뜀({0}). XeFG는 1x로 동작하며 NR과 업스케일은 정상입니다.'
+        dmlPrompt  = 'DirectML 1.15.4 + ONNX Runtime 1.24.4 + 단독 VFG 모델(nvVFXVideoFrameGeneration.dll)을 설치할까요? (Y/n)'
+        dmlDown    = 'DirectML 1.15.4 / ONNX Runtime DirectML 1.24.4 패키지를 내려받는 중...'
+        dmlVerify  = 'DirectML / ORT / 단독 VFG 모델 SHA-256과 서명을 확인하는 중...'
+        dmlLocal   = '검증된 DirectML VFG 런타임을 재사용합니다: {0}'
+        dmlOk      = 'DirectML VFG 런타임 확인됨: {0}'
+        dmlFail    = 'DirectML VFG 설치 건너뜀({0}).'
+        vsrOk      = 'NVIDIA VSR 런타임 확인됨: {0}'
+        vsrFail    = 'NVIDIA VSR 설치 건너뜀({0}).'
         backup     = '백업: {0}'
         copy       = '설치: {0}'
         verifyFail = '복사한 파일 확인에 실패했습니다: {0}'
@@ -173,6 +189,14 @@ $Text = @{
         xefgLocal  = 'Reusing the verified XeSS 3.0.2 runtime: {0}'
         xefgOk     = 'XeSS 3.0.2 runtime OK: {0}'
         xefgFail   = 'Skipped the XeSS install ({0}). XeFG stays at 1x; NR and upscaling still work.'
+        dmlPrompt  = 'Install DirectML 1.15.4 + ONNX Runtime 1.24.4 + standalone VFG model (nvVFXVideoFrameGeneration.dll)? (Y/n)'
+        dmlDown    = 'Downloading DirectML 1.15.4 / ONNX Runtime DirectML 1.24.4 packages...'
+        dmlVerify  = 'Verifying DirectML / ORT / standalone VFG model SHA-256 and signatures...'
+        dmlLocal   = 'Reusing verified DirectML VFG runtime: {0}'
+        dmlOk      = 'DirectML VFG runtime OK: {0}'
+        dmlFail    = 'Skipped DirectML VFG install ({0}).'
+        vsrOk      = 'NVIDIA VSR runtime OK: {0}'
+        vsrFail    = 'Skipped NVIDIA VSR install ({0}).'
         backup     = 'Backup: {0}'
         copy       = 'Installed: {0}'
         verifyFail = 'Check failed after copying: {0}'
@@ -231,12 +255,12 @@ function Format-Console([string]$Message) {
 }
 function Say([string]$Key, [object[]]$Arg = @(), [string]$Color = 'Gray') {
     $message = T $Key $Arg
-    if ($Key -in 'copy','backup','error','srFail','vfgFail','xefgFail' -or $script:SingleScreen) { $script:LogDetails.Add($message) }
+    if ($Key -in 'copy','backup','error','srFail','vfgFail','xefgFail','dmlFail','vsrFail' -or $script:SingleScreen) { $script:LogDetails.Add($message) }
     $status = switch ($Key) {
-        {$_ -in 'done','uDone','payloadOk','rtOk','rtBundled','rtLocal','srOk','vfgOk','vfgLocal','srSigOk','xefgOk','xefgLocal','uRestored'} { 'OK' }
-        {$_ -in 'rtSkipped','srFail','vfgFail','xefgFail','uChanged','cancelled','uNoState'} { '-' }
+        {$_ -in 'done','uDone','payloadOk','rtOk','rtBundled','rtLocal','srOk','vfgOk','vfgLocal','srSigOk','xefgOk','xefgLocal','dmlOk','dmlLocal','vsrOk','uRestored'} { 'OK' }
+        {$_ -in 'rtSkipped','srFail','vfgFail','xefgFail','dmlFail','vsrFail','uChanged','cancelled','uNoState'} { '-' }
         {$_ -in 'error','adminFail','obsInvalid','obsOld','obsRunning','rtWrong','rtNotFound','rtBadHash','rolledBack'} { '!' }
-        {$_ -in 'admin','srDown','vfgDown','vfgVerify','xefgDown','xefgVerify','rtWillCopy'} { '>' }
+        {$_ -in 'admin','srDown','vfgDown','vfgVerify','xefgDown','xefgVerify','dmlDown','dmlVerify','rtWillCopy'} { '>' }
     }
     if ($Key -in 'copy','backup') { return }
     $ko = $script:L -eq 'ko'
@@ -281,20 +305,36 @@ function Get-Sha([string]$Path) {
 function Get-FullPath([string]$Path) {
     return [IO.Path]::GetFullPath(($Path.Trim().Trim('"') -replace '/', '\')).TrimEnd('\')
 }
+function Get-OptVar([string]$Name, $Default = '') {
+    $v = Get-Variable -Name $Name -ErrorAction SilentlyContinue
+    if ($v) { return $v.Value }
+    return $Default
+}
 function Get-PackagePaths {
-    # Required payload only. Optional runtimes (SR, VFG, XeSS) use
-    # their own allowlists; XeSS receipt paths come from Get-XeFgPaths.
-    return @('obs-plugins\64bit\obs-nr-filter.dll', 'bin\64bit\obs-nr-fg-presenter.exe',
+    # Required payload only. Optional runtimes (SR, VSR, VFG, VFG-DML, XeSS) use
+    # their own allowlists; receipt paths come from Get-DmlPaths / Get-VsrPaths / Get-XeFgPaths.
+    return @(
+        'obs-plugins\64bit\obs-nr-filter.dll', 'bin\64bit\obs-nr-fg-presenter.exe',
         'data\obs-plugins\obs-nr-filter\locale\en-US.ini', 'data\obs-plugins\obs-nr-filter\locale\ko-KR.ini',
         'bin\64bit\nr_codec.dxil', 'bin\64bit\nr_color.dxil', 'bin\64bit\nr_guides.cso',
         'bin\64bit\nr_stabilize.dxil', 'bin\64bit\nr_cas.dxil', 'bin\64bit\nr_obs_analysis.cso',
-        'bin\64bit\nr_interop_vertex.cso', 'bin\64bit\nr_interop_pixel.cso')
+        'bin\64bit\nr_interop_vertex.cso', 'bin\64bit\nr_interop_pixel.cso',
+        'bin\64bit\NrResidualComposite.dxil', 'bin\64bit\ParityEncode.dxil', 'bin\64bit\ParityDecode.dxil',
+        'bin\64bit\NrDownsampleEncode.dxil', 'bin\64bit\NrDownsampleEncode2x.dxil', 'bin\64bit\NrTemporal.dxil',
+        'bin\64bit\NrTemporalReduce.dxil', 'bin\64bit\NrHold.dxil', 'bin\64bit\NrReuseCompose.dxil',
+        'bin\64bit\NrReuseWarp.dxil', 'bin\64bit\NisSdr.dxil', 'bin\64bit\NisSdrFp16.dxil',
+        'bin\64bit\NisHdr.dxil', 'bin\64bit\NisHdrFp16.dxil', 'bin\64bit\ScaleBlit.dxil',
+        'bin\64bit\SmartSrProbeReduce.dxil', 'bin\64bit\SmartSrProbeResidual.dxil', 'bin\64bit\SmartSrReduce.dxil',
+        'bin\64bit\HdrVideoSrRestore.dxil', 'bin\64bit\Lanczos2Reduce.dxil'
+    )
 }
 function Test-PackagePath([string]$Relative) {
     return $Relative -in (Get-PackagePaths) -or $Relative -eq $RuntimeRel
 }
 function Assert-ReceiptFile([string]$Relative, [string]$Backup) {
     $allowed = (Test-PackagePath $Relative) -or $Relative -in @($RuntimeRel, $SrRel) -or
+        $Relative -in (Get-VsrPaths) -or
+        $Relative -in (Get-DmlPaths) -or
         $Relative -in (Get-XeFgPaths) -or
         $Relative -in @($VfgDlls | ForEach-Object { "$VfgDirRel\$_" })
     if (-not $allowed) { throw 'Invalid installer receipt path' }
@@ -307,6 +347,8 @@ function Assert-ReceiptFile([string]$Relative, [string]$Backup) {
     }
 }
 function Assert-NoReparsePath([string]$Root, [string]$Relative, [string]$Failure) {
+    $rootItem = Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue
+    if ($rootItem -and ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $Failure }
     $path = $Root
     foreach ($component in $Relative.Split('\')) {
         $path = Join-Path $path $component
@@ -316,6 +358,298 @@ function Assert-NoReparsePath([string]$Root, [string]$Relative, [string]$Failure
 }
 function Assert-XeFgPath([string]$Root, [string]$Relative) {
     Assert-NoReparsePath $Root $Relative 'XeSS runtime path must not contain a reparse point'
+}
+function Assert-DmlPath([string]$Root, [string]$Relative) {
+    Assert-NoReparsePath $Root $Relative 'DirectML runtime path must not contain a reparse point'
+}
+function Assert-VsrPath([string]$Root, [string]$Relative) {
+    Assert-NoReparsePath $Root $Relative 'VSR runtime path must not contain a reparse point'
+}
+function Assert-ReceiptReparsePaths([string]$Dir, [string]$Relative, [string]$Backup = '') {
+    $xefg = Get-XeFgSpec
+    $dml = Get-DmlSpec
+    $vsrPaths = Get-VsrPaths
+    $backupRelative = if ($Backup) { (Get-FullPath $Backup).Substring((Get-FullPath $StateDir).Length + 1) } else { '' }
+    if ($Relative -like "$($xefg.DirRel)\*") {
+        Assert-XeFgPath $Dir $Relative
+        if ($backupRelative) { Assert-XeFgPath $StateDir $backupRelative }
+        return
+    }
+    if ($Relative -like "$($dml.DirRel)\*") {
+        Assert-DmlPath $Dir $Relative
+        if ($backupRelative) { Assert-DmlPath $StateDir $backupRelative }
+        return
+    }
+    if ($Relative -in $vsrPaths) {
+        Assert-VsrPath $Dir $Relative
+        if ($backupRelative) { Assert-VsrPath $StateDir $backupRelative }
+        return
+    }
+    $failure = 'Installer path must not contain a reparse point'
+    Assert-NoReparsePath $Dir $Relative $failure
+    if ($backupRelative) { Assert-NoReparsePath $StateDir $backupRelative $failure }
+}
+function Get-GpuAdapterVendors {
+    $vendors = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    try {
+        foreach ($gpu in @(Get-CimInstance Win32_VideoController -ErrorAction Stop)) {
+            $pnp = [string]$gpu.PNPDeviceID
+            if ($pnp -match 'VEN_([0-9A-Fa-f]{4})') { [void]$vendors.Add($Matches[1].ToUpperInvariant()) }
+        }
+    } catch {}
+    return @($vendors)
+}
+function Assert-DmlAdapterSupported {
+    $vendors = @(Get-GpuAdapterVendors)
+    if (-not ($vendors -contains '10DE' -or $vendors -contains '1002')) {
+        throw 'VFG DirectML requires a supported NVIDIA or AMD GPU adapter'
+    }
+}
+function Assert-NvidiaAdapterSupported([string]$Feature = 'NVIDIA VSR') {
+    $vendors = @(Get-GpuAdapterVendors)
+    if (-not ($vendors -contains '10DE')) {
+        throw "$Feature requires an NVIDIA GPU adapter"
+    }
+}
+function Get-VsrSpec {
+    return @{
+        DirRel = 'bin\64bit\vsr'
+        Rel    = 'bin\64bit\vsr\nvngx_vsr.dll'
+        AltRel = 'bin\64bit\nvngx_vsr.dll'
+        Sha    = '0cc98643a76c05ca6d73ec81a898d545b18e5c080667d72854a1bfaebd56e1ed'
+    }
+}
+function Get-VsrPaths {
+    $spec = Get-VsrSpec
+    return @($spec.Rel, $spec.AltRel)
+}
+function Test-VsrFile([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $spec = Get-VsrSpec
+    if ((Get-Sha $Path) -ne $spec.Sha) { return $false }
+    return (Test-NvidiaSigned $Path)
+}
+function Get-DmlSpec {
+    return @{
+        DirRel = 'bin\64bit\vfg-dml'
+        DmlUrl = 'https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg'
+        DmlSha = '4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9'
+        OrtUrl = 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg'
+        OrtSha = '57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681'
+        DmlMembers = [ordered]@{
+            'DirectML.dll' = 'bin/x64-win/DirectML.dll'
+        }
+        OrtMembers = [ordered]@{
+            'onnxruntime.dll'                  = 'runtimes/win-x64/native/onnxruntime.dll'
+            'onnxruntime_providers_shared.dll' = 'runtimes/win-x64/native/onnxruntime_providers_shared.dll'
+        }
+        MicrosoftDlls = [ordered]@{
+            'DirectML.dll'                     = '9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1'
+            'onnxruntime.dll'                  = 'e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40'
+            'onnxruntime_providers_shared.dll' = '265c8daf29637cb259cac8be9f08f2cd45f3883f0f0e4949cbfddd5b4cbec3b6'
+        }
+        ModelDll    = 'nvVFXVideoFrameGeneration.dll'
+        ModelSha    = '270cf4fff9329908f9770d306cb51b910ee04323af5520cd02a98a2e22aba795'
+        ModelMember = 'nvvfx/libs/nvVFXVideoFrameGeneration.dll'
+    }
+}
+function Get-DmlPaths {
+    $spec = Get-DmlSpec
+    $paths = @($spec.MicrosoftDlls.Keys | ForEach-Object { "$($spec.DirRel)\$_" })
+    return $paths + "$($spec.DirRel)\$($spec.ModelDll)"
+}
+function Test-DmlMicrosoftDlls([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    $spec = Get-DmlSpec
+    foreach ($name in $spec.MicrosoftDlls.Keys) {
+        $file = Join-Path $Dir $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+        if ((Get-Sha $file) -ne $spec.MicrosoftDlls[$name]) { return $false }
+        if (-not (Test-MicrosoftSigned $file)) { return $false }
+    }
+    return $true
+}
+function Test-DmlModelFile([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $spec = Get-DmlSpec
+    if ((Get-Sha $Path) -ne $spec.ModelSha) { return $false }
+    return (Test-NvidiaSigned $Path)
+}
+function Test-DmlDir([string]$Dir) {
+    if (-not (Test-DmlMicrosoftDlls $Dir)) { return $false }
+    $spec = Get-DmlSpec
+    return (Test-DmlModelFile (Join-Path $Dir $spec.ModelDll))
+}
+function Expand-PinnedArchiveMembers([string]$Archive, [System.Collections.IDictionary]$MemberToFile, [string]$Destination, [string]$Label) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $found = @{}
+        foreach ($entry in $zip.Entries) {
+            if (-not $entry.Name) { continue }
+            $name = Assert-ArchivePath $entry.FullName
+            foreach ($member in @($MemberToFile.Keys)) {
+                if ($name -ne $member) { continue }
+                if ($found.ContainsKey($member)) { throw "Duplicate $Label archive member: $member" }
+                $found[$member] = $entry
+            }
+        }
+        foreach ($member in $MemberToFile.Keys) {
+            if (-not $found.ContainsKey($member)) { throw "$Label archive is missing $member" }
+            $target = Join-Path $Destination $MemberToFile[$member]
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($found[$member], $target, $true)
+        }
+    } finally { $zip.Dispose() }
+}
+function Resolve-StandaloneVfgModel([string]$Dir, [string]$StageDir, [string]$PreferredDir, [bool]$AllowDownload) {
+    $spec = Get-DmlSpec
+    $vfgModelFile = [string](Get-OptVar 'VfgModelFile' '')
+    if ($vfgModelFile) {
+        $p = Get-FullPath $vfgModelFile
+        if (-not (Test-DmlModelFile $p)) { throw 'Standalone nvVFXVideoFrameGeneration.dll failed NVIDIA signature or pinned SHA-256 verification' }
+        return $p
+    }
+    if ($PreferredDir) {
+        $cand = Join-Path $PreferredDir $spec.ModelDll
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            if (-not (Test-DmlModelFile $cand)) { throw 'nvVFXVideoFrameGeneration.dll failed NVIDIA signature or pinned SHA-256 verification' }
+            return $cand
+        }
+    }
+    $vfgWhlPath = [string](Get-OptVar 'VfgWhlPath' '')
+    if ($vfgWhlPath) {
+        $whl = Get-FullPath $vfgWhlPath
+        if (-not (Test-Path -LiteralPath $whl -PathType Leaf)) { throw "NVIDIA VFX wheel not found: $whl" }
+        $whlSha = [string](Get-OptVar 'VfgWhlSha' '5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6fc')
+        if ((Get-Sha $whl) -ne $whlSha) { throw 'wheel SHA-256 mismatch' }
+        $modelOut = Join-Path $StageDir ('vfg-model-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $modelOut | Out-Null
+        Expand-PinnedArchiveMembers $whl ([ordered]@{ $spec.ModelMember = $spec.ModelDll }) $modelOut 'NVIDIA VFX wheel'
+        $extracted = Join-Path $modelOut $spec.ModelDll
+        if (-not (Test-DmlModelFile $extracted)) { throw 'Extracted nvVFXVideoFrameGeneration.dll failed NVIDIA signature or pinned SHA-256 verification' }
+        return $extracted
+    }
+    foreach ($existing in @(
+        (Join-Path $Dir "$($spec.DirRel)\$($spec.ModelDll)"),
+        (Join-Path $Dir "$VfgDirRel\$($spec.ModelDll)")
+    )) {
+        if (Test-DmlModelFile $existing) { return $existing }
+    }
+    if (-not $AllowDownload) { return '' }
+    $whlUrl = [string](Get-OptVar 'VfgWhlUrl' 'https://pypi.nvidia.com/nvidia-vfx/nvidia_vfx-0.2.0.0-cp311-cp311-win_amd64.whl')
+    $whlSha = [string](Get-OptVar 'VfgWhlSha' '5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6fc')
+    $whl = Join-Path $StageDir 'nvidia_vfx_model_only.whl'
+    try {
+        Get-HttpFile $whlUrl $whl
+        if ((Get-Sha $whl) -ne $whlSha) { throw 'wheel SHA-256 mismatch' }
+        $modelOut = Join-Path $StageDir ('vfg-model-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $modelOut | Out-Null
+        Expand-PinnedArchiveMembers $whl ([ordered]@{ $spec.ModelMember = $spec.ModelDll }) $modelOut 'NVIDIA VFX wheel'
+        $extracted = Join-Path $modelOut $spec.ModelDll
+        if (-not (Test-DmlModelFile $extracted)) { throw 'Extracted nvVFXVideoFrameGeneration.dll failed NVIDIA signature or pinned SHA-256 verification' }
+        return $extracted
+    } finally {
+        Remove-Item -LiteralPath $whl -Force -ErrorAction SilentlyContinue
+    }
+}
+function Resolve-DmlRuntime([string]$Dir, [string]$StageDir) {
+    $spec = Get-DmlSpec
+    $dmlSrcParam = [string](Get-OptVar 'DmlSourceDir' '')
+    $vfgDmlSrcParam = [string](Get-OptVar 'VfgDmlSourceDir' '')
+    $dmlPkgParam = [string](Get-OptVar 'DmlNupkgPath' '')
+    $ortPkgParam = [string](Get-OptVar 'OrtNupkgPath' '')
+    $vfgModelParam = [string](Get-OptVar 'VfgModelFile' '')
+    $vfgWhlParam = [string](Get-OptVar 'VfgWhlPath' '')
+    $installDmlFlag = [bool](Get-OptVar 'InstallDml' $false)
+    if ($dmlSrcParam -and $vfgDmlSrcParam -and -not (Test-SamePath (Get-FullPath $dmlSrcParam) (Get-FullPath $vfgDmlSrcParam))) {
+        throw 'Specify only one of -DmlSourceDir or -VfgDmlSourceDir'
+    }
+    $explicitDir = if ($vfgDmlSrcParam) { $vfgDmlSrcParam } else { $dmlSrcParam }
+    if ($explicitDir) {
+        Assert-DmlAdapterSupported
+        $source = Get-FullPath $explicitDir
+        if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "DirectML runtime directory not found: $source" }
+        $item = Get-Item -LiteralPath $source -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'DirectML runtime directory must not be a reparse point' }
+        if (-not (Test-DmlMicrosoftDlls $source)) { throw 'DirectML runtime directory failed Microsoft signature or pinned SHA-256 verification' }
+        $modelPath = Resolve-StandaloneVfgModel $Dir $StageDir $source ([bool]((Get-OptVar 'DownloadOptional' $false)))
+        if (-not $modelPath) { throw 'DirectML runtime is missing verified nvVFXVideoFrameGeneration.dll' }
+        $staged = Join-Path $StageDir ('vfg-dml-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $staged | Out-Null
+        foreach ($name in $spec.MicrosoftDlls.Keys) { Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $staged $name) -Force }
+        Copy-Item -LiteralPath $modelPath -Destination (Join-Path $staged $spec.ModelDll) -Force
+        Say 'dmlLocal' @($source) 'Green'
+        return $staged
+    }
+    $required = [bool]($installDmlFlag -or $dmlPkgParam -or $ortPkgParam -or $vfgModelParam -or $vfgWhlParam)
+    if (-not $required) {
+        if ($SkipOptional -or $RuntimeDecided -or $Yes) { return '' }
+        if (Test-DmlDir (Join-Path $Dir $spec.DirRel)) {
+            Say 'dmlOk' @((Join-Path $Dir $spec.DirRel)) 'Green'
+            return ''
+        }
+        $vendors = @(Get-GpuAdapterVendors)
+        if (-not ($vendors -contains '10DE' -or $vendors -contains '1002')) { return '' }
+        $prompt = T 'dmlPrompt'
+        Show-Screen '[4/5] DirectML VFG'
+        $ans = (Read-Host (Format-Console $prompt)).Trim()
+        if ($ans -and $ans -notmatch '^(y|yes|ㅛ|예|네)$') { return '' }
+    } elseif ($RuntimeDecided) {
+        return ''
+    }
+    $extract = Join-Path $StageDir ('vfg-dml-pkg-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $extract | Out-Null
+    try {
+        Assert-DmlAdapterSupported
+        $dmlPkg = $dmlPkgParam
+        if ($dmlPkg) {
+            if (-not (Test-Path -LiteralPath $dmlPkg -PathType Leaf)) { throw "DirectML package not found: $dmlPkg" }
+        } else {
+            $dmlPkg = Join-Path $StageDir 'microsoft.ai.directml.1.15.4.nupkg'
+            Say 'dmlDown' @() 'Cyan'
+            Get-HttpFile $spec.DmlUrl $dmlPkg
+        }
+        if ((Get-Sha $dmlPkg) -ne $spec.DmlSha) { throw 'DirectML 1.15.4 package SHA-256 mismatch' }
+        $ortPkg = $ortPkgParam
+        if ($ortPkg) {
+            if (-not (Test-Path -LiteralPath $ortPkg -PathType Leaf)) { throw "ONNX Runtime DirectML package not found: $ortPkg" }
+        } else {
+            $ortPkg = Join-Path $StageDir 'microsoft.ml.onnxruntime.directml.1.24.4.nupkg'
+            Get-HttpFile $spec.OrtUrl $ortPkg
+        }
+        if ((Get-Sha $ortPkg) -ne $spec.OrtSha) { throw 'ONNX Runtime DirectML 1.24.4 package SHA-256 mismatch' }
+        Say 'dmlVerify' @() 'Cyan'
+        $dmlMap = [ordered]@{}
+        foreach ($name in $spec.DmlMembers.Keys) { $dmlMap[$spec.DmlMembers[$name]] = $name }
+        Expand-PinnedArchiveMembers $dmlPkg $dmlMap $extract 'DirectML NuGet'
+        $ortMap = [ordered]@{}
+        foreach ($name in $spec.OrtMembers.Keys) { $ortMap[$spec.OrtMembers[$name]] = $name }
+        Expand-PinnedArchiveMembers $ortPkg $ortMap $extract 'ONNX Runtime DirectML NuGet'
+        if (-not (Test-DmlMicrosoftDlls $extract)) { throw 'Extracted DirectML / ORT DLLs failed Microsoft signature or pinned SHA-256 verification' }
+        $allowModelDownload = [bool]((-not $dmlPkgParam -and -not $ortPkgParam) -or (Get-OptVar 'DownloadOptional' $false) -or $installDmlFlag)
+        $modelPath = Resolve-StandaloneVfgModel $Dir $StageDir '' $allowModelDownload
+        if (-not $modelPath) { throw 'DirectML runtime is missing verified nvVFXVideoFrameGeneration.dll' }
+        Copy-Item -LiteralPath $modelPath -Destination (Join-Path $extract $spec.ModelDll) -Force
+        Say 'dmlOk' @($extract) 'Green'
+        return $extract
+    } catch {
+        if ($required) { throw }
+        Say 'dmlFail' @($_.Exception.Message) 'Yellow'
+        return ''
+    }
+}
+function Resolve-VsrRuntime([string]$Dir) {
+    $vsrParam = [string](Get-OptVar 'VsrRuntime' '')
+    if (-not $vsrParam) { return '' }
+    Assert-NvidiaAdapterSupported 'NVIDIA VSR'
+    $p = Get-FullPath $vsrParam
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "VSR runtime not found: $p" }
+    $item = Get-Item -LiteralPath $p -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VSR runtime path must not contain a reparse point' }
+    if (-not (Test-VsrFile $p)) { throw 'VSR runtime failed NVIDIA signature or pinned SHA-256 verification' }
+    Say 'vsrOk' @($p) 'Green'
+    return $p
 }
 function Get-XeFgSpec {
     return @{
@@ -510,6 +844,16 @@ function Get-Manifest {
             throw (T 'payloadBad' @($RuntimeRel))
         }
     }
+    $shaderDir = Join-Path $Payload 'bin\64bit'
+    if (Test-Path -LiteralPath $shaderDir -PathType Container) {
+        $known = @(Get-PackagePaths)
+        foreach ($item in @(Get-ChildItem -LiteralPath $shaderDir -File -ErrorAction SilentlyContinue)) {
+            if ($item.Extension -in @('.dxil', '.cso')) {
+                $rel = "bin\64bit\$($item.Name)"
+                if ($rel -notin $known) { throw (T 'payloadBad' @($rel)) }
+            }
+        }
+    }
     return $m
 }
 
@@ -629,9 +973,12 @@ function Invoke-Elevated([string]$Dir, [string]$RuntimeSource, $Optional, [strin
         '-ObsDir', (& $quote $Dir), '-Lang', $script:L, '-StateDir', (& $quote $StateDir), '-RuntimeDecided')
     if ($RuntimeSource) { $argv += @('-Runtime', (& $quote $RuntimeSource)) }
     if ($Optional.sr) { $argv += @('-SrRuntime', (& $quote $Optional.sr)) }
+    if ($Optional.ContainsKey('vsr') -and $Optional['vsr']) { $argv += @('-VsrRuntime', (& $quote $Optional['vsr'])) }
     if ($Optional.vfg) { $argv += @('-VfgRuntimeDir', (& $quote $Optional.vfg)) }
+    if ($Optional.ContainsKey('dml') -and $Optional['dml']) { $argv += @('-VfgDmlSourceDir', (& $quote $Optional['dml'])) }
     if ($Optional.xefg) { $argv += @('-XeSsRuntimeDir', (& $quote $Optional.xefg)) }
     if ($StageDir) { $argv += @('-StageCleanupDir', (& $quote $StageDir)) }
+    if ((Get-OptVar 'InstallDml' $false)) { $argv += '-InstallDml' }
     if ($InstallXeFg) { $argv += '-InstallXeFg' }
     if ($Uninstall) { $argv += '-Uninstall' }
     if ($Yes) { $argv += '-Yes' }
@@ -731,8 +1078,10 @@ function Resolve-Runtime([string]$Dir, $Manifest = $null) {
 }
 
 function Resolve-OptionalRuntimes([string]$Dir, [string]$StageDir) {
-    $out = @{ sr = ''; vfg = ''; xefg = '' }
+    $out = @{ sr = ''; vfg = ''; xefg = ''; dml = ''; vsr = '' }
     $out.xefg = Resolve-XeFgRuntime $Dir $StageDir
+    $out.dml = Resolve-DmlRuntime $Dir $StageDir
+    $out.vsr = Resolve-VsrRuntime $Dir
     if ($SrRuntime) {
         $p = Get-FullPath $SrRuntime
         if (Test-NvidiaSigned $p) { $out.sr = $p }
@@ -860,41 +1209,64 @@ function Assert-ArchivePath([string]$Name) {
     return $path
 }
 
-function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, [string]$VfgSourceDir, $Manifest, [string]$XeFgSourceDir = '') {
+function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, [string]$VfgSourceDir, $Manifest, [string]$XeFgSourceDir = '', [string]$DmlSourceDir = '', [string]$VsrSource = '') {
     $backupDir = Join-Path $StateDir ('backup-' + [guid]::NewGuid().ToString('N'))
     $rollbackDir = Join-Path $StateDir ('rollback-' + [guid]::NewGuid().ToString('N'))
     $rels = @($Manifest.Keys)
     $previous = Read-State
-    if ($previous -and -not (Test-SamePath ([string]$previous.obsDir) $Dir)) { $previous = $null }
+    if ($previous -and (-not $previous.PSObject.Properties['obsDir'] -or -not (Test-SamePath ([string]$previous.obsDir) $Dir))) { $previous = $null }
     $owned = @{}
     $legacyFiles = @{}
     if ($previous -and $previous.PSObject.Properties['ownedFiles']) {
         foreach ($entry in @($previous.ownedFiles)) {
             # PushFlow is no longer installed; leave any 0.3.4 receipt entries untouched.
             if ($entry.relative -like 'bin\64bit\pushflow\*') { continue }
-            Assert-ReceiptFile $entry.relative $entry.backup
+            $backup = if ($entry.PSObject.Properties['backup']) { [string]$entry.backup } else { '' }
+            Assert-ReceiptFile $entry.relative $backup
             $owned[$entry.relative] = $entry
         }
     } elseif ($previous) {
-        foreach ($rel in @($previous.files)) {
+        $prevFiles = if ($previous.PSObject.Properties['files']) { @($previous.files) } else { @() }
+        $prevBackedUp = if ($previous.PSObject.Properties['backedUp']) { @($previous.backedUp) } else { @() }
+        $prevBackupDir = if ($previous.PSObject.Properties['backupDir']) { [string]$previous.backupDir } else { '' }
+        $prevRuntimeCopied = [bool]($previous.PSObject.Properties['runtimeCopied'] -and $previous.runtimeCopied)
+        $prevRuntimeBackedUp = [bool]($previous.PSObject.Properties['runtimeBackedUp'] -and $previous.runtimeBackedUp)
+        foreach ($rel in $prevFiles) {
             if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
             $backup = ''
-            if (@($previous.backedUp) -contains $rel) { $backup = Join-Path $previous.backupDir $rel }
+            if ($prevBackedUp -contains $rel) {
+                if (-not $prevBackupDir) { throw 'Invalid installer backup path' }
+                $backup = Join-Path $prevBackupDir $rel
+            }
             Assert-ReceiptFile $rel $backup
             # A legacy receipt cannot distinguish modified bytes from an older version.
             $legacyFiles[$rel] = $backup
         }
-        if ($previous.runtimeCopied) {
+        foreach ($rel in $prevBackedUp) {
+            if (-not $rel -or $rel -like 'bin\64bit\pushflow\*' -or $legacyFiles.ContainsKey($rel)) { continue }
+            if (-not $prevBackupDir) { throw 'Invalid installer backup path' }
+            $backup = Join-Path $prevBackupDir $rel
+            Assert-ReceiptFile $rel $backup
+            $legacyFiles[$rel] = $backup
+        }
+        if ($prevRuntimeCopied -or $prevRuntimeBackedUp) {
             $backup = ''
-            if ($previous.runtimeBackedUp) { $backup = Join-Path $previous.backupDir $RuntimeRel }
-            Assert-ReceiptFile $RuntimeRel $backup
-            $legacyRuntimeHash = 'e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a'
-            $rtPath = Join-Path $Dir $RuntimeRel
-            if (Test-Path -LiteralPath $rtPath -PathType Leaf) {
-                $diskSha = Get-Sha $rtPath
-                if ((Get-AllowedRuntimeShas).ContainsKey($diskSha)) { $legacyRuntimeHash = $diskSha }
+            if ($prevRuntimeBackedUp) {
+                if (-not $prevBackupDir) { throw 'Invalid installer backup path' }
+                $backup = Join-Path $prevBackupDir $RuntimeRel
             }
-            $owned[$RuntimeRel] = @{ relative = $RuntimeRel; hash = $legacyRuntimeHash; backup = $backup }
+            Assert-ReceiptFile $RuntimeRel $backup
+            if ($prevRuntimeCopied) {
+                $legacyRuntimeHash = 'e67dee209320cdafe0e93e45675d7aa34323a53acc57a72b2e40a181581c989a'
+                $rtPath = Join-Path $Dir $RuntimeRel
+                if (Test-Path -LiteralPath $rtPath -PathType Leaf) {
+                    $diskSha = Get-Sha $rtPath
+                    if ((Get-AllowedRuntimeShas).ContainsKey($diskSha)) { $legacyRuntimeHash = $diskSha }
+                }
+                $owned[$RuntimeRel] = @{ relative = $RuntimeRel; hash = $legacyRuntimeHash; backup = $backup }
+            } else {
+                $legacyFiles[$RuntimeRel] = $backup
+            }
         }
     }
     $sources = [ordered]@{}
@@ -911,9 +1283,30 @@ function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, 
         }
         $sources["$($xefgSpec.DirRel)\$($xefgSpec.License)"] = Join-Path $XeFgSourceDir $xefgSpec.License
     }
+    if ($DmlSourceDir) {
+        $dmlSpec = Get-DmlSpec
+        foreach ($name in $dmlSpec.MicrosoftDlls.Keys) {
+            $sources["$($dmlSpec.DirRel)\$name"] = Join-Path $DmlSourceDir $name
+        }
+        $sources["$($dmlSpec.DirRel)\$($dmlSpec.ModelDll)"] = Join-Path $DmlSourceDir $dmlSpec.ModelDll
+    }
+    if ($VsrSource) {
+        $vsrSpec = Get-VsrSpec
+        $sources[$vsrSpec.Rel] = $VsrSource
+    }
     $xefg = Get-XeFgSpec
-    foreach ($rel in @($sources.Keys) + @($owned.Keys)) {
-        if ($rel -like "$($xefg.DirRel)\*") { Assert-XeFgPath $Dir $rel }
+    $dml = Get-DmlSpec
+    $vsrPaths = Get-VsrPaths
+    foreach ($rel in @($sources.Keys)) {
+        Assert-ReceiptReparsePaths $Dir $rel ''
+    }
+    foreach ($entry in @($owned.Values)) {
+        $rel = if ($entry -is [hashtable]) { [string]$entry['relative'] } else { [string]$entry.relative }
+        $backup = if ($entry -is [hashtable]) { [string]$entry['backup'] } elseif ($entry.PSObject.Properties['backup']) { [string]$entry.backup } else { '' }
+        Assert-ReceiptReparsePaths $Dir $rel $backup
+    }
+    foreach ($rel in @($legacyFiles.Keys)) {
+        Assert-ReceiptReparsePaths $Dir $rel ([string]$legacyFiles[$rel])
     }
     $touched = @()
     $rollbackSafe = $true
@@ -936,6 +1329,20 @@ function Install-Files([string]$Dir, [string]$RuntimeSource, [string]$SrSource, 
                 } elseif (-not (Test-Path -LiteralPath $sources[$rel] -PathType Leaf)) {
                     throw "XeSS runtime is missing $leaf"
                 }
+            }
+            if ($rel -like "$($dml.DirRel)\*") {
+                $leaf = Split-Path -Leaf $rel
+                if ($dml.MicrosoftDlls.Contains($leaf)) {
+                    if ((Get-Sha $sources[$rel]) -ne $dml.MicrosoftDlls[$leaf]) { throw "DirectML runtime SHA-256 mismatch: $leaf" }
+                    if (-not (Test-MicrosoftSigned $sources[$rel])) { throw "DirectML runtime Microsoft signature verification failed: $leaf" }
+                } elseif ($leaf -eq $dml.ModelDll) {
+                    if (-not (Test-DmlModelFile $sources[$rel])) { throw "DirectML standalone model verification failed: $leaf" }
+                } else {
+                    throw "Unapproved DirectML runtime file: $leaf"
+                }
+            }
+            if ($rel -in $vsrPaths) {
+                if (-not (Test-VsrFile $sources[$rel])) { throw 'VSR runtime failed NVIDIA signature or pinned SHA-256 verification' }
             }
             $backup = ''
             if ($owned.ContainsKey($rel)) { $backup = [string]$owned[$rel].backup }
@@ -1003,8 +1410,10 @@ function Read-State {
 
 function Remove-EmptyPluginDirs([string]$Dir) {
     $xefg = Get-XeFgSpec
+    $dml = Get-DmlSpec
+    $vsr = Get-VsrSpec
     foreach ($sub in 'data\obs-plugins\obs-nr-filter\locale', 'data\obs-plugins\obs-nr-filter', $VfgDirRel, 'bin\64bit\dlss',
-            $xefg.DirRel) {
+            $dml.DirRel, $vsr.DirRel, $xefg.DirRel) {
         $path = Join-Path $Dir $sub
         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         if ($item -and $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
@@ -1015,20 +1424,14 @@ function Remove-EmptyPluginDirs([string]$Dir) {
 }
 
 function Remove-Files([string]$Dir, $Manifest, $State) {
-    $xefg = Get-XeFgSpec
-    $useState = [bool]($State -and $State.obsDir -and (Test-SamePath ([string]$State.obsDir) $Dir))
+    $useState = [bool]($State -and $State.PSObject.Properties['obsDir'] -and $State.obsDir -and (Test-SamePath ([string]$State.obsDir) $Dir))
     if ($useState -and $State.PSObject.Properties['ownedFiles']) {
         foreach ($entry in @($State.ownedFiles)) {
             # PushFlow receipts from 0.3.4 are not owned by this installer; leave those files.
             if ($entry.relative -like 'bin\64bit\pushflow\*') { continue }
-            Assert-ReceiptFile $entry.relative $entry.backup
-            if ($entry.relative -like "$($xefg.DirRel)\*") {
-                Assert-XeFgPath $Dir $entry.relative
-                if ($entry.backup) {
-                    $backupRelative = (Get-FullPath $entry.backup).Substring((Get-FullPath $StateDir).Length + 1)
-                    Assert-XeFgPath $StateDir $backupRelative
-                }
-            }
+            $backup = if ($entry.PSObject.Properties['backup']) { [string]$entry.backup } else { '' }
+            Assert-ReceiptFile $entry.relative $backup
+            Assert-ReceiptReparsePaths $Dir $entry.relative $backup
         }
         foreach ($entry in @($State.ownedFiles)) {
             $rel = [string]$entry.relative
@@ -1042,8 +1445,9 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
                     Say 'uChanged' @($rel) 'Yellow'
                 }
             }
-            if ($entry.backup -and (Test-Path -LiteralPath $entry.backup -PathType Leaf) -and -not (Test-Path -LiteralPath $dst)) {
-                Copy-WithDir $entry.backup $dst
+            $backup = if ($entry.PSObject.Properties['backup']) { [string]$entry.backup } else { '' }
+            if ($backup -and (Test-Path -LiteralPath $backup -PathType Leaf) -and -not (Test-Path -LiteralPath $dst)) {
+                Copy-WithDir $backup $dst
                 Say 'uRestored' @($rel) 'Green'
             }
         }
@@ -1051,14 +1455,34 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
         Remove-Item -LiteralPath (Join-Path $StateDir 'install-state.json') -Force
         return
     }
-    if ($useState) {
-        foreach ($rel in @($State.backedUp)) {
-            if ($rel -and $rel -notlike 'bin\64bit\pushflow\*') { Assert-ReceiptFile $rel (Join-Path $State.backupDir $rel) }
-        }
-        if ($State.runtimeBackedUp) { Assert-ReceiptFile $RuntimeRel (Join-Path $State.backupDir $RuntimeRel) }
-    }
     if (-not $useState) { Say 'uNoState' @() 'Yellow'; return }
-    foreach ($rel in @($State.files)) {
+    $legacyFiles = if ($State.PSObject.Properties['files']) { @($State.files) } else { @() }
+    $legacyBackedUp = if ($State.PSObject.Properties['backedUp']) { @($State.backedUp) } else { @() }
+    $legacyBackupDir = if ($State.PSObject.Properties['backupDir']) { [string]$State.backupDir } else { '' }
+    $legacyRuntimeCopied = [bool]($State.PSObject.Properties['runtimeCopied'] -and $State.runtimeCopied)
+    $legacyRuntimeBackedUp = [bool]($State.PSObject.Properties['runtimeBackedUp'] -and $State.runtimeBackedUp)
+    foreach ($rel in $legacyFiles) {
+        if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
+        Assert-ReceiptFile $rel ''
+        Assert-ReceiptReparsePaths $Dir $rel ''
+    }
+    foreach ($rel in $legacyBackedUp) {
+        if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
+        if (-not $legacyBackupDir) { throw 'Invalid installer backup path' }
+        $backup = Join-Path $legacyBackupDir $rel
+        Assert-ReceiptFile $rel $backup
+        Assert-ReceiptReparsePaths $Dir $rel $backup
+    }
+    if ($legacyRuntimeCopied -or $legacyRuntimeBackedUp) {
+        $rtBackup = ''
+        if ($legacyRuntimeBackedUp) {
+            if (-not $legacyBackupDir) { throw 'Invalid installer backup path' }
+            $rtBackup = Join-Path $legacyBackupDir $RuntimeRel
+        }
+        Assert-ReceiptFile $RuntimeRel $rtBackup
+        Assert-ReceiptReparsePaths $Dir $RuntimeRel $rtBackup
+    }
+    foreach ($rel in $legacyFiles) {
         if (-not $rel -or $rel -like 'bin\64bit\pushflow\*' -or -not $Manifest.Contains($rel)) { continue }
         $dst = Join-Path $Dir $rel
         if (Test-Path -LiteralPath $dst -PathType Leaf) {
@@ -1066,31 +1490,29 @@ function Remove-Files([string]$Dir, $Manifest, $State) {
             else { Say 'uChanged' @($rel) 'Yellow' }
         }
     }
-    if ($useState) {
-        foreach ($rel in @($State.backedUp)) {
-            if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
-            $from = Join-Path $State.backupDir $rel
-            $dst = Join-Path $Dir $rel
-            if ((Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $dst)) {
-                Copy-WithDir $from $dst
-                Say 'uRestored' @($rel) 'Green'
-            }
+    foreach ($rel in $legacyBackedUp) {
+        if (-not $rel -or $rel -like 'bin\64bit\pushflow\*') { continue }
+        $from = Join-Path $legacyBackupDir $rel
+        $dst = Join-Path $Dir $rel
+        if ((Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $dst)) {
+            Copy-WithDir $from $dst
+            Say 'uRestored' @($rel) 'Green'
         }
-        if ($State.runtimeCopied) {
-            $rt = Join-Path $Dir $RuntimeRel
-            if ((Test-Path -LiteralPath $rt -PathType Leaf) -and (Get-AllowedRuntimeShas).ContainsKey((Get-Sha $rt))) {
-                Remove-Item -LiteralPath $rt -Force
-                Say 'uRemoved' @($RuntimeRel) 'Gray'
-            }
-            $from = Join-Path $State.backupDir $RuntimeRel
-            if ($State.runtimeBackedUp -and (Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $rt)) {
-                Copy-WithDir $from $rt
-                Say 'uRestored' @($RuntimeRel) 'Green'
-            }
-        }
-        # Legacy optional-runtime receipts have no hashes; ownership cannot be verified.
-        Remove-Item -LiteralPath (Join-Path $StateDir 'install-state.json') -Force
     }
+    if ($legacyRuntimeCopied) {
+        $rt = Join-Path $Dir $RuntimeRel
+        if ((Test-Path -LiteralPath $rt -PathType Leaf) -and (Get-AllowedRuntimeShas).ContainsKey((Get-Sha $rt))) {
+            Remove-Item -LiteralPath $rt -Force
+            Say 'uRemoved' @($RuntimeRel) 'Gray'
+        }
+        $from = if ($legacyBackupDir) { Join-Path $legacyBackupDir $RuntimeRel } else { '' }
+        if ($legacyRuntimeBackedUp -and $from -and (Test-Path -LiteralPath $from -PathType Leaf) -and -not (Test-Path -LiteralPath $rt)) {
+            Copy-WithDir $from $rt
+            Say 'uRestored' @($RuntimeRel) 'Green'
+        }
+    }
+    # Legacy optional-runtime receipts have no hashes; ownership cannot be verified.
+    Remove-Item -LiteralPath (Join-Path $StateDir 'install-state.json') -Force
     Remove-EmptyPluginDirs $Dir
 }
 
@@ -1112,7 +1534,7 @@ function Invoke-Install {
         if (-not (Test-Writable $dir)) { return (Invoke-Elevated $dir $runtimeSource $opt $stageDir) }
         Show-Screen ''
         Write-Step 5 5 (T 'sCopy')
-        Install-Files $dir $runtimeSource $opt.sr $opt.vfg $manifest $opt.xefg
+        Install-Files $dir $runtimeSource $opt.sr $opt.vfg $manifest $opt.xefg $opt.dml $opt.vsr
     } finally {
         if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
         if ($StageCleanupDir -and (Test-Path -LiteralPath $StageCleanupDir) -and ([IO.Path]::GetFileName($StageCleanupDir) -like 'obs-nr-stage-*')) {
