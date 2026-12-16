@@ -18,6 +18,10 @@ public:
     const char* name() const noexcept override { return "nvidia-vfg-native"; }
     unsigned version_tag() const noexcept override;
     bool faulted() const noexcept override;
+    std::optional<uint32_t> try_reserve_bank() noexcept override;
+    void release_reserved_bank(uint32_t) noexcept override;
+    int64_t cuda_run_start_100ns() const noexcept;
+    std::array<unsigned, 3> last_mode_runs() const noexcept;
     std::optional<FgPairTicket> submit_pair(const FgPairDesc&, unsigned prevIndex, unsigned currIndex) override;
     bool subframe_ready(const FgPairTicket&, uint32_t sub) override;
     bool retired_work_complete(const FgPairTicket&) override;

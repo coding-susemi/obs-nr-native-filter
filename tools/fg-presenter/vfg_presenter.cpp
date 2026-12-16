@@ -1,5 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "native_vfg.h"
+#include "vfg_gpu_present.h"
+#include "vfg_pair_layout.h"
+#include "vfg_cuda_slice_guard.h"
+#include "vfg_display_locked_pacing.h"
+#include "vfg_scanout_telemetry.h"
+#include "vfg_live_timing.h"
+#include "vfg_content_dedup.h"
+#include "vfg_capture_half_rate.h"
+#include "vfg_deadline_wait.h"
+#include "vfg_recovery_budget.h"
+#include "vfg_gpu_overload_guard.h"
+#ifdef OBS_NR_HAS_VFG_DML
+#include "vfg_dml_backend.h"
+#endif
 #ifdef OBS_NR_HAS_RIFE_TRT
 #include "rife_trt_backend.h"
 #endif
@@ -264,6 +278,8 @@ struct PendingPair {
     uint64_t deadlineNs{}, fid{}, hudEpoch{}, extraNs{};
     std::optional<FgPairTicket> ticket{};
     unsigned nextSub{1}, shotParity{};
+    uint64_t stageStart{}, readyAfter{};
+    bool stretched{}, learn{}, originalFallback{};
     bool repeat{}, updateHud{true}, resetHud{}, discontinuity{};
     // Repeats own a presentation slot, never the unique-content anchor.
     const ContentFrame& anchor() const { return repeat ? prevFrame : currFrame; }
@@ -315,24 +331,6 @@ struct HalfRate {
     }
 };
 
-// The HWND runs on another thread. IPC and GPU signals interrupt the nearest
-// presentation deadline; the timed poll also covers missing/coalesced signals.
-void scheduler_wait(uint64_t targetNs, HANDLE timer, const std::array<HANDLE, 3>& sources)
-{
-    const auto now = clock_ns();
-    if (now >= targetNs) return;
-    std::array<HANDLE, 4> handles{};
-    DWORD count = 0;
-    for (const auto h : sources) if (h) handles[count++] = h;
-    const auto remaining = targetNs - now;
-    LARGE_INTEGER due{};
-    due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(1, remaining / 100));
-    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) handles[count++] = timer;
-    if (MsgWaitForMultipleObjects(count, handles.data(), FALSE,
-            static_cast<DWORD>((remaining + ms - 1) / ms), QS_ALLINPUT) == WAIT_FAILED)
-        check(HRESULT_FROM_WIN32(GetLastError()), "scheduler wait");
-}
-
 struct TimerPeriodGuard {
     bool active{};
     TimerPeriodGuard() noexcept : active(timeBeginPeriod(1) == TIMERR_NOERROR) {}
@@ -347,10 +345,10 @@ void frames(Feed& f)
     if (!f.active()) return;
     f.beat();
     f.initializing.store(true);
-    Handle compareReady, paceTimer;
+    Handle compareReady;
+    DeadlineWait paceTimer;
     compareReady.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!compareReady.h) check(HRESULT_FROM_WIN32(GetLastError()), "comparison event");
-    paceTimer.h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (f.view.width < 320 || f.view.height < 180 || f.view.width > 7680 || f.view.height > 4320 ||
         !f.view.generation || !f.view.mapping[0])
         check(E_INVALIDARG, "unsupported session offer");
@@ -361,6 +359,28 @@ void frames(Feed& f)
     const auto requested = f.cliMultiplier <= 1 ? 1u :
         std::clamp<uint32_t>(f.view.multiplier ? f.view.multiplier : f.cliMultiplier, 2, previewLimit);
     auto mult = requested;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 adapterDesc{};
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "adapter factory");
+    check(factory->EnumAdapterByLuid(f.view.adapter, IID_PPV_ARGS(&adapter)), "offered adapter");
+    check(adapter->GetDesc1(&adapterDesc), "offered adapter description");
+    const auto vendor = adapterDesc.VendorId;
+    const bool typed = f.view.shapeFormat && f.view.shapeFormat != DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool hdr = f.view.shapeColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+        f.view.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM || f.view.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    bool preferDml = false;
+#ifdef OBS_NR_HAS_VFG_DML
+    VfgDmlBackend::configure_dred(vendor);
+    preferDml = f.view.backend == Backend::NativeVfg && VfgDmlBackend::supports_vendor(vendor) &&
+        (hdr || vendor == amd_vendor_id || f.view.vfgPerfOptimized) &&
+        is_amd_supported_quality(decode_quality(f.view.quality)) && f.view.dmlRuntimeDir[0] &&
+        (!typed || f.view.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
+#endif
+    if ((hdr || typed) && !preferDml) {
+        mult = 1;
+        fprintf(f.log, "event=local_typed_fallback_1x format=%u\n", f.view.shapeFormat);
+    }
     // XeFG may carry five generated frames (6x); every other backend keeps 4.
     const uint32_t cadenceLimit = f.view.backend == Backend::XeFg ? 6u : max_multiplier;
     // Official XeFG is the 2x path. The runtime is admitted before any GPU
@@ -392,8 +412,11 @@ void frames(Feed& f)
     // DXGI can hold driver interfaces until the swapchain and its GPU
     // resources are released. Keep NVAPI initialized through their teardown.
     std::optional<ReflexContext> reflexOwner;
-    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, mult, !xeFgOwnsPresent);
+    const auto ceiling = mult > 1 ? std::max(mult, pair_ceiling(f.view)) : 1u;
+    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, typed ? 1u : ceiling, !xeFgOwnsPresent);
     Gpu& gpu = *gpuOwner;
+    auto blitOwner = std::make_unique<PresentBlit>(gpu, f.view, ceiling);
+    auto& blit = *blitOwner;
     if (auto* swap = gpu.swapchain()) {
         DXGI_SWAP_CHAIN_DESC1 descriptor{};
         if (SUCCEEDED(swap->GetDesc1(&descriptor))) {
@@ -448,12 +471,14 @@ void frames(Feed& f)
         InterlockedExchange64(&f.view.state, -1);
         ShowWindowAsync(f.window, SW_HIDE);
         (void)gpuOwner.release();
+        (void)blitOwner.release();
         (void)motionOwner.release();
         if (std::uncaught_exceptions() == 0) throw DrainFailure{};
     };
     uint64_t flowUnavailable = 0;
-    const bool hudLockSupported = f.view.backend != Backend::XeFg;
+    const bool hudLockSupported = f.view.backend != Backend::XeFg && !typed;
     const auto work = [&] {
+    const auto* providerRuntime = xefgRuntime.get();
     auto& inputMv = motionOwner->textures;
     auto& inputMvShape = motionOwner->shapes;
     auto& imported = motionOwner->imported;
@@ -489,10 +514,30 @@ void frames(Feed& f)
     } hudUnwind{gpu, drain_failure, f.view.backend != Backend::NativeVfg};
     if (mult > 1) {
         switch (f.view.backend) {
-        case Backend::NativeVfg:
-            backend = std::make_unique<NativeVfg>(f.runtime, gpu, f.view, f.view.gpuShotChange != 0, [&f] { f.beat(); });
+        case Backend::NativeVfg: {
+#ifdef OBS_NR_HAS_VFG_DML
+            if (preferDml) {
+                const std::filesystem::path root(f.view.dmlRuntimeDir);
+                const VfgDmlBackend::Config config{root, root / L"nvVFXVideoFrameGeneration.dll",
+                    f.view.width, f.view.height, gpu.input.front()->GetDesc().Format, f.view.quality,
+                    f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult > 2};
+                std::string reason;
+                backend = VfgDmlBackend::try_create(gpu.drawQueue.Get(), config, nullptr, reason);
+                if (!backend) fprintf(f.log, "event=dml_unavailable reason=%s\n", reason.c_str());
+                f.beat();
+            }
+#endif
+            if (!backend && !hdr && !typed && vendor == 0x10de &&
+                std::filesystem::is_regular_file(std::filesystem::path(f.runtime) / L"NVVideoEffects.dll")) {
+                backend = std::make_unique<NativeVfg>(f.runtime, gpu, f.view, f.view.gpuShotChange != 0, [&f] { f.beat(); });
+            }
+            if (!backend) {
+                mult = 1;
+                fprintf(f.log, "event=local_vfg_fallback_1x hdr=%d vendor=%x\n", hdr, vendor);
+            }
             vfg = backend.get();
             break;
+        }
         case Backend::XeFg: {
             if (!xeFgOwnsPresent || !xefgRuntime) {
                 fprintf(f.log, "event=xefg_unavailable_fallback_1x\n");
@@ -603,6 +648,52 @@ void frames(Feed& f)
     double contentFps = 0;
     auto displayEpoch = f.split.displayEpoch.load();
     auto monitorHz = window_refresh(f.window);
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    ScanoutMonitor scanout(static_cast<double>(frequency.QuadPart));
+    scanout.setNominalRefreshHz(monitorHz);
+    scanout.start(providerRuntime ? providerRuntime->proxy_swapchain() : gpu.swapchain());
+    uint64_t nextScanout = clock_ns() + 200 * ms;
+    DisplayLockedPacing display;
+    LockEarlyAllowance allowance;
+    unsigned displayBatch{};
+    UINT lastPresent{};
+    int64_t lastSubmit{};
+    std::deque<std::pair<int64_t, double>> scanoutDelays;
+    double scanoutP95 = -1;
+    CaptureHalfRate capture;
+    ContentDedup dedup;
+    LiveArrivalSmoother pll;
+    FgRecoveryBudget budget;
+    FgCostSettling settling;
+    GpuOverloadGuard overload;
+    FullTierBackoff backoff(int64_t{f.view.vfgBackoffMaxSec} * 10'000'000);
+    auto* native = dynamic_cast<NativeVfg*>(vfg);
+    if (native) trace(f, "event=cuda_slice_guard low_100ns=%lld high_100ns=%lld\n",
+        CudaSliceGuard::lo100ns, CudaSliceGuard::hi100ns);
+    const auto delayReady = fixture_ms(f.view, L"OBS_NR_TEST_DELAY_READY_MS");
+    const auto delayedSerial = fixture_ms(f.view, L"OBS_NR_TEST_DELAY_SERIAL");
+    const auto fractionalProbe = fixture_ms(f.view, L"OBS_NR_TEST_FRACTIONAL");
+    std::optional<FractionalDivmodAccumulator> fractional;
+    uint32_t lastTarget{}, lastSource{};
+    double presentCost{};
+    uint64_t picture{};
+    const auto resetTiming = [&] {
+        display.reset();
+        allowance.reset();
+        displayBatch = 0;
+        capture.reset();
+        dedup.reset();
+        pll.reset();
+        budget.reset();
+        settling.reset();
+        overload.reset();
+        backoff.clear();
+        fractional.reset();
+        lastPresent = 0;
+        scanoutDelays.clear();
+        scanoutP95 = -1;
+    };
     std::deque<PendingPair> queue;
     ComPtr<ID3D12Fence> pairRetireFence;
     if (vfg) check(gpu.d3d_device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pairRetireFence)),
@@ -626,6 +717,7 @@ void frames(Feed& f)
     uint32_t lastHudPos = UINT32_MAX;
     std::string hudText = "-- FPS", lastHudText;
     auto refresh_hud = [&](bool isOriginal) {
+        if (typed) return;
         ++hudPresentedFrames;
         if (isOriginal) ++hudOrigFrames;
         const uint64_t now = clock_ns();
@@ -687,6 +779,7 @@ void frames(Feed& f)
         if (incoming) { incoming->continuous = false; incoming->compareStart = 0; }
         hudReset = true;
         cadence.reset(); repair.reset(); rate.reset(); liveClock.reset(); halfRate = {};
+        resetTiming();
         transport.reset(); previousObsTick = 0;
         lastOriginalTarget = lastPeriod = lastLockedPeriod = previousRepairedPtsNs = lastChangedNs = 0;
         sawRepeat = staticHold = menuHold = false;
@@ -771,8 +864,10 @@ void frames(Feed& f)
         if (tick <= INT64_MAX) transportNs = transport.observe(static_cast<int64_t>(tick));
         const auto mode = static_cast<DedupMode>(InterlockedCompareExchange(&f.view.dedupMode, 0, 0));
         const bool live = InterlockedCompareExchange(&f.view.liveAnchor, 0, 0) != 0;
-        if (lastMode != mode) { halfRate = {}; rate.reset(); lastMode = mode; }
-        if (wasLive != live) { liveClock.reset(); lastOriginalTarget = 0; wasLive = live; }
+        if (lastMode != mode || wasLive != live) {
+            resetTiming(); halfRate = {}; rate.reset(); liveClock.reset();
+            lastOriginalTarget = 0; lastMode = mode; wasLive = live;
+        }
         incoming.emplace(Incoming{*next.current, telemetry, receivedNs, index, step.continuous, vfg && !backendFault, mode, live,
             next.hasValidSharedMv, step.continuous && previousTransport ? std::optional{previousTransport->index} : std::nullopt});
     };
@@ -782,14 +877,126 @@ void frames(Feed& f)
         const auto& b = p.currFrame.frame;
         const auto& a = p.prevFrame.frame;
         const auto index = p.currFrame.index;
-        if (now > p.deadlineNs) {
+        if (now > p.deadlineNs && !xeFgOwnsPresent && !p.repeat && !p.originalFallback &&
+            now - p.deadlineNs < 30 * ms) {
+            record(f, "expiry_original_fallback", b, &a, 0, p.telemetry);
+            p.originalFallback = true;
+            p.nextSub = p.plan.multiplier;
+            p.plan.originalNs = now;
+            p.deadlineNs += 30 * ms;
+            display.reset();
+        } else if (now > p.deadlineNs) {
             ++summary.dropOrigLate;
             record(f, "drop_original_late", b, nullptr, 0, p.telemetry);
             recover_late(now - p.deadlineNs);
             return true;
         }
-        const auto due = p.due();
+        // Measure completion even for a successor behind a paced original.
+        // Time waiting for the predecessor's display slot is not GPU cost.
+        for (auto& sample : queue) {
+            if (!sample.learn || !sample.ticket) continue;
+            if (now >= sample.readyAfter && vfg->subframe_ready(*sample.ticket, sample.ticket->lastSubmittedSub)) {
+                const double cost = double(now - sample.stageStart) / 1e6;
+                const auto at = to_100ns(now);
+                overload.observeReady(at, cost);
+                const bool warm = settling.observe({false, true, at});
+                budget.complete({cost, true, warm, at, cost});
+                if (!warm) (void)backoff.observe_probe({at, cost, double(sample.plan.periodNs) / 1e6});
+                sample.learn = false;
+            } else wake = std::min(wake, now + 350'000);
+        }
+        const auto mediaDue = p.due();
+        auto due = mediaDue;
+        const auto refresh = scanout.refreshGrid();
+        const DisplayLockedPacing::Grid grid{refresh.lastVblank100ns, refresh.period100ns, refresh.latch100ns};
+        const bool generated = p.ticket && p.nextSub <= p.ticket->lastSubmittedSub;
+        DisplayLockedPacing::EligibilityInput eligibility{};
+        eligibility.appFg = vfg && !vfg->owns_presentation();
+        eligibility.liveStream = wasLive;
+        eligibility.timelinePaced = mediaDue != 0;
+        eligibility.hasLease = p.ticket.has_value();
+        eligibility.batchCount = p.plan.multiplier;
+        eligibility.automaticSync = f.view.pacingMode != 2;
+        eligibility.customOutputRate = p.telemetry.adaptiveFg && p.telemetry.adaptiveTargetFps > 1;
+        eligibility.providerOwnedPresentation = xeFgOwnsPresent;
+        eligibility.gridMeasured = refresh.measured;
+        eligibility.now100ns = to_100ns(now);
+        eligibility.lastVblank100ns = grid.vblank;
+        eligibility.period100ns = grid.period;
+        eligibility.nominalPeriod100ns = refresh.nominalPeriod100ns;
+        eligibility.latch100ns = grid.latch;
+        eligibility.sourceIntervalMs = double(p.plan.periodNs) / 1e6;
+        std::optional<DisplayLockedPacing::Decision> decision;
+        if (DisplayLockedPacing::eligible(eligibility)) {
+            if (displayBatch != p.plan.multiplier) {
+                display.reset();
+                allowance.reset();
+                displayBatch = p.plan.multiplier;
+            }
+            if (display.awaitingScanoutConfirmation())
+                (void)display.confirmPreviousVblank(scanout.confirmedVblank(lastPresent, lastSubmit), grid);
+            DisplayLockedPacing::DecideInput input{to_100ns(mediaDue), to_100ns(now), generated};
+            input.expectedFlip = DisplayLockedPacing::kUnpreparedFlip100ns;
+            input.allowance = allowance.value();
+            input.nextDeadline = generated ? to_100ns(p.plan.target(p.nextSub + 1)) : 0;
+            input.nominalStep = double(to_100ns(p.plan.periodNs)) / p.plan.multiplier / grid.period;
+            decision = display.decide(grid, input);
+            // A predicted miss can move the next output one slot behind
+            // before DXGI reports that the previous flip actually made it.
+            const auto review = display.scanoutReviewTime();
+            if (review > input.now && input.now < input.deadline &&
+                (decision->drop || review < decision->release)) {
+                wake = std::min(wake, from_100ns(std::min(review, input.deadline)));
+                return false;
+            }
+            // On a non-integral panel/output ratio a predicted previous miss
+            // can consume the next slot before its media deadline. Re-anchor
+            // only if the grid still has a distinct reachable refresh.
+            if (decision->drop && !decision->nearIntegerRatio && input.now < input.deadline &&
+                !liveFramesShareRefresh(input.deadline + input.expectedFlip, input.nextDeadline,
+                    grid.vblank, grid.period, grid.latch)) {
+                display.reset();
+                allowance.reset();
+                input.allowance = 0;
+                decision = display.decide(grid, input);
+                trace(f, "event=display_reanchor b=%llu sub=%u\n", b.serial, p.nextSub);
+            }
+            if (decision->drop) {
+                ++summary.subLate;
+                record(f, "drop_vfg_display_slot", b, &a, 0, p.telemetry);
+                ++p.nextSub;
+                return true;
+            }
+            due = from_100ns(decision->release);
+        } else if (display.locked()) {
+            display.reset();
+            allowance.reset();
+        }
         if (now < due) { wake = std::min(wake, due); return false; }
+        if (native) {
+            const auto hold = CudaSliceGuard::holdUntil(native->cuda_run_start_100ns(), to_100ns(now));
+            if (hold && (!decision || hold + DisplayLockedPacing::kUnpreparedFlip100ns <= decision->latest) &&
+                from_100ns(hold) < (generated ? p.plan.target(p.nextSub + 1) : p.deadlineNs)) {
+                trace(f, "event=cuda_slice_hold b=%llu hold_until=%lld\n", b.serial, hold);
+                wake = std::min(wake, from_100ns(hold));
+                return false;
+            }
+        }
+        const auto reportFlip = [&](UINT id) {
+            if (xeFgOwnsPresent) return;
+            if (const auto shown = scanout.confirmedVblank(lastPresent, lastSubmit)) {
+                const auto submitted = double(lastSubmit) * 1e7 / double(frequency.QuadPart);
+                scanoutDelays.emplace_back(shown, (double(shown) - submitted) / 10000.0);
+                if (scanoutDelays.size() > 128) scanoutDelays.pop_front();
+            }
+            lastPresent = id;
+            lastSubmit = static_cast<int64_t>(double(now) * double(frequency.QuadPart) / 1e9);
+            if (decision) {
+                const auto end = to_100ns(clock_ns());
+                display.presented(*decision, grid, {to_100ns(mediaDue), end});
+                if (generated && !p.stretched) allowance.observe(to_100ns(mediaDue) - end);
+            }
+        };
         const auto retry = [&] { wake = std::min(wake, clock_ns() + 350'000); return false; };
         const bool compose = p.telemetry.hudLock && hudEnabled && p.hudEpoch == hudEpoch;
         if (compose && p.updateHud && !p.repeat) {
@@ -800,8 +1007,16 @@ void frames(Feed& f)
         if (p.ticket && p.nextSub <= p.ticket->lastSubmittedSub) {
             const auto& ticket = *p.ticket;
             const unsigned sub = p.nextSub;
-            const auto cutoff = std::min(p.plan.target(sub + 1), p.plan.synthetic_cutoff(sub) + p.extraNs);
-            const bool ready = now < cutoff && vfg->subframe_ready(ticket, sub);
+            const auto next = p.plan.target(sub + 1);
+            const auto usual = std::min(next, p.plan.synthetic_cutoff(sub) + p.extraNs);
+            auto cutoff = usual;
+            if (p.stretched && next > mediaDue) {
+                const auto reserve = std::max<uint64_t>(2'500'000, (next - mediaDue) * 2 / 5);
+                cutoff = std::max(usual, next - reserve);
+                if (now >= usual && f.view.pacingMode != 2 && refresh.measured && liveFramesShareRefresh(to_100ns(now),
+                    to_100ns(next), grid.vblank, grid.period, grid.latch)) cutoff = usual;
+            }
+            const bool ready = now >= p.readyAfter && now < cutoff && vfg->subframe_ready(ticket, sub);
             if (now < cutoff && !ready) { wake = std::min(wake, cutoff); return retry(); }
             if (ready) {
                 refresh_hud(false);
@@ -812,20 +1027,41 @@ void frames(Feed& f)
                 const Gpu::SyntheticFrame synthetic{texture, [&](ID3D12GraphicsCommandList* cmd) {
                     vfg->resolve_subframe(cmd, ticket, texture, sub);
                 }, ticket.prevIndex, ticket.currIndex, f.view.gpuShotChange != 0, p.shotParity, compose, sub - 1, ticket.slotParity};
-                const auto id = gpu.try_present_synthetic(synthetic, cutoff, split ? static_cast<int>(index) : -1,
-                    split ? f.split.current() : 50, split && f.split.swapped());
-                if (id) ++summary.subOk;
-                else ++summary.subBusy;
+                std::optional<UINT> id;
+                if (blit.source) {
+                    if (gpu.commands_ready() && blit.acquire(cutoff)) {
+                        const auto submitted = gpu.record_draw([&](auto* cmd) {
+                            auto* resolved = gpu.record_synthetic_display(cmd, synthetic);
+                            gpu.record_present_copy(cmd, {resolved, blit.source.Get(), split ? static_cast<int>(index) : -1,
+                                split ? f.split.current() : 50, split && f.split.swapped()});
+                            blit.record(cmd, gpu.swapchain());
+                        });
+                        if (submitted) {
+                            gpu.mark_inputs_read(ticket.prevIndex, ticket.currIndex, submitted);
+                            id = blit.flip(gpu.swapchain());
+                        }
+                    }
+                } else {
+                    id = gpu.try_present_synthetic(synthetic, cutoff, split ? static_cast<int>(index) : -1,
+                        split ? f.split.current() : 50, split && f.split.swapped());
+                }
+                if (id) {
+                    ++summary.subOk;
+                    reportFlip(*id);
+                    if (now >= usual) record(f, "expiry_salvage", b, &a, *id, p.telemetry);
+                } else ++summary.subBusy;
                 reflex.oob_marker(ReflexMarker::OutOfBandPresentEnd, p.fid, sub);
                 record(f, id ? "present_vfg_subframe" : "drop_vfg_present_busy", b, &a, id.value_or(0), p.telemetry, now - due);
             } else {
                 ++summary.subLate;
                 record(f, "drop_vfg_subframe_late", b, &a, 0, p.telemetry);
+                if (sub == ticket.lastSubmittedSub)
+                    record(f, "expiry_original_fallback", b, &a, 0, p.telemetry);
             }
             ++p.nextSub;
             return true;
         }
-        if (!gpu.commands_ready()) return retry();
+        if (!gpu.commands_ready() || (blit.source && !blit.acquire(0))) return retry();
         if (!shown) { PostMessageW(f.window, reveal, 0, 0); shown = true; }
         refresh_hud(true);
         if (!p.repeat) reflex.marker(ReflexMarker::PresentStart, p.fid);
@@ -850,14 +1086,31 @@ void frames(Feed& f)
             const uint32_t emitted = vfg->last_presented_count();
             if (emitted > 1) hudPresentedFrames += emitted - 1;
         } else {
-            pid = gpu.present(gpu.input[index].Get(), false, split ? static_cast<int>(index) : -1,
-                split ? f.split.current() : 50, split && f.split.swapped());
+            uint64_t start{}, finish{};
+            if (blit.source) {
+                const auto submitted = gpu.record_draw([&](auto* cmd) {
+                    gpu.record_present_copy(cmd, {gpu.input[index].Get(), blit.source.Get(),
+                        split ? static_cast<int>(index) : -1, split ? f.split.current() : 50, split && f.split.swapped()});
+                    blit.record(cmd, gpu.swapchain());
+                });
+                if (!submitted) return retry();
+                gpu.mark_inputs_read(index, index, submitted);
+                start = clock_ns();
+                pid = blit.flip(gpu.swapchain());
+                finish = clock_ns();
+            } else {
+                pid = gpu.present(gpu.input[index].Get(), false, split ? static_cast<int>(index) : -1,
+                    split ? f.split.current() : 50, split && f.split.swapped());
+                start = gpu.last_present_start_ns();
+                finish = gpu.last_present_end_ns();
+            }
+            presentCost += .1 * (double(finish - start) / 1e6 - presentCost);
             trace(f, "event=present_timing pid=%lu generation=%llu present_id=%u b=%llu present_start_ns=%llu present_end_ns=%llu\n",
                 GetCurrentProcessId(), static_cast<unsigned long long>(b.generation), pid,
                 static_cast<unsigned long long>(b.serial),
-                static_cast<unsigned long long>(gpu.last_present_start_ns()),
-                static_cast<unsigned long long>(gpu.last_present_end_ns()));
+                static_cast<unsigned long long>(start), static_cast<unsigned long long>(finish));
         }
+        reportFlip(pid);
         if (!p.repeat) reflex.marker(ReflexMarker::PresentEnd, p.fid);
         record(f, p.repeat ? split ? "present_repeat_split" : "present_repeat_original" : "present_original", b, nullptr, pid, p.telemetry);
         if (!p.repeat) {
@@ -962,7 +1215,22 @@ void frames(Feed& f)
         previousObsTick = tick;
         const bool held = interpolate && !split && same && lastChangedNs && b.timestampNs >= lastChangedNs &&
             b.timestampNs - lastChangedNs >= 120 * ms;
-        const bool skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
+        const bool captureTiming = live && !xefg && mode != DedupMode::OffExact;
+        const auto transportTicks = to_100ns(interval ? interval : uint64_t(transportNs));
+        if (!same) ++picture;
+        ContentDedup::Decision content{};
+        bool skip{};
+        if (captureTiming) {
+            const auto pts = to_100ns(b.timestampNs);
+            content = dedup.observe(&picture, pts, transportTicks, !continuous, 0, b.serial, true);
+            if (transport60 && (fixed || mode == DedupMode::Adaptive60To30)) {
+                capture.setSkipRepeats(!fixed);
+                skip = !capture.accept(pts, transportTicks, !continuous, &picture, b.serial, nrDedupReused);
+                skip |= nrDedupReused || (!fixed && !content.keep);
+            } else skip = !content.keep;
+        } else {
+            skip = halfRate.skip(transport60 ? mode : DedupMode::OffExact, b.serial, same, nrDedupReused);
+        }
         ++dedupSamples;
         const auto& flow = imported[index];
         const bool flowCut = telemetry.shotCut || flow.shotCut;
@@ -992,7 +1260,7 @@ void frames(Feed& f)
                 }
             }
             record_input(same ? "repeat_input" : "decimate_input");
-            if (!interpolate || split || held) {
+            if (!interpolate || split || (held && (!captureTiming || content.holdInterval))) {
                 auto& p = queue.emplace_back(PendingPair{*anchor, {b, index}, telemetry, {}, b.arrivalNs + 50 * ms});
                 p.repeat = true;
                 menuHold |= held;
@@ -1028,6 +1296,13 @@ void frames(Feed& f)
         const bool useObsTick = mode == DedupMode::OffExact && b.obsTick != 0;
         auto timestamp = useObsTick ? b.obsTick : b.timestampNs;
         auto phaseArrivalNs = b.arrivalNs;
+        if (captureTiming && content.keep && !repairing) {
+            timestamp = from_100ns(content.contentPts);
+            phaseArrivalNs = from_100ns(pll.anchor(to_100ns(b.timestampNs), to_100ns(b.arrivalNs),
+                transportTicks, 0) + content.contentPts - to_100ns(b.timestampNs));
+            if (content.holdInterval)
+                phaseArrivalNs = std::max(phaseArrivalNs, lastOriginalTarget + from_100ns(dedup.holdCadence(transportTicks)));
+        }
         if (repairing) {
             if (timestamp > INT64_MAX || phaseArrivalNs > INT64_MAX) { record_input(); return true; }
             const auto raw = static_cast<int64_t>(timestamp);
@@ -1072,7 +1347,8 @@ void frames(Feed& f)
             else if (provisional_60hz(previous, timestamp, sawRepeat)) period = period_60hz;
         }
         bool variable = false;
-        if (interpolate && halfRate.first) period = period_30hz;
+        if (interpolate && (halfRate.first || (captureTiming && transport60 &&
+            (fixed || mode == DedupMode::Adaptive60To30)))) period = period_30hz;
         else if (!period && interpolate && mode != DedupMode::OffExact && previous && timestamp > previous) {
             period = timestamp - previous;
             variable = true;
@@ -1083,10 +1359,6 @@ void frames(Feed& f)
             wasAdaptive = adaptive;
         }
         if (adaptive && interpolate) {
-            if (const auto epoch = f.split.displayEpoch.load(); epoch != displayEpoch) {
-                displayEpoch = epoch;
-                monitorHz = window_refresh(f.window);
-            }
             // The stock adaptive selector caps XeFG at 2x because the stock
             // provider only offers that count. The opt-in session carries the
             // configured total instead, so cadence and provider agree; every
@@ -1098,6 +1370,34 @@ void frames(Feed& f)
             telemetry.multiplier = multiplierGate.update(selected, static_cast<int64_t>(b.timestampNs / 100));
             if (contentFps > 0 && !halfRate.first)
                 period = static_cast<uint64_t>(std::clamp(1e9 / contentFps, 7'500'000.0, 50'000'000.0) + 0.5);
+        }
+        const bool localVfg = interpolate && f.view.backend == Backend::NativeVfg;
+        const auto gap = anchor && b.timestampNs > anchor->frame.timestampNs ? b.timestampNs - anchor->frame.timestampNs : 0;
+        const bool stretched = captureTiming && continuous && transport60 && mode == DedupMode::Adaptive60To30 &&
+            !same && !flowCut && gap > period_30hz * 5 / 4 && gap <= period_30hz * 7 / 4;
+        const bool promoted = stretched && localVfg && f.view.fgSmooth && mult == 2 && telemetry.multiplier == 2;
+        PairPlan steps{};
+        if (stretched) {
+            period = std::min(gap, cadence_max_interval_live_ns);
+            variable = true;
+            if (promoted) telemetry.multiplier = 3;
+            if (f.view.backend == Backend::RifeTrt) telemetry.multiplier = 2;
+        } else if (localVfg && adaptive && telemetry.adaptiveTargetFps > 1 && period && anchor) {
+            const auto target = static_cast<uint32_t>(telemetry.adaptiveTargetFps);
+            const auto source = static_cast<uint32_t>(std::llround(1e9 / double(period)));
+            if (source && target > source && target < source * mult && target % source) {
+                if (!fractional || target != lastTarget || source != lastSource)
+                    fractional.emplace(target, source);
+                lastTarget = target;
+                lastSource = source;
+                const auto schedule = fractional->next_pair();
+                steps = {schedule.generatedCount, schedule.timesteps};
+                telemetry.multiplier = schedule.totalFrames;
+            } else fractional.reset();
+        }
+        if (fractionalProbe && localVfg && mult == 4) {
+            steps = {3, {.06f, .20f, .70f}};
+            telemetry.multiplier = 4;
         }
         const auto activeMult = telemetry.multiplier;
         // Consult the last *scheduled* target, not just the last original already displayed.
@@ -1115,7 +1415,7 @@ void frames(Feed& f)
             // phase on top would reintroduce the source cadence the repair
             // removes, so the repaired cadence plan keeps the target. The clock
             // still observes every original, and a held frame probes admission.
-            if (plan.originalNs && !repairing)
+            if (plan.originalNs && !repairing && !captureTiming)
                 plan.originalNs = std::max(b.arrivalNs, timing.anchorNs + phase);
         }
         // A bunched callback can reseed the cadence estimator before the front
@@ -1128,6 +1428,7 @@ void frames(Feed& f)
         const ContentFrame current{b, index};
         auto& pending = queue.emplace_back(PendingPair{anchor.value_or(current), current, telemetry, plan, 0, fid, hudEpoch});
         pending.shotParity = shotParity;
+        pending.stretched = stretched;
         pending.resetHud = hudReset || telemetry.shotCut || !anchor;
         pending.discontinuity = !continuous;
         if (telemetry.hudLock) hudReset = false;
@@ -1146,21 +1447,68 @@ void frames(Feed& f)
             const auto& a = anchor->frame;
             const auto stageStart = clock_ns();
             const bool pairLate = stageStart >= plan.synthetic_cutoff(activeMult - 1);
+            const auto at = to_100ns(stageStart);
+            const auto nominal = double(period) / 1e6;
+            bool stepDown = false;
+            if (localVfg && !promoted && !pairLate) {
+                (void)backoff.check_nominal_growth(nominal);
+                const auto grid = scanout.refreshGrid();
+                const auto changed = overload.update({at, nominal, budget.limited(), -1, continuous,
+                    scanoutP95, grid.period100ns / 10000.0});
+                if (changed) trace(f, "event=gpu_overload engaged=%d\n", overload.engaged());
+                stepDown = overload.engaged() || backoff.cooling(at) ||
+                    !budget.admit({at, to_100ns(plan.target(activeMult - 1)), 0, presentCost}) ||
+                    !budget.sustainableForInterval({at, to_100ns(period), presentCost});
+                if (stepDown) {
+                    budget.noteStepDown(at);
+                    if (!backoff.cooling(at) && backoff.note_step_down(at, nominal))
+                        trace(f, "event=backoff_begin b=%llu until=%lld\n", b.serial, backoff.cooldown_until());
+                } else {
+                    if (backoff.backoff_shift() && !backoff.probe_active())
+                        trace(f, "event=backoff_recovery b=%llu\n", b.serial);
+                    if (!backoff.probe_active()) backoff.note_admitted();
+                    budget.noteFullEval(at);
+                }
+            }
             FgPairDesc pair{gpu.input[anchor->index].Get(), gpu.input[index].Get(), a.serial, b.serial, activeMult,
                 !continuous, telemetry.shotCut, imported[index],
                 [&] { record(f, "stage_queued", b, &a, 0, telemetry, clock_ns() - stageStart); },
                 {}, overlap};
-            if (f.trace.enabled && overlap) {
-                pair.onEnqueued = [&f, b, a, telemetry](uint64_t workNs, uint64_t endNs) {
-                    record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs, endNs);
-                };
-            } else if (f.trace.enabled) {
-                pair.onEnqueued = [&](uint64_t workNs, uint64_t endNs) {
-                    record(f, "cuda_enqueued", b, &a, 0, telemetry, workNs, endNs);
+            pair.plan = steps;
+            pair.cutSlot = shotParity;
+            const PairLayout layout{decode_quality(f.view.quality), mult > 2};
+            pair.mixedForBudget = stepDown && layout.mixed_for_budget(activeMult);
+            if (f.trace.enabled) {
+                pair.onEnqueued = [&f, b, a, telemetry, native](uint64_t workNs, uint64_t endNs) {
+                    record(f, native ? "cuda_enqueued" : "provider_enqueued", b, &a, 0, telemetry, workNs, endNs);
+                    if (native) {
+                        const auto runs = native->last_mode_runs();
+                        trace(f, "event=cuda_modes b=%llu low=%u med=%u high=%u\n", b.serial, runs[0], runs[1], runs[2]);
+                    }
                 };
             }
-            if (const auto ticket = pairLate ? std::nullopt : vfg->try_submit_pair(pair, anchor->index, index)) {
+            const bool skipPair = pairLate || (stepDown && !pair.mixedForBudget);
+            if (localVfg && !skipPair) pair.reservedBank = vfg->try_reserve_bank();
+            const auto ticket = skipPair || (localVfg && !pair.reservedBank) ? std::nullopt :
+                vfg->try_submit_pair(pair, anchor->index, index);
+            if (!ticket && pair.reservedBank) vfg->release_reserved_bank(*pair.reservedBank);
+            if (ticket) {
                 pending.ticket.emplace(*ticket);
+#ifdef OBS_NR_HAS_VFG_DML
+                if (auto* dml = dynamic_cast<VfgDmlBackend*>(vfg)) {
+                    gpu.mark_external_inputs_read(anchor->index, index);
+                    const auto stats = dml->last_pair_stats();
+                    trace(f, "event=dml_pair b=%llu high=%u med=%u count=%u\n",
+                        b.serial, stats.highBackboneRuns, stats.medBackboneRuns, ticket->lastSubmittedSub);
+                }
+#endif
+                pending.stageStart = stageStart;
+                pending.learn = localVfg && !promoted && !stepDown;
+                if (delayReady && b.serial == delayedSerial)
+                    pending.readyAfter = (stretched ? plan.target(1) : stageStart) + delayReady * ms;
+                if (promoted) trace(f, "event=fg_smooth_3x b=%llu gap_ns=%llu learn=%d\n", b.serial, gap, pending.learn);
+                if (steps.count) trace(f, "event=fractional b=%llu count=%u t=%.2f,%.2f,%.2f\n",
+                    b.serial, steps.count, steps.timesteps[0], steps.timesteps[1], steps.timesteps[2]);
                 if (overlap) {
                     ++summary.tailEnqueues;
                     trace(f, "event=tail_staged b=%llu predecessor_b=%llu stage_start_ns=%llu stage_return_ns=%llu "
@@ -1172,7 +1520,8 @@ void frames(Feed& f)
                     b.serial, ticket->slotParity, shotParity, queue.size(), lastRetire[ticket->slotParity], pairRetireFence->GetCompletedValue());
             } else {
                 const bool waiting = std::any_of(retired.begin(), retired.end(), [](const auto& bank) { return bank.has_value(); });
-                record(f, pairLate ? "drop_vfg_pair_late" : waiting ? "drop_vfg_gpu_busy" : "drop_vfg_stage_busy", b, &a, 0, pending.telemetry);
+                record(f, stepDown ? "drop_vfg_budget" : pairLate ? "drop_vfg_pair_late" :
+                    waiting ? "drop_vfg_gpu_busy" : "drop_vfg_stage_busy", b, &a, 0, pending.telemetry);
             }
         } else if (vfg && !continuous) record(f, "drop_vfg_discontinuity", b, nullptr, 0, telemetry);
         reflex.marker(ReflexMarker::RenderSubmitEnd, fid);
@@ -1195,6 +1544,35 @@ void frames(Feed& f)
             fprintf(f.log, "event=display_affinity affinity=0x%lX\n", static_cast<DWORD>(aff));
         sync_reflex(); sync_affinity(); sync_hud_lock();
         const auto now = clock_ns();
+        if (now >= nextScanout) {
+            if (const auto epoch = f.split.displayEpoch.load(); epoch != displayEpoch) {
+                displayEpoch = epoch;
+                monitorHz = window_refresh(f.window);
+                scanout.setNominalRefreshHz(monitorHz);
+                scanout.reset();
+                resetTiming();
+            }
+            while (!scanoutDelays.empty() && to_100ns(now) - scanoutDelays.front().first > 10'000'000)
+                scanoutDelays.pop_front();
+            scanoutP95 = -1;
+            if (scanoutDelays.size() >= 3) {
+                std::array<double, 128> samples{};
+                std::transform(scanoutDelays.begin(), scanoutDelays.end(), samples.begin(),
+                    [](const auto& sample) { return sample.second; });
+                const auto rank = (scanoutDelays.size() * 95 + 99) / 100 - 1;
+                std::nth_element(samples.begin(), samples.begin() + rank, samples.begin() + scanoutDelays.size());
+                scanoutP95 = samples[rank];
+            }
+            if (f.trace.enabled) {
+                LARGE_INTEGER qpc{};
+                QueryPerformanceCounter(&qpc);
+                const auto report = scanout.snapshot(qpc.QuadPart, scanout.isRunning());
+                trace(f, "event=scanout provider=%s supported=%d displayed=%llu repeats=%llu drops=%llu fps=%.3f p95_ms=%.3f\n",
+                    xeFgOwnsPresent ? "xefg" : "local", report.supported, report.displayedTotal, report.repeatsTotal,
+                    report.dropsTotal, report.fps, scanoutP95);
+            }
+            nextScanout = now + 200 * ms;
+        }
         if (summarizeFrames && now - summaryStart >= 5000 * ms) {
             fprintf(f.log, "event=vfg_frame_summary window_ms=%llu backend=%s originals=%llu repeats=%llu decimated=%llu "
                 "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f tail_enqueues=%llu\n",
@@ -1210,7 +1588,7 @@ void frames(Feed& f)
             const auto completed = pairRetireFence->GetCompletedValue();
             if (completed == UINT64_MAX) check(DXGI_ERROR_DEVICE_REMOVED, "pair retirement device lost");
             if (completed >= bank->value && (backendFault ||
-                    vfg->subframe_ready(bank->ticket, bank->ticket.lastSubmittedSub))) {
+                vfg->retired_work_complete(bank->ticket))) {
                 bank.reset();
             } else if (now - bank->since >= 1500 * ms) {
                 if (!recoverySince) {
@@ -1240,7 +1618,8 @@ void frames(Feed& f)
             if (incoming && canQueue) wake = std::min(wake, clock_ns() + 350'000);
         }
         f.beat();
-        scheduler_wait(wake, paceTimer.h, {f.parent, consumer.frame_event(), compareReady.h});
+        (void)paceTimer.until(to_100ns(wake), [&] { return !f.active(); },
+            {consumer.frame_event(), compareReady.h, f.parent});
     }
     drain(state(f.view) == 2 ? "resize" : "stop");
     if (incoming) record(f, "input", incoming->copy.frame, nullptr, 0, incoming->telemetry, 0, incoming->receivedNs);
@@ -1359,7 +1738,9 @@ int wmain(int argc, wchar_t** argv)
         GetCurrentProcessId(), static_cast<unsigned long long>(view->launchEpoch));
 
     // Wait briefly for offer() if monitorId is supplied through Session
-    while (state(*view) == 0 && WaitForSingleObject(parent.h, 0) == WAIT_TIMEOUT) Sleep(2);
+    DeadlineWait offerWait;
+    while (state(*view) == 0 && WaitForSingleObject(parent.h, 0) == WAIT_TIMEOUT)
+        (void)offerWait.slice(2.0, {parent.h});
     if (state(*view) < 0) return 0;
 
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {

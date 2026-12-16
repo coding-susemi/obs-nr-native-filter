@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "native_vfg.h"
+#include "vfg_ampere_compat.h"
+#include "vfg_flow_scale_patch.h"
+#include "vfg_pair_layout.h"
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -88,6 +92,16 @@ static_assert(offsetof(CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC, flags) == 24);
 static_assert(sizeof(CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS) == 144);
 static_assert(offsetof(CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS, params.fence.value) == 0);
 static_assert(offsetof(CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS, flags) == 72);
+struct CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS {
+    struct {
+        struct { uint64_t value; } fence;
+        uint64_t nvSciSync, keyedMutex;
+        unsigned reserved[12];
+    } params;
+    unsigned flags, reserved[16];
+};
+static_assert(sizeof(CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS) == 144);
+static_assert(offsetof(CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS, flags) == 72);
 
 struct NativeVfg::Impl {
     std::vector<HMODULE> libraries;
@@ -103,7 +117,8 @@ struct NativeVfg::Impl {
     CUresult (__stdcall* cuCtxPopCurrent)(CUcontext*){};
     CUresult (__stdcall* cuStreamCreate)(CUstream*, unsigned int){};
     CUresult (__stdcall* cuStreamDestroy)(CUstream){};
-    CUresult (__stdcall* cuStreamQuery)(CUstream){};
+    CUresult (__stdcall* cuSignalExternalSemaphoresAsync)(const CUexternalSemaphore*,
+        const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS*, unsigned, CUstream){};
     CUresult (__stdcall* cuEventCreate)(CUevent*, unsigned int){};
     CUresult (__stdcall* cuEventDestroy)(CUevent){};
     CUresult (__stdcall* cuEventRecord)(CUevent, CUstream){};
@@ -146,12 +161,19 @@ struct NativeVfg::Impl {
         std::array<CUevent, max_fractional_multiplier> subEvents{};
         std::optional<FgPairTicket> activePair;
         bool retired{true};
+        bool reserved{};
         ComPtr<ID3D12Fence> consumeFence;
         uint64_t consumeValue{};
     };
     Gpu& gpu;
     std::array<PairBank, batch_capacity> banks;
     ComPtr<ID3D12Fence> stageFence;
+    ComPtr<ID3D12Fence> completionFence;
+    Handle completionEvent;
+    CUexternalSemaphore completionSemaphore{};
+    uint64_t completionValue{};
+    std::atomic<int64_t> runStart{};
+    std::array<unsigned, 3> modeRuns{};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 
     CUdevice device{};
@@ -159,9 +181,12 @@ struct NativeVfg::Impl {
     CUstream stream{};
     CUexternalSemaphore stageSemaphore{};
     bool retained{};
-    void* effect{};
+    VfgAmpereCompat ampere;
+    VfgFlowScalePatch flow;
+    std::array<void*, 2> effects{};
+    const PairLayout layout;
     const uint32_t ceiling;
-    uint32_t activeMultiplier;
+    std::array<uint32_t, 2> activeMultiplier;
     uint64_t nextPairId{};
     bool failed{}, pending{};
     unsigned version{};
@@ -182,7 +207,8 @@ struct NativeVfg::Impl {
         return true;
     }
 
-    Impl(Gpu& owner, uint32_t limit) : gpu(owner), ceiling(limit), activeMultiplier(limit) {}
+    Impl(Gpu& owner, uint32_t limit, Quality quality)
+        : gpu(owner), layout{quality, limit > 2}, ceiling(limit), activeMultiplier{limit, limit} {}
 
     void cu_check(CUresult r, const char* op) const
     {
@@ -258,7 +284,8 @@ struct NativeVfg::Impl {
             CUcontext prev{};
             if (cuCtxPushCurrent(cudaContext) == CUDA_SUCCESS) {
                 if (stageSemaphore) (void)cuDestroyExternalSemaphore(stageSemaphore);
-                if (effect && destroyEffect) destroyEffect(effect);
+                if (completionSemaphore) (void)cuDestroyExternalSemaphore(completionSemaphore);
+                for (auto* effect : effects) if (effect && destroyEffect) destroyEffect(effect);
                 for (auto& bank : banks) {
                     for (size_t i = 0; i < bank.mappedCount; ++i) {
                         if (bank.mapped[i].image && imageDestroy) imageDestroy(bank.mapped[i].image);
@@ -275,6 +302,8 @@ struct NativeVfg::Impl {
             }
             if (cuDevicePrimaryCtxRelease) (void)cuDevicePrimaryCtxRelease(device);
         }
+        const bool flowRestored = flow.reset();
+        if (!ampere.reset() || !flowRestored) return;
         for (auto it = libraries.rbegin(); it != libraries.rend(); ++it) FreeLibrary(*it);
     }
 };

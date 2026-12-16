@@ -30,9 +30,14 @@ HMODULE load_dll(const fs::path& path, const char* op)
 
 NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& session, bool gpuShotChange,
     const std::function<void()>& beat)
-    : impl_(std::make_unique<Impl>(gpu, std::clamp<uint32_t>(session.multiplier, 2, max_fractional_multiplier)))
+    : impl_(std::make_unique<Impl>(gpu, std::clamp<uint32_t>(pair_ceiling(session), 2, max_fractional_multiplier),
+        decode_quality(session.quality)))
 {
     auto& p = *impl_;
+    if (gpu.input.front()->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        (session.shapeFormat && session.shapeFormat != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        session.shapeColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        check(E_INVALIDARG, "Native CUDA VFG requires SDR RGBA8");
     HMODULE nvcuda = LoadLibraryW(L"nvcuda.dll");
     if (!nvcuda) check(HRESULT_FROM_WIN32(GetLastError()), "load nvcuda.dll");
     p.libraries.push_back(nvcuda);
@@ -48,7 +53,8 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
     p.cuCtxPopCurrent = bind_sym<decltype(p.cuCtxPopCurrent)>(nvcuda, "cuCtxPopCurrent_v2");
     p.cuStreamCreate = bind_sym<decltype(p.cuStreamCreate)>(nvcuda, "cuStreamCreate");
     p.cuStreamDestroy = bind_sym<decltype(p.cuStreamDestroy)>(nvcuda, "cuStreamDestroy_v2");
-    p.cuStreamQuery = bind_sym<decltype(p.cuStreamQuery)>(nvcuda, "cuStreamQuery");
+    p.cuSignalExternalSemaphoresAsync = bind_sym<decltype(p.cuSignalExternalSemaphoresAsync)>(
+        nvcuda, "cuSignalExternalSemaphoresAsync");
     p.cuEventCreate = bind_sym<decltype(p.cuEventCreate)>(nvcuda, "cuEventCreate");
     p.cuEventDestroy = bind_sym<decltype(p.cuEventDestroy)>(nvcuda, "cuEventDestroy_v2");
     p.cuEventRecord = bind_sym<decltype(p.cuEventRecord)>(nvcuda, "cuEventRecord");
@@ -82,26 +88,32 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
     int major = 0, minor = 0;
     p.cu_check(p.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, p.device), "compute major");
     p.cu_check(p.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, p.device), "compute minor");
-    if (major < 8 || (major == 8 && minor < 9)) {
-        // Ada (8.9) and Blackwell (10+) supported natively without binary patches.
-        check(E_NOTIMPL, "NVIDIA VFG native path requires Ada (RTX 40) or newer");
-    }
+    const bool ampere = vfgAmpereArchitecture(major, minor);
+    if (!ampere && !vfgNativeArchitecture(major, minor))
+        check(E_NOTIMPL, "Unsupported NVIDIA VFG architecture");
+    const auto modelPath = runtimeDir / L"nvVFXVideoFrameGeneration.dll";
+    auto verified = verified_vfg_file(modelPath);
+    if (!verified || VfgFlowScalePatch::restoreUncertain() || VfgAmpereCompat::restoreUncertain())
+        check(E_FAIL, "Unverified VFG runtime");
 
     p.cu_check(p.cuDevicePrimaryCtxRetain(&p.cudaContext, p.device), "cuDevicePrimaryCtxRetain");
     p.retained = true;
     Impl::CtxGuard ctx(p);
     p.cu_check(p.cuStreamCreate(&p.stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
-    {
+    const auto importFence = [&](ComPtr<ID3D12Fence>& fence, CUexternalSemaphore& semaphore) {
         Handle fenceHandle;
-        check(gpu.d3d_device()->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&p.stageFence)),
-            "CUDA staging fence");
-        check(gpu.d3d_device()->CreateSharedHandle(p.stageFence.Get(), nullptr, GENERIC_ALL, nullptr, &fenceHandle.h),
-            "CUDA staging fence NT handle");
+        check(gpu.d3d_device()->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)), "CUDA fence");
+        check(gpu.d3d_device()->CreateSharedHandle(fence.Get(), nullptr, GENERIC_ALL, nullptr, &fenceHandle.h),
+            "CUDA fence NT handle");
         CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC desc{};
         desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
         desc.handle.win32.handle = fenceHandle.h;
-        p.cu_check(p.cuImportExternalSemaphore(&p.stageSemaphore, &desc), "cuImportExternalSemaphore");
-    }
+        p.cu_check(p.cuImportExternalSemaphore(&semaphore, &desc), "cuImportExternalSemaphore");
+    };
+    importFence(p.stageFence, p.stageSemaphore);
+    importFence(p.completionFence, p.completionSemaphore);
+    p.completionEvent.h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!p.completionEvent.h) check(HRESULT_FROM_WIN32(GetLastError()), "CUDA completion event");
     for (auto& bank : p.banks) {
         for (uint32_t s = 1; s < p.ceiling; ++s) {
             p.cu_check(p.cuEventCreate(&bank.subEvents[s], 2u /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
@@ -120,6 +132,15 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
         if (beat) beat();
     }
 
+    const auto model = p.libraries.back();
+    std::array<wchar_t, 32768> loaded{};
+    const auto length = GetModuleFileNameW(model, loaded.data(), static_cast<DWORD>(loaded.size()));
+    if (!length || length >= loaded.size() || !fs::equivalent(modelPath, loaded.data()))
+        check(E_FAIL, "VFG runtime path mismatch");
+    std::string reason;
+    if (ampere && !p.ampere.install(model, nvcuda, p.device, reason)) check(E_FAIL, reason.c_str());
+    if (p.layout.mode(0) == 2 && session.vfgFlowResolution && session.vfgFlowResolution < 540 &&
+        !p.flow.apply(model, session.vfgFlowResolution)) check(E_FAIL, "VFG High flow scale");
     p.createEffect = bind_sym<decltype(p.createEffect)>(core, "NvVFX_CreateEffect");
     p.destroyEffect = bind_sym<decltype(p.destroyEffect)>(core, "NvVFX_DestroyEffect");
     p.setU32 = bind_sym<decltype(p.setU32)>(core, "NvVFX_SetU32");
@@ -184,21 +205,23 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
         }
     }
 
-    const auto mode = static_cast<unsigned>(decode_quality(session.quality));
-    p.cv_check(p.createEffect("VideoFrameGeneration", &p.effect), "NvVFX_CreateEffect");
-    p.cv_check(p.setStream(p.effect, "CudaStream", p.stream), "NvVFX_SetCudaStream");
-    p.cv_check(p.setU32(p.effect, "InputWidth", session.width), "InputWidth");
-    p.cv_check(p.setU32(p.effect, "InputHeight", session.height), "InputHeight");
-    p.cv_check(p.setU32(p.effect, "Mode", mode), "Mode");
-    p.cv_check(p.setU32(p.effect, "AutomaticShotChangeDetectionEnabled", gpuShotChange ? 0u : 1u),
-        "AutomaticShotChangeDetectionEnabled");
-    p.cv_check(p.setImage(p.effect, "SrcImage0", p.banks[0].mapped[0].image), "initial SrcImage0");
-    p.cv_check(p.setImage(p.effect, "SrcImage1", p.banks[0].mapped[1].image), "initial SrcImage1");
-    if (beat) beat();
-    p.cv_check(p.loadEffect(p.effect), "NvVFX_Load");
-    if (beat) beat();
-    p.cv_check(p.setImage(p.effect, "DstImage0", p.banks[0].mapped[2].image), "initial DstImage0");
-    p.cv_check(p.setU32(p.effect, "FrameMultiplier", p.activeMultiplier), "initial FrameMultiplier");
+    for (unsigned i = 0; i < p.layout.effect_count(); ++i) {
+        auto& effect = p.effects[i];
+        p.cv_check(p.createEffect("VideoFrameGeneration", &effect), "NvVFX_CreateEffect");
+        p.cv_check(p.setStream(effect, "CudaStream", p.stream), "NvVFX_SetCudaStream");
+        p.cv_check(p.setU32(effect, "InputWidth", session.width), "InputWidth");
+        p.cv_check(p.setU32(effect, "InputHeight", session.height), "InputHeight");
+        p.cv_check(p.setU32(effect, "Mode", p.layout.mode(i)), "Mode");
+        p.cv_check(p.setU32(effect, "AutomaticShotChangeDetectionEnabled", gpuShotChange ? 0u : 1u),
+            "AutomaticShotChangeDetectionEnabled");
+        p.cv_check(p.setImage(effect, "SrcImage0", p.banks[0].mapped[0].image), "initial SrcImage0");
+        p.cv_check(p.setImage(effect, "SrcImage1", p.banks[0].mapped[1].image), "initial SrcImage1");
+        if (beat) beat();
+        p.cv_check(p.loadEffect(effect), "NvVFX_Load");
+        if (beat) beat();
+        p.cv_check(p.setImage(effect, "DstImage0", p.banks[0].mapped[2].image), "initial DstImage0");
+        p.cv_check(p.setU32(effect, "FrameMultiplier", p.ceiling), "initial FrameMultiplier");
+    }
 }
 
 NativeVfg::~NativeVfg()

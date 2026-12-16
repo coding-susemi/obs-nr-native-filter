@@ -7,7 +7,31 @@
 # VEYRA_PACING_SOURCES and register their test targets here; VeyraPort.cmake
 # fans the sources out to the K-1 targets.
 
-set(VEYRA_PACING_SOURCES "")
+set(VEYRA_PACING_SOURCES
+  tools/fg-presenter/vfg_gpu_present.cpp
+  tools/fg-presenter/vfg_flow_scale_patch.cpp)
+
+function(veyra_pacing_dependencies)
+  if(NOT OBS_ORT_DML_ROOT)
+    foreach(t IN LISTS VEYRA_PORT_TARGETS)
+      if(TARGET ${t})
+        target_link_libraries(${t} PRIVATE bcrypt d3d12 dxgi)
+      endif()
+    endforeach()
+    foreach(t IN ITEMS obs-nr-fg-presenter obs-nr-fg-presenter-xefg-mock)
+      target_sources(${t} PRIVATE tools/fg-presenter/vfg_ampere_compat.cpp)
+    endforeach()
+  else()
+    add_test(NAME vfg_dml_default_smoke COMMAND vfg_native_smoke_tests
+      "$<TARGET_FILE:obs-nr-fg-presenter>" "${CMAKE_CURRENT_BINARY_DIR}/vfg_dml_default_smoke" --dml-default)
+    set_tests_properties(vfg_dml_default_smoke PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS gpu)
+  endif()
+  foreach(t IN ITEMS vfg_native_smoke_tests vfg_ab_smoke_runner)
+    target_include_directories(${t} PRIVATE src tools/fg-presenter)
+    target_compile_definitions(${t} PRIVATE OBS_NR_SMOKE_ADAPTER=1)
+  endforeach()
+endfunction()
+cmake_language(DEFER CALL veyra_pacing_dependencies)
 set(VEYRA_PACING_TEST_SOURCES
   tools/tests/vfg_display_locked_pacing_tests.cpp)
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include "vfg_gpu_present.h"
+#include "vfg_cuda_slice_guard.h"
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_2.h>
@@ -24,6 +26,15 @@ using namespace nr::fg::vfg;
 
 namespace {
 namespace fs = std::filesystem;
+SmokeAdapter hardware;
+
+LaunchOptions native_options()
+{
+    LaunchOptions opts{};
+    opts.adapterVendorId = hardware.vendor;
+    opts.vfgPerfOptimized = 0;
+    return opts;
+}
 
 struct Handle {
     HANDLE value{};
@@ -126,7 +137,7 @@ struct GpuFixture {
     GpuFixture(uint32_t w, uint32_t h) : scratch(size_t{w} * h), boxScratch(size_t{64} * 64)
     {
         D3D_FEATURE_LEVEL fl{};
-        expect(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+        expect(SUCCEEDED(D3D11CreateDevice(hardware.selected.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
             D3D11_SDK_VERSION, &dev, &fl, &ctx)), "D3D11CreateDevice");
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
@@ -231,7 +242,7 @@ void run_shot_change(const std::wstring& presenter, const fs::path& logDir, cons
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gfx(1280, 720);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"shot"), gfx.shape);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.multiplier = 2;
     opts.gpuShotChange = 1;
     opts.monitorId = monId;
@@ -270,7 +281,7 @@ void run_hud_lock(const std::wstring& presenter, const fs::path& logDir, const s
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gfx(1280, 720);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"hud"), gfx.shape);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.multiplier = 2;
     opts.gpuShotChange = 1;
     opts.hudLock = 0;
@@ -317,7 +328,7 @@ void run_pacing_repair(const std::wstring& presenter, const fs::path& logDir, co
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gfx(1280, 720);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"pacing"), gfx.shape);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.multiplier = 2;
     opts.pacingRepair = 0;
     opts.adaptiveFg = 0;
@@ -371,7 +382,7 @@ void run_adaptive(const std::wstring& presenter, const fs::path& logDir, const s
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gfx(1280, 720);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"adaptive"), gfx.shape);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.multiplier = 4;
     opts.adaptiveFg = 1;
     opts.adaptiveTargetFps = 120;
@@ -427,7 +438,7 @@ void run_pair_probe(const std::wstring& presenter, const fs::path& log, const st
     SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", presenter.c_str());
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gpu(1280, 720);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.lowLatency = 0;
     opts.monitorId = mon;
     opts.dedupMode = static_cast<uint32_t>(mode);
@@ -777,7 +788,7 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
     SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", log.c_str());
     GpuFixture gfx(height == 1080 ? 1920 : 2560, height);
     ipc::Producer producer(gfx.dev.Get(), unique_mapping(L"matrix"), gfx.shape);
-    LaunchOptions opts{};
+    auto opts = native_options();
     opts.multiplier = mult;
     if (adaptive) {
         opts.adaptiveFg = 1;
@@ -868,6 +879,127 @@ void run_matrix_arm(const std::wstring& presenter, const fs::path& logDir, const
         monitor.mode.width, monitor.mode.height, height == 1080 ? 1920u : 2560u, height,
         monitorOk ? 1u : 0u, escaped.c_str());
 }
+struct Scenario {
+    std::wstring_view name;
+    Quality quality{Quality::Medium};
+    unsigned delay{};
+};
+
+void run_provider(const fs::path& presenter, const fs::path& directory, Scenario scenario)
+{
+    const auto mode = scenario.name;
+    const bool rife = mode == L"rife-50ms-no-3x";
+    const bool smooth = mode == L"fg-smooth-50ms" || mode == L"fg-smooth-50ms-cuda";
+    const bool fractional = mode == L"dml-fractional-timesteps";
+    const bool mixed = mode == L"cuda-mixed-3-4-5";
+    const bool fallback = mode == L"dml-vfg-fallback";
+    const bool recovery = mode == L"backoff-recovery";
+    const bool slice = mode == L"cuda-slice-guard";
+    const bool expiry = mode == L"expiry-salvage";
+    const bool live = smooth || rife || expiry;
+    const bool dml = fractional || mode == L"fg-smooth-50ms";
+    const auto log = directory / (std::wstring(mode) + L"-" + std::to_wstring(unsigned(scenario.quality)) +
+        L"-" + std::to_wstring(scenario.delay) + L".log");
+    fs::remove(log);
+    const auto set = [](const wchar_t* key, const wchar_t* value) {
+        expect(SetEnvironmentVariableW(key, value) != FALSE, "scenario environment");
+    };
+    set(L"OBS_NR_VFG_PRESENTER", presenter.c_str());
+    set(L"OBS_NR_VFG_LOG", log.c_str());
+    set(L"OBS_NR_TEST_FRACTIONAL", fractional ? L"1" : nullptr);
+    set(L"OBS_NR_TEST_DELAY_SERIAL", recovery ? L"8" : expiry ? L"24" : nullptr);
+    set(L"OBS_NR_TEST_DELAY_READY_MS", std::to_wstring(scenario.delay).c_str());
+    if (rife) {
+        const auto root = presenter.parent_path() / "rife";
+        set(L"OBS_NR_RIFE_DIR", root.c_str());
+        set(L"OBS_NR_TRT_BIN", root.c_str());
+    }
+    if (slice) {
+        constexpr int64_t start = 50000;
+        expect(!CudaSliceGuard::holdUntil(start, start + 10999) &&
+            CudaSliceGuard::holdUntil(start, start + 11000) == start + 23000 &&
+            CudaSliceGuard::holdUntil(start, start + 22999) == start + 23000 &&
+            !CudaSliceGuard::holdUntil(start, start + 23000), "CUDA slice boundaries");
+    }
+    GpuFixture gpu(rife ? 1920 : 1280, rife ? 1080 : 720);
+    ipc::Producer producer(gpu.dev.Get(), unique_mapping(mode), gpu.shape);
+    LaunchOptions opts{};
+    opts.adapterVendorId = hardware.vendor;
+    opts.monitorId = secondary_monitor_id();
+    opts.lowLatency = 0;
+    opts.backend = rife ? Backend::RifeTrt : Backend::NativeVfg;
+    opts.quality = scenario.quality;
+    opts.multiplier = fractional || slice ? 4u : mixed ? 3u : 2u;
+    opts.vfgPerfOptimized = dml || fallback || (mixed && scenario.quality != Quality::MixedHighMed);
+    opts.vfgFlowResolution = mixed ? 480 : 540;
+    opts.fgSmooth = smooth || rife;
+    opts.liveAnchor = live;
+    opts.dedupMode = unsigned(live ? DedupMode::Adaptive60To30 : DedupMode::OffExact);
+    opts.transportIntervalNs = slice ? 8'333'333 : 16'666'667;
+    opts.pacingMode = expiry ? 2u : 0u;
+    if (fallback) opts.dmlRuntimeDir = (directory / "absent-dml").wstring();
+    Controller ctl(opts);
+    expect(ctl.offer(producer.connect(ctl.peer()), gpu.shape, gpu.luid) &&
+        WaitForSingleObject(producer.control_event(), 10000) == WAIT_OBJECT_0, "provider handshake");
+    const auto expected = rife ? "rife-trt" : dml ? "VFG DirectML" : "nvidia-vfg-native";
+    wait_log_token(log, " d3dkmt_actual=", ctl);
+    expect(read_text(log).find(std::string("event=initialized backend=") + expected + " ") != std::string::npos,
+        "unexpected provider");
+    const auto start = clock_ns();
+    const unsigned frames = recovery ? 550 : slice ? 144 : 54;
+    for (unsigned i = 0; i < frames; ++i) {
+        const auto ts = start + uint64_t{i} * 1'000'000'000 / (slice ? 120 : 60);
+        pace_to(ts);
+        // Serial 21 holds for three transport ticks. Serial 24 is 50 ms later;
+        // serial 26 must then be the next distinct displayed original.
+        const unsigned picture = live ? (i - unsigned(i >= 22)) / 2 : i;
+        gpu.fill_frame(0xff202020u, 0xfff08020u, (picture * 32) % 1024);
+        expect(producer.publish(gpu.tex.Get(), ts, clock_ns(), false, ts) == ipc::Status::Ok, "provider publish");
+    }
+    const auto event = [generation = producer.generation()](const char* name, unsigned b) {
+        return "event=" + std::string(name) + " generation=" + std::to_string(generation) +
+            " b=" + std::to_string(b) + " ";
+    };
+    wait_log_token(log, event("present_original", frames), ctl, 3000);
+    wait_controller_exit(ctl);
+    expect(producer.retire() == ipc::Status::Ok, "provider retirement");
+    const auto text = read_text(log);
+    const auto has = [&](std::string_view token) { return text.find(token) != std::string::npos; };
+    expect(!has("event=error") && !has("fallback_1x") &&
+        has("worker_result=0") && has("event=present_vfg_subframe "), "provider output or teardown");
+    if (live) {
+        expect(has(event("present_original", 24)) && has(event("present_original", 26)),
+            "stretched and following originals");
+        if (smooth) expect(has("event=fg_smooth_3x b=24 gap_ns=50000000 learn=0") &&
+            count_tokens(text, event("present_vfg_subframe", 24)) == 2, "50ms pair must emit two synthetic frames");
+        if (rife) expect(!has("eff_mult=3") && !has("event=fg_smooth_3x") &&
+            has("event=pair_admitted b=24 "), "RIFE must stay at 2x");
+        if (expiry) expect(scenario.delay < 15 ? has(event("expiry_salvage", 24)) &&
+            has(event("present_vfg_subframe", 24)) : has(event("expiry_original_fallback", 24)) &&
+            !has(event("present_vfg_subframe", 24)), "stretched expiry decision");
+    }
+    if (fractional) expect(has("count=3 t=0.06,0.20,0.70") && has("high=1 med=1 count=3") &&
+        count_tokens(text, event("present_vfg_subframe", 24)) == 3, "fractional DirectML output");
+    if (mixed) {
+        const auto runs = scenario.quality == Quality::MixedHighMed ? "low=0 med=1 high=1" :
+            scenario.quality == Quality::MixedHighLow ? "low=1 med=0 high=1" : "low=1 med=1 high=0";
+        expect(has(std::string("event=cuda_modes b=24 ") + runs) && count_tokens(text, event("present_vfg_subframe", 24)) == 2,
+            "both CUDA modes must execute and present");
+    }
+    if (fallback) expect(has("event=dml_unavailable") && has("event=cuda_enqueued"),
+        "missing DirectML must fall back to CUDA");
+    if (recovery) {
+        const auto down = text.find("event=backoff_begin ");
+        const auto up = text.find("event=backoff_recovery ", down);
+        expect(up != std::string::npos && text.find("event=present_vfg_subframe ", up) != std::string::npos,
+            "backoff must resume synthetic output");
+    }
+    if (slice) expect(has("event=cuda_enqueued") && has("event=cuda_slice_hold "),
+        "native CUDA slice did not defer a flip");
+    std::printf("PASS %ls quality=%u backend=%s delay_ms=%u subframes=%zu\n", mode.data(),
+        unsigned(opts.quality), expected, scenario.delay, count_tokens(text, "event=present_vfg_subframe "));
+}
+
 bool session_abi_selftest()
 {
     const uint32_t heights[] = {1080, 1440};
@@ -933,7 +1065,10 @@ int wmain(int argc, wchar_t** argv)
         expect(argc >= 4, "usage: vfg_ab_smoke_runner <presenter.exe> <log_dir> <mode> [args]");
         const std::wstring presenter = fs::absolute(fs::path(argv[1])).wstring();
         const fs::path logDir = fs::absolute(fs::path(argv[2]));
+        if (std::wstring_view(argv[3]) != L"--session-abi-selftest" && !hardware.select(argc, argv)) return 77;
+        expect(argc >= 4, "missing mode");
         const std::wstring_view mode = argv[3];
+        if (mode != L"--session-abi" && mode != L"matrix-arm") expect(argc == 4, "unexpected argument");
         if (mode == L"--session-abi-selftest") {
             expect(session_abi_selftest(), "session ABI matrix contract");
             return 0;
@@ -952,7 +1087,17 @@ int wmain(int argc, wchar_t** argv)
             expect(SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", vfgRuntime.c_str()) != FALSE, "preserve VFG runtime");
         }
 
-        if (mode == L"--session-abi") {
+        if (mode == L"cuda-mixed-3-4-5") {
+            for (const auto q : {Quality::MixedHighMed, Quality::MixedHighLow, Quality::MixedMedLow})
+                run_provider(presenter, logDir, {mode, q});
+        } else if (mode == L"expiry-salvage") {
+            for (unsigned delay : {8u, 22u}) run_provider(presenter, logDir, {mode, Quality::Medium, delay});
+        } else if (mode == L"fg-smooth-50ms" || mode == L"fg-smooth-50ms-cuda" || mode == L"rife-50ms-no-3x" ||
+            mode == L"dml-fractional-timesteps" || mode == L"dml-vfg-fallback" || mode == L"backoff-recovery" ||
+            mode == L"cuda-slice-guard") {
+            run_provider(presenter, logDir, {mode, mode == L"dml-fractional-timesteps" ?
+                Quality::MixedHighMed : Quality::Medium, mode == L"backoff-recovery" ? 19u : 0u});
+        } else if (mode == L"--session-abi") {
             expect(argc == 15, "usage: ... --session-abi <v5|v6|v7> --fps <30|35|45|58> "
                 "--height <1080|1440> --hz <60|96|120|144|240> --frames <32..200> "
                 "--backend <control|native|xefg>");

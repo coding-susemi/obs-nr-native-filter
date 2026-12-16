@@ -1,33 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "native_vfg_impl.h"
+#include "vfg_fence_wait.h"
 #include <algorithm>
 #include <cmath>
 
 namespace nr::fg::vfg {
+std::optional<uint32_t> NativeVfg::try_reserve_bank() noexcept
+{
+    auto& p = *impl_;
+    if (p.failed) return {};
+    try {
+        if (!p.finish_enqueue()) return {};
+        for (uint32_t i = 0; i < p.banks.size(); ++i) {
+            if (p.banks[i].reserved || !p.bank_available(i)) continue;
+            p.banks[i].reserved = true;
+            return i;
+        }
+    } catch (const std::exception&) {
+        p.failed = true;
+    }
+    return {};
+}
+
+void NativeVfg::release_reserved_bank(uint32_t index) noexcept
+{
+    if (index < impl_->banks.size()) impl_->banks[index].reserved = false;
+}
+
+int64_t NativeVfg::cuda_run_start_100ns() const noexcept { return impl_->runStart.load(); }
+std::array<unsigned, 3> NativeVfg::last_mode_runs() const noexcept { return impl_->modeRuns; }
+
 std::optional<FgPairTicket> NativeVfg::submit_pair(const FgPairDesc& pair, unsigned prevIndex, unsigned currIndex)
 {
     auto& p = *impl_;
     const bool usePlan = pair.plan.count > 0;
     const uint32_t subCount = usePlan ? pair.plan.count : (pair.effectiveMultiplier >= 2 ? pair.effectiveMultiplier - 1 : 0);
-    if (!subCount || 1 + subCount > p.ceiling)
+    if (!subCount || subCount >= p.ceiling)
         check(E_INVALIDARG, "Native VFG pair multiplier");
     if (usePlan) {
         if (!p.setF32) check(E_NOTIMPL, "NvVFX_SetF32 unavailable");
         for (uint32_t i = 0; i < subCount; ++i) {
             const float t = pair.plan.timesteps[i];
-            if (!(t > 0.0f && t < 1.0f)) check(E_INVALIDARG, "Native VFG fractional timestep out of range");
+            if (!(t > 0.0f && t < 1.0f) || (i && t <= pair.plan.timesteps[i-1]))
+                check(E_INVALIDARG, "Native VFG fractional timestep out of range");
         }
     }
-    if (!p.finish_enqueue()) return {};
-    size_t bankIndex = p.banks.size();
-    for (size_t b = 0; b < p.banks.size(); ++b) {
-        if (p.bank_available(b)) {
-            bankIndex = b;
-            break;
-        }
-    }
-    if (bankIndex == p.banks.size()) return {};
+    if (p.failed || pair.discontinuity || !p.finish_enqueue()) return {};
+    const auto slot = pair.reservedBank ? pair.reservedBank : try_reserve_bank();
+    if (!slot || *slot >= p.banks.size() || !p.banks[*slot].reserved) return {};
+    const auto bankIndex = *slot;
     auto& bank = p.banks[bankIndex];
+    bank.reserved = false;
     // The bank becomes unconfirmed as soon as its draw list can be submitted.
     // Mark it before record_draw so a Signal throw cannot destroy the Impl.
     // An empty return means this attempt submitted nothing; it must not clear
@@ -50,28 +73,40 @@ std::optional<FgPairTicket> NativeVfg::submit_pair(const FgPairDesc& pair, unsig
     if (pair.onStageQueued) pair.onStageQueued();
     const auto mult = usePlan ? 0u : pair.effectiveMultiplier;
     const auto plan = pair.plan;
-    const auto issue = [&p, &bank, stageFence, mult, usePlan, plan, subCount, cut = pair.shotCut] {
+    const bool mixed = is_mixed_quality(p.layout.quality) ||
+        (pair.mixedForBudget && p.layout.mixed_for_budget(subCount + 1));
+    const auto primary = PairLayout::primary(subCount + 1, std::span(plan.timesteps).first(plan.count));
+    const auto issue = [&p, &bank, stageFence, mult, usePlan, plan, subCount, mixed, primary, cut = pair.shotCut] {
         const auto enqueueStart = clock_ns();
         {
             Impl::CtxGuard ctx(p);
             CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
             wait.params.fence.value = stageFence;
             p.cu_check(p.cuWaitExternalSemaphoresAsync(&p.stageSemaphore, &wait, 1, p.stream), "cuWaitExternalSemaphoresAsync");
-            p.cv_check(p.setImage(p.effect, "SrcImage0", bank.mapped[0].image), "SetImage SrcImage0");
-            p.cv_check(p.setImage(p.effect, "SrcImage1", bank.mapped[1].image), "SetImage SrcImage1");
-            if (p.activeMultiplier != mult) {
-                p.cv_check(p.setU32(p.effect, "FrameMultiplier", mult), "FrameMultiplier");
-                p.activeMultiplier = mult;
-            }
-            p.cv_check(p.setU32(p.effect, "ShotChange", cut ? 1u : 0u), "SetU32 ShotChange");
+            bool bound[2]{};
+            p.modeRuns = {};
             for (uint32_t sub = 1; sub <= subCount; ++sub) {
-                p.cv_check(p.setImage(p.effect, "DstImage0", bank.mapped[1 + sub].image), "SetImage DstImage0");
-                if (usePlan) {
-                    p.cv_check(p.setF32(p.effect, "Timestep", plan.timesteps[sub - 1]), "SetF32 Timestep");
-                } else {
-                    p.cv_check(p.setU32(p.effect, "FrameIndex", sub), "SetU32 FrameIndex");
+                const unsigned i = mixed && sub != primary ? 1u : 0u;
+                auto* effect = p.effects[i];
+                if (!bound[i]) {
+                    p.cv_check(p.setImage(effect, "SrcImage0", bank.mapped[0].image), "SetImage SrcImage0");
+                    p.cv_check(p.setImage(effect, "SrcImage1", bank.mapped[1].image), "SetImage SrcImage1");
+                    if (p.activeMultiplier[i] != mult) {
+                        p.cv_check(p.setU32(effect, "FrameMultiplier", mult), "FrameMultiplier");
+                        p.activeMultiplier[i] = mult;
+                    }
+                    p.cv_check(p.setU32(effect, "ShotChange", cut ? 1u : 0u), "SetU32 ShotChange");
+                    bound[i] = true;
                 }
-                p.cv_check(p.runEffect(p.effect, 1), "NvVFX_Run");
+                p.cv_check(p.setImage(effect, "DstImage0", bank.mapped[1 + sub].image), "SetImage DstImage0");
+                if (usePlan) {
+                    p.cv_check(p.setF32(effect, "Timestep", plan.timesteps[sub - 1]), "SetF32 Timestep");
+                } else {
+                    p.cv_check(p.setU32(effect, "FrameIndex", sub), "SetU32 FrameIndex");
+                }
+                p.runStart.store(static_cast<int64_t>(clock_ns() / 100));
+                p.cv_check(p.runEffect(effect, 1), "NvVFX_Run");
+                ++p.modeRuns[p.layout.mode(i)];
                 p.cu_check(p.cuEventRecord(bank.subEvents[sub], p.stream), "cuEventRecord");
             }
         }
@@ -162,14 +197,13 @@ void NativeVfg::synchronize()
         check(E_FAIL, "Native VFG enqueue drain timeout");
     }
     Impl::CtxGuard ctx(p);
-    const auto expiry = clock_ns() + 5'000'000'000;
-    auto status = p.cuStreamQuery(p.stream);
-    while (status == CUDA_ERROR_NOT_READY && clock_ns() < expiry) {
-        Sleep(1);
-        status = p.cuStreamQuery(p.stream);
-    }
-    p.failed = status != CUDA_SUCCESS;
-    p.cu_check(status, "CUDA stream drain");
+    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
+    signal.params.fence.value = ++p.completionValue;
+    p.cu_check(p.cuSignalExternalSemaphoresAsync(&p.completionSemaphore, &signal, 1, p.stream),
+        "cuSignalExternalSemaphoresAsync");
+    check(p.completionFence->SetEventOnCompletion(p.completionValue, p.completionEvent.h), "CUDA completion arm");
+    if (wait_for_fence_event({p.gpu.d3d_device(), p.completionFence.Get(), p.completionEvent.h,
+        p.completionValue, 5000}) != WAIT_OBJECT_0) check(E_FAIL, "CUDA stream drain");
     p.pending = false;
 }
 

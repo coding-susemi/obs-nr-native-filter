@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include "vfg_gpu_present.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -20,6 +21,8 @@ using namespace nr::fg;
 using namespace nr::fg::vfg;
 
 namespace {
+SmokeAdapter hardware;
+bool dmlDefault{};
 void expect(bool ok, const char* why)
 {
     if (!ok) throw std::runtime_error(why);
@@ -56,7 +59,8 @@ void wait_initialized(const std::wstring& logPath, Controller& controller)
         {
             std::ifstream ifs(logPath);
             std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            if (content.find("event=initialized backend=nvidia-vfg-native") != std::string::npos) return;
+            if (content.find(dmlDefault ? "event=initialized backend=VFG DirectML" :
+                "event=initialized backend=nvidia-vfg-native") != std::string::npos) return;
         }
         expect(controller.alive(), "presenter exited before initialization");
         Sleep(5);
@@ -82,6 +86,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const uint32_t transportHz = fixture == Fixture::Hz120 ? 120u : 60u;
     std::error_code ec;
     std::filesystem::remove(logPath, ec);
+    expect(!ec, "cannot clear stale presenter log");
     struct DrainFailureEnv {
         bool armed;
         ~DrainFailureEnv() { if (armed) SetEnvironmentVariableW(L"OBS_NR_TEST_FAIL_DRAIN_MS", nullptr); }
@@ -101,12 +106,12 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr); // Verify auto-discovery of Veyra 2.1.9 runtime!
 
     const auto rtDir = Controller::find_runtime_dir();
-    expect(!rtDir.empty(), "Controller::find_runtime_dir() returned empty");
+    expect(dmlDefault || !rtDir.empty(), "Controller::find_runtime_dir() returned empty");
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL fl{};
-    expect(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+    expect(SUCCEEDED(D3D11CreateDevice(hardware.selected.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
         D3D11_SDK_VERSION, &dev, &fl, &ctx)), "D3D11CreateDevice");
 
     ComPtr<IDXGIDevice> dxgi;
@@ -144,6 +149,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         (drainFailure ? L"-drain" : fractional ? L"-frac" : L"");
     ipc::Producer producer(dev.Get(), mappingKey, shape);
     LaunchOptions opts{};
+    opts.adapterVendorId = hardware.vendor;
+    if (!dmlDefault) opts.vfgPerfOptimized = 0;
     opts.multiplier = mult;
     opts.quality = quality;
     opts.monitorId = monitorId;
@@ -171,7 +178,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 
     const DWORD waitHandshake = WaitForSingleObject(producer.control_event(), 10000);
     expect(waitHandshake == WAIT_OBJECT_0 && producer.status() == ipc::Status::Ok, "IPC handshake ready");
-    if (parity || nrDedup || drainFailure) wait_initialized(logPath, controller);
+    if (parity || nrDedup || drainFailure || dmlDefault) wait_initialized(logPath, controller);
 
     std::vector<uint32_t> row(shape.width * 64, 0xFF2080FFu);
     std::vector<uint32_t> background;
@@ -304,7 +311,12 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 
     std::ifstream ifs(logPath);
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    expect(content.find("event=initialized backend=nvidia-vfg-native") != std::string::npos, "missing nvidia-vfg-native init");
+    expect(content.find(dmlDefault ? "event=initialized backend=VFG DirectML" :
+        "event=initialized backend=nvidia-vfg-native") != std::string::npos, "missing selected backend init");
+    if (dmlDefault) expect(content.find("event=dml_pair ") != std::string::npos &&
+        content.find(" high=0 med=1 count=1") != std::string::npos &&
+        content.find("fallback_1x") == std::string::npos && content.find("event=dml_unavailable") == std::string::npos,
+        "default Medium DirectML execution");
     const auto events = [&](std::string_view name) {
         size_t c = 0, pos = 0;
         while ((pos = content.find(name, pos)) != std::string::npos) { ++c; pos += name.size(); }
@@ -461,6 +473,8 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         return;
     }
     if (summaryOnly) {
+        expect(events("event=session_finished exit_reason=0 worker_result=0") == 1,
+            "summary requires one clean presenter shutdown");
         const auto position = content.rfind("event=vfg_frame_summary ");
         expect(position != std::string::npos && events("event=vfg_frame_summary ") == (slow4x ? 2u : 1u),
             "default log emits complete 5s NativeVfg windows, including a post-acquisition window for 4x");
@@ -473,16 +487,16 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
             window >= 5000 && window < 6000 && originals > 100 && held > 100 && decimated == 0 && subOk > 0 &&
             dropFlow == 0 && fps >= 28.5 && fps <= 31.5 && origCount == 0 && subCount == 0,
             "default summary reports measured presentations and repeats without frame tracing");
-        std::printf("PASS VFG Native default summary: %s\n", line.c_str());
         if (slow4x) {
             expect(content.find("size=2560x1440 quality=1 ") != std::string::npos &&
                 content.find("batch_capacity=1") != std::string::npos, "1440p Medium 4x GPU fixture initialized");
             const auto tail = line.find(" tail_enqueues=");
             expect(tail != std::string::npos && std::stoull(line.substr(tail + std::strlen(" tail_enqueues="))) > 0,
                 "locked 30 Hz must enqueue a successor before its predecessor's original");
-            expect(subOk >= originals * 5 / 2 && subLate <= 3 && dropLate == 0 && resets == 0,
-                "30 Hz 4x keeps synthetic slots on time (at most one pair of host jitter per window)");
+            if (!(subOk >= originals * 5 / 2 && subLate <= 3 && dropLate == 0 && resets == 0))
+                throw std::runtime_error("30 Hz 4x missed timing limits: " + line);
         }
+        std::printf("PASS VFG Native default summary: %s\n", line.c_str());
         return;
     }
     if (nrDedup) {
@@ -622,6 +636,9 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
 int wmain(int argc, wchar_t** argv)
 {
     try {
+        expect(argc >= 3, "missing presenter or log directory");
+        if (!hardware.select(argc, argv)) return 77;
+        dmlDefault = argc == 4 && std::wstring_view(argv[3]) == L"--dml-default";
         const bool cadence = argc == 4 && std::wstring_view(argv[3]) == L"--cadence";
         const bool wiring = argc == 4 && std::wstring_view(argv[3]) == L"--pacing-adaptive";
         const bool split = argc == 4 && std::wstring_view(argv[3]) == L"--split-telemetry";
@@ -644,12 +661,17 @@ int wmain(int argc, wchar_t** argv)
             (parity && argc == 5 && std::wstring_view(argv[4]) == L"--allow-primary");
 #endif
         const bool fractionalPresenter = argc == 4 && std::wstring_view(argv[3]) == L"--fractional-presenter";
-        expect(argc == 3 || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x || measure || jitter30 || steady60 || fractionalPresenter ||
+        expect(argc == 3 || dmlDefault || cadence || wiring || split || hotfix || high || batch || hz120 || nrDedup || resync || summary || slow4x || measure || jitter30 || steady60 || fractionalPresenter ||
             (parity && (argc == 4 || allowPrimary)) || (allowPrimary && argc == 4),
             "usage: vfg_native_smoke_tests <presenter.exe> <log_dir> [--cadence|--pacing-adaptive|--split-telemetry|--1440p-4x|--1440p-4x-high|--parity [--allow-primary]|--allow-primary]");
         const std::wstring presenter = argv[1];
         const std::filesystem::path logDir = argv[2];
         const auto monId = secondary_monitor_id();
+        if (dmlDefault) {
+            std::filesystem::create_directories(logDir);
+            run_multiplier(2, presenter, (logDir / L"default.log").wstring(), monId, 60);
+            return 0;
+        }
         expect(allowPrimary || !monId.empty(), "no active secondary display");
         expect(SetEnvironmentVariableW(L"OBS_NR_VFG_QA_MONITOR", monId.empty() ? nullptr : monId.c_str()) != FALSE,
             "set QA monitor override");
