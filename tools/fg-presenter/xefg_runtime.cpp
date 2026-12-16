@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// allow: SIZE_OK - single XeFG runtime admission and proxy swapchain bridge translation unit (protected xefg_presenter.cpp stays untouched).
 #include "xefg_runtime.h"
 #include <bcrypt.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <windows.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 namespace nr::fg::vfg {
@@ -206,6 +209,139 @@ struct XeFgRuntime::Impl {
     bool fixture{};
     xefg_swapchain_version_t swapchainVersion{};
     xell_version_t xellVersion{};
+    xefg_swapchain_result_t (*rawGetSwapchainPtr)(xefg_swapchain_handle_t, REFIID, void**) {};
+    xefg_swapchain_result_t (*rawDestroy)(xefg_swapchain_handle_t) {};
+    xefg_swapchain_handle_t swapchainHandle{};
+    Microsoft::WRL::ComPtr<IDXGISwapChain> proxySwapchain;
+    bool bridgeRegistered{};
+
+    static std::mutex& bridge_mutex() noexcept
+    {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::vector<Impl*>& active_bridges() noexcept
+    {
+        static std::vector<Impl*> list;
+        return list;
+    }
+
+    static Impl* find_bridge_locked(xefg_swapchain_handle_t handle) noexcept
+    {
+        auto& bridges = active_bridges();
+        if (handle) {
+            for (auto it = bridges.rbegin(); it != bridges.rend(); ++it) {
+                if ((*it)->swapchainHandle == handle) return *it;
+            }
+        }
+        return bridges.empty() ? nullptr : bridges.back();
+    }
+
+    xefg_swapchain_result_t invoke_get_swapchain_ptr(
+        xefg_swapchain_handle_t handle, REFIID riid, void** out) noexcept
+    {
+        xefg_swapchain_result_t (*rawFn)(xefg_swapchain_handle_t, REFIID, void**) {};
+        Microsoft::WRL::ComPtr<IDXGISwapChain> stale;
+        {
+            std::lock_guard lock(bridge_mutex());
+            rawFn = rawGetSwapchainPtr;
+            if (!rawFn) {
+                stale = std::move(proxySwapchain);
+                swapchainHandle = nullptr;
+            }
+        }
+        stale.Reset();
+        if (!rawFn) {
+            if (out) *out = nullptr;
+            return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
+        const xefg_swapchain_result_t result = rawFn(handle, riid, out);
+        Microsoft::WRL::ComPtr<IDXGISwapChain> acquired;
+        if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS && out && *out) {
+            const HRESULT qi =
+                static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&acquired));
+            if (FAILED(qi)) acquired.Reset();
+        }
+        {
+            std::lock_guard lock(bridge_mutex());
+            if (acquired) {
+                stale = std::move(proxySwapchain);
+                proxySwapchain = std::move(acquired);
+                swapchainHandle = handle;
+            } else if (!handle || swapchainHandle == handle) {
+                stale = std::move(proxySwapchain);
+                swapchainHandle = nullptr;
+            }
+        }
+        stale.Reset();
+        return result;
+    }
+
+    xefg_swapchain_result_t invoke_destroy(xefg_swapchain_handle_t handle) noexcept
+    {
+        xefg_swapchain_result_t (*rawFn)(xefg_swapchain_handle_t) {};
+        Microsoft::WRL::ComPtr<IDXGISwapChain> stale;
+        {
+            std::lock_guard lock(bridge_mutex());
+            rawFn = rawDestroy;
+            if (!handle || swapchainHandle == handle) {
+                stale = std::move(proxySwapchain);
+                swapchainHandle = nullptr;
+            }
+        }
+        // Release our COM reference before Intel destroys the XeFG swapchain.
+        stale.Reset();
+        if (!rawFn) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        return rawFn(handle);
+    }
+
+    static xefg_swapchain_result_t wrapped_d3d12_get_swapchain_ptr(
+        xefg_swapchain_handle_t handle, REFIID riid, void** out)
+    {
+        Impl* target{};
+        {
+            std::lock_guard lock(bridge_mutex());
+            target = find_bridge_locked(handle);
+        }
+        if (!target) {
+            if (out) *out = nullptr;
+            return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
+        return target->invoke_get_swapchain_ptr(handle, riid, out);
+    }
+
+    static xefg_swapchain_result_t wrapped_destroy(xefg_swapchain_handle_t handle)
+    {
+        Impl* target{};
+        {
+            std::lock_guard lock(bridge_mutex());
+            target = find_bridge_locked(handle);
+        }
+        if (!target) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        return target->invoke_destroy(handle);
+    }
+
+    void install_bridge(
+        xefg_swapchain_result_t (*rawGet)(xefg_swapchain_handle_t, REFIID, void**),
+        xefg_swapchain_result_t (*rawDestroyFn)(xefg_swapchain_handle_t)) noexcept
+    {
+        Microsoft::WRL::ComPtr<IDXGISwapChain> stale;
+        {
+            std::lock_guard lock(bridge_mutex());
+            stale = std::move(proxySwapchain);
+            swapchainHandle = nullptr;
+            rawGetSwapchainPtr = rawGet;
+            rawDestroy = rawDestroyFn;
+            if (!bridgeRegistered) {
+                active_bridges().push_back(this);
+                bridgeRegistered = true;
+            }
+        }
+        stale.Reset();
+        api.d3d12_get_swapchain_ptr = &Impl::wrapped_d3d12_get_swapchain_ptr;
+        api.destroy = &Impl::wrapped_destroy;
+    }
 };
 
 XeFgRuntime::XeFgRuntime() : impl_(new Impl) {}
@@ -228,9 +364,57 @@ const char* XeFgRuntime::detail() const noexcept { return impl_->detail.c_str();
 xefg_swapchain_version_t XeFgRuntime::swapchain_version() const noexcept { return impl_->swapchainVersion; }
 xell_version_t XeFgRuntime::xell_version() const noexcept { return impl_->xellVersion; }
 
+IDXGISwapChain* XeFgRuntime::proxy_swapchain() const noexcept
+{
+    std::lock_guard lock(Impl::bridge_mutex());
+    return impl_->proxySwapchain.Get();
+}
+
+bool XeFgRuntime::acquire_proxy_swapchain(IDXGISwapChain** out) const noexcept
+{
+    if (!out) return false;
+    *out = nullptr;
+    std::lock_guard lock(Impl::bridge_mutex());
+    if (!impl_->proxySwapchain) return false;
+    *out = impl_->proxySwapchain.Get();
+    (*out)->AddRef();
+    return true;
+}
+
+xefg_swapchain_result_t XeFgRuntime::wrap_get_swapchain_ptr(
+    xefg_swapchain_handle_t handle, REFIID riid, void** out) noexcept
+{
+    return impl_->invoke_get_swapchain_ptr(handle, riid, out);
+}
+
+xefg_swapchain_result_t XeFgRuntime::wrap_destroy(xefg_swapchain_handle_t handle) noexcept
+{
+    return impl_->invoke_destroy(handle);
+}
+
+void XeFgRuntime::bind_proxy_hooks(
+    xefg_swapchain_result_t (*getSwapchainPtr)(xefg_swapchain_handle_t, REFIID, void**),
+    xefg_swapchain_result_t (*destroyFn)(xefg_swapchain_handle_t)) noexcept
+{
+    impl_->install_bridge(getSwapchainPtr, destroyFn);
+}
+
 void XeFgRuntime::close() noexcept
 {
     auto& s = *impl_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain> stale;
+    {
+        std::lock_guard lock(Impl::bridge_mutex());
+        stale = std::move(s.proxySwapchain);
+        s.swapchainHandle = nullptr;
+        s.rawGetSwapchainPtr = nullptr;
+        s.rawDestroy = nullptr;
+        if (s.bridgeRegistered) {
+            std::erase(Impl::active_bridges(), &s);
+            s.bridgeRegistered = false;
+        }
+    }
+    stale.Reset();
     if (s.fg) { FreeLibrary(s.fg); s.fg = nullptr; }
     if (s.xell) { FreeLibrary(s.xell); s.xell = nullptr; }
     s.api = {};
@@ -350,6 +534,7 @@ XeFgLoadStatus XeFgRuntime::open(std::wstring_view directory, FILE* log)
     a.xell_get_frames_reports = resolve<decltype(a.xell_get_frames_reports)>(s.xell,
         "xellGetFramesReports");
     if (!loaded()) return fail(XeFgLoadStatus::ExportMissing, "required_export");
+    s.install_bridge(a.d3d12_get_swapchain_ptr, a.destroy);
 
     if (a.get_version) (void)a.get_version(&s.swapchainVersion);
     if (a.xell_get_version) (void)a.xell_get_version(&s.xellVersion);

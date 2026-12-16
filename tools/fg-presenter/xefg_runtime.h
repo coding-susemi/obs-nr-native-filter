@@ -115,5 +115,20 @@ public:
     [[nodiscard]] const char* detail() const noexcept;
     [[nodiscard]] xefg_swapchain_version_t swapchain_version() const noexcept;
     [[nodiscard]] xell_version_t xell_version() const noexcept;
+    // Non-owning snapshot of the XeFG proxy swapchain acquired through the
+    // d3d12_get_swapchain_ptr wrapper (nullptr if unsupported, unacquired,
+    // or released on destroy/close).
+    [[nodiscard]] IDXGISwapChain* proxy_swapchain() const noexcept;
+    // Thread-safe AddRef'd acquisition of the proxy swapchain for ScanoutMonitor.
+    [[nodiscard]] bool acquire_proxy_swapchain(IDXGISwapChain** out) const noexcept;
+    // Instance-bound wrappers for d3d12_get_swapchain_ptr and destroy.
+    xefg_swapchain_result_t wrap_get_swapchain_ptr(
+        xefg_swapchain_handle_t handle, REFIID riid, void** out) noexcept;
+    xefg_swapchain_result_t wrap_destroy(xefg_swapchain_handle_t handle) noexcept;
+    // Bind raw proxy swapchain hooks without loading DLLs (`loaded()` stays false).
+    // Supports supported and unsupported/null d3d12_get_swapchain_ptr paths.
+    void bind_proxy_hooks(
+        xefg_swapchain_result_t (*getSwapchainPtr)(xefg_swapchain_handle_t, REFIID, void**),
+        xefg_swapchain_result_t (*destroyFn)(xefg_swapchain_handle_t)) noexcept;
 };
 } // namespace nr::fg::vfg
