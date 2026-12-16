@@ -4,7 +4,7 @@ cbuffer Constants : register(b0)
 {
     uint width;
     uint height;
-    uint parity;
+    uint cutFlagByteOffset;
     uint compare;
 };
 
@@ -57,11 +57,11 @@ void main(uint index : SV_GroupIndex)
         const bool flash = sad > 0.5 && histogram < 0.1;
         const bool cut = compare != 0 && !flash &&
             ((sad > 0.3 && histogram > 0.5) || (sad > 0.08 && histogram > 0.9));
-        flags.Store2(parity * 8, uint2(cut ? 1u : 0u, 0u));
-        flags.Store4(16 + parity * 16, uint4(asuint(sad), asuint(histogram), compare, flash ? 1u : 0u));
+        flags.Store2(cutFlagByteOffset, uint2(cut ? 1u : 0u, 0u));
+        flags.Store4(cutFlagByteOffset + 16, uint4(asuint(sad), asuint(histogram), compare, flash ? 1u : 0u));
         if (cut) {
             uint previousCount;
-            flags.InterlockedAdd(48, 1, previousCount);
+            flags.InterlockedAdd(cutFlagByteOffset + 48, 1, previousCount);
         }
     }
 }

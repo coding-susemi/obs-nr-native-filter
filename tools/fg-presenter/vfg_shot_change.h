@@ -19,11 +19,11 @@ public:
     static constexpr uint32_t transient_slot = pair_slots;
     static constexpr uint32_t slot_count = pair_slots + 1;
     static constexpr uint32_t slot_bytes = 256;
-    static constexpr uint32_t cut_word(uint32_t slot) { return slot * (slot_bytes / sizeof(uint32_t)); }
+    static constexpr uint32_t cut_word(uint32_t slot) { return predicate_offset(slot) / sizeof(uint32_t); }
     static constexpr uint32_t flash_word(uint32_t slot) { return cut_word(slot) + 7; }
     static constexpr uint32_t predicate_offset(uint32_t slot) { return slot * slot_bytes; }
-    // The shader keeps its two-word predicate and its diagnostic vector at the
-    // head of whichever window it is dispatched against.
+    // Bind the whole buffer as a raw SRV; pass predicate_offset(slot) as cutFlagByteOffset.
+    ID3D12Resource* cut_flags() const { return results_.Get(); }
     struct Pair {
         D3D12_GPU_DESCRIPTOR_HANDLE previous, current;
         uint32_t width, height, parity, compare;

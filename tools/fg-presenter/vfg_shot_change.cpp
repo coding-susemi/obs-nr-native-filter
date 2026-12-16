@@ -86,10 +86,8 @@ void VfgShotChange::record(ID3D12GraphicsCommandList* cmd, const Pair& pair, ID3
     cmd->SetPipelineState(pipeline_.Get());
     cmd->SetComputeRootDescriptorTable(0, pair.previous);
     cmd->SetComputeRootDescriptorTable(1, pair.current);
-    cmd->SetComputeRootUnorderedAccessView(2, results_->GetGPUVirtualAddress() + offset);
-    // The shader writes its predicate and diagnostic vector at the head of the
-    // window it is bound to, so the parity constant is always zero here.
-    const uint32_t constants[]{pair.width, pair.height, 0, pair.compare};
+    cmd->SetComputeRootUnorderedAccessView(2, results_->GetGPUVirtualAddress());
+    const uint32_t constants[]{pair.width, pair.height, offset, pair.compare};
     cmd->SetComputeRoot32BitConstants(3, 4, constants, 0);
     cmd->Dispatch(1, 1, 1);
     barrier = transition(results_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
