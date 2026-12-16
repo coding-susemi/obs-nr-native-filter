@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "vfg_subtitle_hold.h"
+#include <d3d12sdklayers.h>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <system_error>
+#include <vector>
+
+using namespace nr::fg::vfg;
+using Microsoft::WRL::ComPtr;
+namespace {
+constexpr UINT w = 320, h = 320;
+using Image = std::vector<UINT>;
+using Resource = ComPtr<ID3D12Resource>;
+void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+void check(HRESULT hr) { if (FAILED(hr)) throw std::system_error(hr,std::system_category()); }
+UINT gray(UINT n) { return 0xff000000u | n * 0x10101; }
+struct Device {
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12InfoQueue> info;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value{};
+    HANDLE event{};
+    Device()
+    {
+        ComPtr<ID3D12Debug> debug;
+        check(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+        debug->EnableDebugLayer();
+        check(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&dev)));
+        check(dev.As(&info));
+        D3D12_COMMAND_QUEUE_DESC q{};
+        check(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
+        check(dev->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&alloc)));
+        check(dev->CreateCommandList(0,q.Type,alloc.Get(),nullptr,IID_PPV_ARGS(&cmd)));
+        check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+        event = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        require(event != nullptr,"fence event");
+    }
+    ~Device() { CloseHandle(event); }
+    void submit()
+    {
+        check(cmd->Close());
+        ID3D12CommandList* lists[]{cmd.Get()};
+        queue->ExecuteCommandLists(1,lists);
+        check(queue->Signal(fence.Get(),++value));
+        check(fence->SetEventOnCompletion(value,event));
+        require(WaitForSingleObject(event,10000) == WAIT_OBJECT_0,"GPU timeout");
+        check(dev->GetDeviceRemovedReason());
+        check(alloc->Reset());
+        check(cmd->Reset(alloc.Get(),nullptr));
+    }
+    Resource buffer(UINT bytes, D3D12_HEAP_TYPE type)
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = type;
+        D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,
+            {1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR,D3D12_RESOURCE_FLAG_NONE};
+        Resource r;
+        check(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,type == D3D12_HEAP_TYPE_UPLOAD ?
+            D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&r)));
+        return r;
+    }
+    Image transfer(ID3D12Resource* tex, const Image& data = {})
+    {
+        const auto fmt = tex->GetDesc().Format;
+        const UINT pitch = w * (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4);
+        const UINT bytes = pitch*h;
+        auto staging = buffer(bytes,data.empty() ? D3D12_HEAP_TYPE_READBACK : D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_TEXTURE_COPY_LOCATION image{tex,D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+        D3D12_TEXTURE_COPY_LOCATION buf{staging.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,{0}};
+        buf.PlacedFootprint.Footprint = {fmt,w,h,1,pitch};
+        void* ptr{};
+        if (!data.empty()) {
+            require(data.size()*4 == bytes,"image size");
+            check(staging->Map(0,nullptr,&ptr));
+            std::memcpy(ptr,data.data(),bytes);
+            staging->Unmap(0,nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {tex,0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd->ResourceBarrier(1,&b);
+            cmd->CopyTextureRegion(&image,0,0,0,&buf,nullptr);
+            std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
+            cmd->ResourceBarrier(1,&b);
+            submit();
+            return {};
+        }
+        cmd->CopyTextureRegion(&buf,0,0,0,&image,nullptr);
+        submit();
+        check(staging->Map(0,nullptr,&ptr));
+        Image result(bytes/4);
+        std::memcpy(result.data(),ptr,bytes);
+        staging->Unmap(0,nullptr);
+        return result;
+    }
+    void verify()
+    {
+        for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+            SIZE_T n{};
+            check(info->GetMessage(i,nullptr,&n));
+            std::vector<BYTE> storage(n);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            check(info->GetMessage(i,msg,&n));
+            require(msg->Severity > D3D12_MESSAGE_SEVERITY_ERROR,msg->pDescription);
+        }
+    }
+};
+struct Scene {
+    Device& d;
+    guards::Context pool;
+    guards::Texture a,b,g;
+    VfgHudLock lock;
+    Scene(Device& device, DXGI_FORMAT fmt, VfgHudLock::Options options) : d(device),
+        pool(d.dev.Get(),{D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,fmt,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,{}}),
+        a(pool.make({w,h},fmt)), b(pool.make({w,h},fmt)), g(pool.make({w,h},fmt)),
+        lock(d.dev.Get(),a.get()->GetDesc(),options) {}
+    VfgHudLock::Ticket prepare(unsigned bank, bool reset = false)
+    {
+        const auto ticket = lock.prepare(d.cmd.Get(),{bank,a.get(),b.get(),reset});
+        d.submit();
+        return ticket;
+    }
+    Image display(VfgHudLock::Ticket ticket, float phase)
+    {
+        return d.transfer(lock.compose(d.cmd.Get(),ticket,{g.get(),phase,phase > 0.5f}));
+    }
+    void release(VfgHudLock::Ticket ticket) { lock.retire(ticket,d.fence.Get(),d.value); }
+};
+void hud(Device& d)
+{
+    Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,{true,true});
+    // G exceeds the midpoint by 6. The 3 masked rows (two skirts,
+    // one half-transparent bar) transmit 5/6 of that offset.
+    d.transfer(s.g.get(),Image(w*h,gray(58)));
+    for (UINT i = 0; i <= 13; ++i) {
+        const auto bg = i%2 ? 72u : 32u;
+        Image frame(w*h,gray(bg));
+        for (UINT x = 40; x < 120; ++x) {
+            frame[30*w+x] = gray(255);
+            frame[38*w+x] = gray(128+bg/2);
+            for (UINT y = 80; y <= 90; ++y)
+                frame[y*w+x] = gray(y == 80 || y == 90 || (i == 13 && y == 85) ? 255 : 20);
+        }
+        for (UINT y = 50; y <= 58; ++y)
+            for (UINT x = 150; x <= 158; ++x) frame[y*w+x] = gray(220);
+        d.transfer(s.b.get(),frame);
+        const auto ticket = s.prepare(i%2);
+        if (i == 13) {
+            const auto clean = d.transfer(s.lock.input(ticket,1));
+            require(clean[54*w+154] == gray(bg),"button closure");
+            const auto out = s.display(ticket,0.5f);
+            UINT bad = 0;
+            for (UINT x = 44; x < 116; ++x)
+                bad += clean[38*w+x] != gray(bg) || clean[30*w+x] != gray(bg) ||
+                    out[38*w+x] != gray(159) || out[30*w+x] != gray(255);
+            require(!bad,"HUD/bar residual");
+            require(out[85*w+70] == gray(20) && s.display(ticket,0.75f)[85*w+70] == gray(255),"dynamic rail");
+        }
+        s.release(ticket);
+        std::swap(s.a,s.b);
+    }
+}
+void movingWorld(Device& d)
+{
+    Scene s(d,DXGI_FORMAT_R10G10B10A2_UNORM,{true,true});
+    const Image generated(w*h,0xc1234567u);
+    d.transfer(s.g.get(),generated);
+    for (UINT i = 0; i < 14; ++i) {
+        Image world(w*h,0xc0000000u);
+        for (UINT x = 70; x < 160; x += 9)
+            for (UINT y = 269; y < 278; ++y)
+                world[y*w+x+3*i] = 0xe0080200u;
+        d.transfer(s.b.get(),world);
+        const auto ticket = s.prepare(i%2);
+        require(d.transfer(s.lock.input(ticket,1)) == world,"PQ world UI removed");
+        require(s.display(ticket,0.75f) == generated,"PQ world UI over-mask");
+        s.release(ticket);
+        std::swap(s.a,s.b);
+    }
+}
+void subtitles(Device& d)
+{
+    Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,{true,true});
+    const Image empty(w*h,gray(16));
+    Image text = empty;
+    for (UINT row : {265u,284u})
+        for (UINT x = 88; x < 232; x += 12)
+            for (UINT y = row; y < row+9; ++y)
+                text[y*w+x] = text[y*w+x+1] = gray(255);
+    for (auto* tex : {s.a.get(),s.b.get(),s.g.get()}) d.transfer(tex,empty);
+    s.release(s.prepare(7));
+    d.transfer(s.b.get(),text);
+    const auto first = s.prepare(0);
+    require(d.transfer(s.lock.input(first,1)) == empty,"multi-line residual");
+    require(s.display(first,0.5f) == empty,"midpoint ghost");
+    require(s.display(first,0.5001f) == text,"end snap");
+    std::swap(s.a,s.b);
+    const auto second = s.prepare(1);
+    require(d.transfer(s.lock.input(second,0)) == text,"moving tentative subtitle not demoted");
+    require(d.transfer(s.lock.input(first,1)) == empty && s.display(first,0.75f) == text,"bank 0 contaminated");
+    s.release(second);
+    s.lock.retire(first,d.fence.Get(),d.value+1);
+    try { s.prepare(0); throw std::runtime_error("in-flight overwrite"); } catch (const std::logic_error&) {}
+    d.submit();
+    const auto reused = s.prepare(0,true);
+    try { s.lock.input(first,1); throw std::runtime_error("stale ticket"); } catch (const std::logic_error&) {}
+    try { s.lock.input(reused,2); throw std::runtime_error("bad endpoint"); } catch (const std::out_of_range&) {}
+    s.release(reused);
+}
+void promotion(Device& d)
+{
+    Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,{false,true});
+    VfgHudLock::Ticket prior{};
+    for (UINT i = 0; i < 3; ++i) {
+        Image frame(w*h,gray(i == 1 ? 48 : 16));
+        for (UINT y = 232; y < 241; ++y) frame[y*w+120] = gray(255);
+        d.transfer(s.b.get(),frame);
+        const auto ticket = s.prepare(i == 0 ? 7 : i-1);
+        if (!i) s.release(ticket);
+        if (i == 1) prior = ticket;
+        if (i == 2) {
+            require(d.transfer(s.lock.input(ticket,0))[236*w+120] == gray(48),"promotePrev missed older stroke");
+            require(d.transfer(s.lock.input(prior,1))[236*w+120] == gray(255),"promotePrev changed prior ticket");
+            s.release(prior);
+            s.release(ticket);
+        }
+        std::swap(s.a,s.b);
+    }
+}
+void scRgb(Device& d)
+{
+    Scene s(d,DXGI_FORMAT_R16G16B16A16_FLOAT,{true,true});
+    Image hdr(w*h*2,0x40003c00u);
+    d.transfer(s.b.get(),hdr);
+    d.transfer(s.g.get(),hdr);
+    const auto ticket = s.prepare(0);
+    require(d.transfer(s.lock.input(ticket,1)) == hdr && s.display(ticket,0.5f) == hdr,"scRGB clipped");
+    s.release(ticket);
+}
+}
+int main()
+{
+    try {
+        Device d;
+        hud(d);
+        movingWorld(d);
+        subtitles(d);
+        promotion(d);
+        scRgb(d);
+        d.verify();
+        std::puts("PASS debugErrors=0 HUD/bar residual=0 multi-line ghost=0 snap=.5001 PQ overmask=0 promotePrev isolated scRGB exact");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,"FAIL: %s\n",e.what());
+        return 1;
+    }
+}

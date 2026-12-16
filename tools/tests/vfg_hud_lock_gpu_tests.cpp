@@ -2,6 +2,7 @@
 // allow: SIZE_OK - one D3D12 WARP fixture and its cases share this translation unit; the CMake target admits no second file.
 #include "../fg-presenter/vfg_gpu.h"
 #include <dxgi1_4.h>
+#include <d3d12sdklayers.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -251,7 +252,12 @@ void check_dedup_mode1(Fixture& f)
 int main()
 {
     try {
+        ComPtr<ID3D12Debug> debug;
+        checked(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)), "D3D12 debug layer required");
+        debug->EnableDebugLayer();
         Fixture f;
+        ComPtr<ID3D12InfoQueue> info;
+        checked(f.gpu->d3d_device()->QueryInterface(IID_PPV_ARGS(&info)), "WARP debug queue");
         Image generated{}; generated.fill(0xff5234c7u);
         for (auto& tex : f.gpu->syntheticTex) f.upload(tex.Get(), generated);
         require(f.gpu->hud_lock().expired(), "HUD allocated while off");
@@ -325,7 +331,15 @@ int main()
         check_hud_retirement(f, generated);
         check_original_only_repeat();
         check_abandoned_hud_compare();
-        std::printf("PASS WARP: OFF HUD textures=0 (absent owner), updates=72, inputs=4, banks=6, stroke=ffffffff/ff000000, background=ff5234c7, overlay pixels=4, motion confidence=0000, reset zero bytes=%u, cut B bytes=%zu\n",
+        for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+            SIZE_T n{};
+            checked(info->GetMessage(i,nullptr,&n), "debug message size");
+            std::vector<uint8_t> storage(n);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            checked(info->GetMessage(i,msg,&n), "debug message");
+            require(msg->Severity > D3D12_MESSAGE_SEVERITY_ERROR, msg->pDescription);
+        }
+        std::printf("PASS WARP: debugErrors=0 OFF HUD textures=0 (absent owner), updates=72, inputs=4, banks=6, stroke=ffffffff/ff000000, background=ff5234c7, overlay pixels=4, motion confidence=0000, reset zero bytes=%u, cut B bytes=%zu\n",
             statePitch * height, sizeof(white));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

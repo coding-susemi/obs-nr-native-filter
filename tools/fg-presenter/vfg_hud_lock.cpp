@@ -1,157 +1,168 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "vfg_hud_lock.h"
-#include "vfg_gpu.h"
+// Adapted from Veyra 2.2.5 HudLock.cpp (GPL-3.0-or-later).
+// Copyright (C) 2026 DosukaSOL and the PushFPS contributors.
+#include "vfg_subtitle_hold.h"
 #include "vfg_hud_lock_update_shader.h"
 #include "vfg_hud_lock_compose_shader.h"
-#include <algorithm>
+#include "HudLockUpdate.h"
+#include "HudLockCompose.h"
+#include "HudLockMask.h"
+#include "HudLockInpaint.h"
+#include "HudLockDynamic.h"
+#include "HudLockFill.h"
+#include <bit>
+#include <stdexcept>
 
 namespace nr::fg::vfg {
+using namespace guards;
 namespace {
-constexpr unsigned descriptors_per_table = 5;
-constexpr unsigned generated_count = 2 * (max_multiplier - 1);
-constexpr unsigned update_tables = content_input_count * content_input_count;
-constexpr unsigned compose_tables = generated_count * content_input_count;
-constexpr unsigned update_descriptors = update_tables * descriptors_per_table;
-static_assert(content_input_count == 4 && max_multiplier - 1 == 3);
-// update 4x4 = 80 plus compose 6x4 = 120 descriptors, one heap for both passes.
-static_assert((update_tables + compose_tables) * descriptors_per_table == 200);
-
-D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
-    D3D12_RESOURCE_STATES to)
-{
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
-    return barrier;
-}
+Size groups(Size s, UINT tile = 16) { return {(s.w + tile - 1) / tile, (s.h + tile - 1) / tile}; }
+constexpr auto counts = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr auto maskFormat = DXGI_FORMAT_R8_UNORM;
 }
 
+VfgHudLock::~VfgHudLock() = default;
 VfgHudLock::VfgHudLock(ID3D12Device* device, const std::array<Resource, content_input_count>& inputs,
-    const std::array<Resource, generated_count>& generated) : inputs_(inputs), generated_(generated)
+    const std::array<Resource, 2 * (max_multiplier - 1)>& generated) : ctx_(device, inputs[0]->GetDesc())
 {
-    const auto inputDesc = inputs_[0]->GetDesc();
-    width_ = static_cast<UINT>(inputDesc.Width);
-    height_ = inputDesc.Height;
-    D3D12_DESCRIPTOR_RANGE ranges[5]{};
-    D3D12_ROOT_PARAMETER params[6]{};
-    for (UINT i = 0; i < 5; ++i) {
-        ranges[i] = {i == 4 ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            1, i == 4 ? 0u : i, 0, 0};
-        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[i].DescriptorTable = {1, &ranges[i]};
+    update_ = ctx_.pipeline({vfg_hud_lock_update_shader, sizeof vfg_hud_lock_update_shader});
+    compose_ = ctx_.pipeline({vfg_hud_lock_compose_shader, sizeof vfg_hud_lock_compose_shader});
+    state_ = ctx_.make(ctx_.size, counts);
+    scratch_ = ctx_.make(ctx_.size, ctx_.format);
+    for (unsigned i = 0; i < inputs.size(); ++i) inputs_[i] = ctx_.views(inputs[i].Get());
+    for (unsigned i = 0; i < generated.size(); ++i)
+        if (generated[i]) generated_[i] = ctx_.views(generated[i].Get());
+}
+
+void VfgHudLock::update(Command cmd, unsigned current, unsigned previous, bool reset)
+{
+    const auto [w,h] = ctx_.size;
+    ctx_.run(cmd, {update_, groups(ctx_.size), {w,h,reset,ctx_.mode,1},
+        {&inputs_.at(current), &inputs_.at(previous)}, {&state_}});
+}
+
+void VfgHudLock::compose(Command cmd, unsigned generated, unsigned held)
+{
+    const auto [w,h] = ctx_.size;
+    ctx_.run(cmd, {compose_, groups(ctx_.size), {w,h,ctx_.mode,1},
+        {&generated_.at(generated), &inputs_.at(held), &state_, &state_}, {&scratch_}});
+}
+
+VfgHudLock::VfgHudLock(ID3D12Device* device, D3D12_RESOURCE_DESC desc, Options options) : ctx_(device, desc)
+{
+    if (options.subtitles) subtitles_ = std::make_unique<VfgSubtitleHold>(ctx_);
+    if (!options.hud) return;
+    update_ = ctx_.pipeline({HudLockUpdate, sizeof HudLockUpdate});
+    compose_ = ctx_.pipeline({HudLockCompose, sizeof HudLockCompose});
+    mask_ = ctx_.pipeline({HudLockMask, sizeof HudLockMask});
+    inpaint_ = ctx_.pipeline({HudLockInpaint, sizeof HudLockInpaint});
+    dynamic_ = ctx_.pipeline({HudLockDynamic, sizeof HudLockDynamic});
+    fill_ = ctx_.pipeline({HudLockFill, sizeof HudLockFill});
+    state_ = ctx_.make(ctx_.size, counts);
+    history_ = ctx_.make(ctx_.size, maskFormat);
+    core_ = ctx_.make(ctx_.size, maskFormat);
+    cell_ = std::clamp((ctx_.size.h + 269) / 270, 2u, 8u);
+    cells_ = groups(ctx_.size, cell_);
+    rails_ = ctx_.make(cells_, maskFormat);
+}
+
+void VfgHudLock::validate(ID3D12Resource* image) const
+{
+    if (!image) throw std::invalid_argument("null guard frame");
+    const auto d = image->GetDesc();
+    if (d.Width != ctx_.size.w || d.Height != ctx_.size.h || d.Format != ctx_.format ||
+        d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 ||
+        d.MipLevels != 1 || d.SampleDesc.Count != 1)
+        throw std::invalid_argument("guard frame geometry/encoding mismatch");
+}
+
+VfgHudLock::Ticket VfgHudLock::prepare(Command cmd, Admission a)
+{
+    if (!cmd || scratch_.get()) throw std::invalid_argument("invalid pre-FG recorder");
+    validate(a.older);
+    validate(a.newer);
+    auto& p = pairs_.at(a.bank);
+    if (p.serial) {
+        if (!p.fence) throw std::logic_error("guard bank still reserved");
+        const auto done = p.fence->GetCompletedValue();
+        if (done == UINT64_MAX || done < p.retirement) throw std::logic_error("guard bank still in flight");
+        p.fence.Reset();
     }
-    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[5].Constants = {0, 0, 8};
-    D3D12_ROOT_SIGNATURE_DESC signature{};
-    signature.NumParameters = 6;
-    signature.pParameters = params;
-    Microsoft::WRL::ComPtr<ID3DBlob> blob;
-    check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr),
-        "HUD lock root serialization");
-    check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-        IID_PPV_ARGS(&root_)), "HUD lock root signature");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
-    pipeline.pRootSignature = root_.Get();
-    pipeline.CS = {vfg_hud_lock_update_shader, sizeof(vfg_hud_lock_update_shader)};
-    check(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&update_)), "HUD update pipeline");
-    pipeline.CS = {vfg_hud_lock_compose_shader, sizeof(vfg_hud_lock_compose_shader)};
-    check(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&compose_)), "HUD compose pipeline");
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-    auto desc = inputDesc;
-    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&state_)), "HUD state texture");
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scratch_)), "HUD scratch texture");
-    desc.Width = desc.Height = 1;
-    desc.Format = DXGI_FORMAT_R16_FLOAT;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&share_)), "HUD dummy texture");
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        (update_tables + compose_tables) * descriptors_per_table, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    check(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&views_)), "HUD visible descriptors");
-    DescriptorStager staging(device);
-    stride_ = device->GetDescriptorHandleIncrementSize(hd.Type);
-    auto dest = views_->GetCPUDescriptorHandleForHeapStart();
-    // Every table is written once, before submission. It stays immutable for
-    // the lifetime of this generation, including while input content rotates.
-    const auto write_table = [&](ID3D12Resource* first, ID3D12Resource* second, ID3D12Resource* third,
-        ID3D12Resource* fourth, ID3D12Resource* target) {
-        ID3D12Resource* resources[]{first, second, third, fourth};
-        for (auto* resource : resources) {
-            staging.write_srv(resource, nullptr, dest);
-            dest.ptr += stride_;
+    if (!p.output.get()) {
+        for (auto& raw : p.raw) raw = ctx_.make(ctx_.size, ctx_.format);
+        for (auto& fg : p.fgInput) fg = ctx_.make(ctx_.size, ctx_.format);
+        if (mask_) {
+            for (auto& m : p.hudMask) m = ctx_.make(ctx_.size, maskFormat);
+            p.hudDynamic = ctx_.make(cells_, maskFormat);
         }
-        staging.write_uav(target, dest);
-        dest.ptr += stride_;
-    };
-    for (unsigned current = 0; current < inputs_.size(); ++current)
-        for (unsigned previous = 0; previous < inputs_.size(); ++previous)
-            write_table(inputs_[current].Get(), inputs_[previous].Get(), share_.Get(), share_.Get(), state_.Get());
-    for (unsigned bank = 0; bank < generated_.size(); ++bank) {
-        if (!generated_[bank]) {
-            // An original-only Gpu has no synthetic images or compose consumers.
-            dest.ptr += SIZE_T{content_input_count * descriptors_per_table} * stride_;
-            continue;
-        }
-        for (unsigned held = 0; held < inputs_.size(); ++held)
-            write_table(generated_[bank].Get(), inputs_[held].Get(), state_.Get(), share_.Get(), scratch_.Get());
+        if (subtitles_) subtitles_->allocate(p);
+        p.output = ctx_.make(ctx_.size, ctx_.format);
     }
+    Context::copy(cmd, p.raw[0].get(), a.older);
+    Context::copy(cmd, p.raw[1].get(), a.newer);
+    for (unsigned i : {0u,1u}) Context::copy(cmd, p.fgInput[i].get(), p.raw[i].get());
+    const bool reset = a.reset || !serial_;
+    if (mask_) protect(cmd, p, reset);
+    if (subtitles_) subtitles_->prepare(cmd, p, reset);
+    p.serial = ++serial_;
+    return {a.bank, p.serial};
 }
 
-D3D12_GPU_DESCRIPTOR_HANDLE VfgHudLock::table(unsigned index) const
+void VfgHudLock::protect(Command cmd, Pair& p, bool reset)
 {
-    auto handle = views_->GetGPUDescriptorHandleForHeapStart();
-    handle.ptr += UINT64{index} * stride_;
-    return handle;
+    const auto [w,h] = ctx_.size;
+    const auto grid = groups(ctx_.size);
+    const auto mode = ctx_.mode;
+    auto& a = p.raw[0];
+    auto& b = p.raw[1];
+    ctx_.run(cmd, {update_, grid, {w,h,reset,mode}, {&b,&a}, {&state_}});
+    ctx_.run(cmd, {mask_, grid, {w,h,0,mode,reset,1}, {&state_,&history_}, {&core_}});
+    ctx_.run(cmd, {mask_, grid, {w,h,1,mode,reset,1}, {&state_,&core_}, {&p.hudMask[1]}});
+    Context::copy(cmd, p.hudMask[0].get(), reset ? p.hudMask[1].get() : history_.get());
+    Context::copy(cmd, history_.get(), p.hudMask[1].get());
+    if (!reset)
+        for (unsigned i : {0u,1u})
+            ctx_.run(cmd, {inpaint_, grid, {w,h,h >= 1800 ? 40u : 20u},
+                {&p.raw[i],&p.hudMask[i]}, {&p.fgInput[i]}});
+    const auto [x,y] = cells_;
+    ctx_.run(cmd, {dynamic_, groups(cells_,8), {w,h,reset,mode,cell_,x,y}, {&b,&state_,&a}, {&rails_}});
+    ctx_.run(cmd, {fill_, groups(cells_,8), {x,y,reset}, {&rails_}, {&p.hudDynamic}});
 }
 
-void VfgHudLock::update(ID3D12GraphicsCommandList* cmd, unsigned current, unsigned previous, bool reset)
+const Pair& VfgHudLock::active(Ticket ticket) const
 {
-    D3D12_RESOURCE_BARRIER barriers[]{
-        transition(inputs_[current].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(state_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-    cmd->ResourceBarrier(2, barriers);
-    auto prev = transition(inputs_[previous].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (current != previous) cmd->ResourceBarrier(1, &prev);
-    ID3D12DescriptorHeap* heaps[]{views_.Get()};
-    cmd->SetDescriptorHeaps(1, heaps);
-    cmd->SetComputeRootSignature(root_.Get());
-    cmd->SetPipelineState(update_.Get());
-    const unsigned base = (current * content_input_count + previous) * descriptors_per_table;
-    for (unsigned i = 0; i < descriptors_per_table; ++i) cmd->SetComputeRootDescriptorTable(i, table(base + i));
-    const UINT constants[]{width_, height_, reset ? 1u : 0u, 0, 1, 0, 0, 0};
-    cmd->SetComputeRoot32BitConstants(5, 8, constants, 0);
-    cmd->Dispatch((width_ + 15) / 16, (height_ + 15) / 16, 1);
-    for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-    cmd->ResourceBarrier(2, barriers);
-    std::swap(prev.Transition.StateBefore, prev.Transition.StateAfter);
-    if (current != previous) cmd->ResourceBarrier(1, &prev);
+    const auto& p = pairs_.at(ticket.bank);
+    if (!ticket.serial || ticket.serial != p.serial || p.fence) throw std::logic_error("stale guard ticket");
+    return p;
 }
 
-void VfgHudLock::compose(ID3D12GraphicsCommandList* cmd, unsigned generated, unsigned held)
+ID3D12Resource* VfgHudLock::input(Ticket ticket, unsigned endpoint) const
 {
-    D3D12_RESOURCE_BARRIER barriers[]{
-        transition(generated_[generated].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(inputs_[held].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(state_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(scratch_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-    cmd->ResourceBarrier(4, barriers);
-    ID3D12DescriptorHeap* heaps[]{views_.Get()};
-    cmd->SetDescriptorHeaps(1, heaps);
-    cmd->SetComputeRootSignature(root_.Get());
-    cmd->SetPipelineState(compose_.Get());
-    const unsigned base = update_descriptors +
-        (generated * content_input_count + held) * descriptors_per_table;
-    for (unsigned i = 0; i < descriptors_per_table; ++i) cmd->SetComputeRootDescriptorTable(i, table(base + i));
-    const UINT constants[]{width_, height_, 0, 1, 0, 0, 0, 0};
-    cmd->SetComputeRoot32BitConstants(5, 8, constants, 0);
-    cmd->Dispatch((width_ + 15) / 16, (height_ + 15) / 16, 1);
-    for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-    cmd->ResourceBarrier(4, barriers);
+    if (endpoint > 1) throw std::out_of_range("guard endpoint");
+    return active(ticket).fgInput[endpoint].get();
+}
+
+ID3D12Resource* VfgHudLock::compose(Command cmd, Ticket ticket, Generated frame)
+{
+    const auto& p = active(ticket);
+    if (!cmd || !(frame.phase >= 0 && frame.phase <= 1)) throw std::invalid_argument("invalid guard compose");
+    validate(frame.texture);
+    Context::copy(cmd, p.output.get(), frame.texture);
+    const auto [w,h] = ctx_.size;
+    if (mask_)
+        ctx_.run(cmd, {compose_, groups(ctx_.size), {w,h,ctx_.mode,1,cell_,frame.newerHud,5,std::bit_cast<UINT>(frame.phase)},
+            {&p.raw[0],&p.raw[1],&p.hudMask[0],&p.hudMask[1],&p.fgInput[0],&p.fgInput[1],&p.hudDynamic},
+            {&p.output}});
+    if (subtitles_) subtitles_->compose(cmd, p, frame.phase);
+    return p.output.get();
+}
+
+void VfgHudLock::retire(Ticket ticket, ID3D12Fence* fence, UINT64 value)
+{
+    active(ticket);
+    if (!fence || !value || value == UINT64_MAX) throw std::invalid_argument("invalid display fence");
+    auto& p = pairs_[ticket.bank];
+    p.fence = fence;
+    p.retirement = value;
 }
 }
