@@ -13,9 +13,9 @@ class VfgShotChange final {
     bool initialized_{};
 public:
     // Every parity slot owns one 256-byte window of the results buffer, so
-    // four pair banks and the transient unpinned compare never share a
+    // eight pair banks and the transient unpinned compare never share a
     // SetPredication offset.
-    static constexpr uint32_t pair_slots = 4;
+    static constexpr uint32_t pair_slots = 8;
     static constexpr uint32_t transient_slot = pair_slots;
     static constexpr uint32_t slot_count = pair_slots + 1;
     static constexpr uint32_t slot_bytes = 256;
@@ -27,6 +27,7 @@ public:
     struct Pair {
         D3D12_GPU_DESCRIPTOR_HANDLE previous, current;
         uint32_t width, height, parity, compare;
+        uint32_t colorMode{};
     };
     explicit VfgShotChange(ID3D12Device*);
     // readback is laid out as the 256-byte content-compare flags followed by

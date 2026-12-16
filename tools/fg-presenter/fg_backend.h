@@ -59,7 +59,9 @@ inline FlowRouting flow_routing(const ImportedFlow& flow) noexcept
 }
 // The presenter schedules at most two pairs through one backend. A backend
 // that cannot overlap keeps the default single pair in flight.
-inline constexpr size_t batch_capacity = 2;
+inline constexpr size_t presentation_depth = 2;
+// Retired tickets can outlive the scheduling queue on either GPU timeline.
+inline constexpr uint32_t batch_capacity = 8;
 inline constexpr uint32_t max_pair_subframes = 7;
 
 // Explicit fractional-timestep plan for one pair (0..7 generated subframes).

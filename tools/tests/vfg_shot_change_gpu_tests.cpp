@@ -2,6 +2,7 @@
 // allow: SIZE_OK - one D3D12 WARP fixture, its cases and the overlap probe share this translation unit.
 #include "../fg-presenter/vfg_shot_change.h"
 #include "../fg-presenter/vfg_gpu.h"
+#include "vfg_guard_fixture.h"
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <array>
@@ -326,7 +327,9 @@ int main()
         fixture.run("reuse-cut", black, white, true, 0, 1, 1, true, false, 1);
         fixture.run("reuse-same", black, black, true, 1, 0, 0, false, false, 1);
         overlap_test(fixture);
-        compare_readback_test(fixture);        return 0;
+        compare_readback_test(fixture);
+        guard_test::bright_cut(fixture.device->GetAdapterLuid());
+        return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

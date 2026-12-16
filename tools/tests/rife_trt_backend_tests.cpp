@@ -349,6 +349,7 @@ int main(int argc, char** argv)
                 prevCx = cx;
             }
 
+            backend.retire_pair(*ticket4);
             // Benchmark batch on full/half
             if (flowMode == 0u || flowMode == 1u) {
                 std::vector<double> wallMs;
@@ -356,6 +357,7 @@ int main(int argc, char** argv)
                     const auto t0 = std::chrono::steady_clock::now();
                     const auto bt = backend.submit_pair(pair, 0, 1);
                     expect(bt.has_value(), "bench submit_pair failed");
+                    backend.retire_pair(*bt);
                     backend.synchronize();
                     const auto t1 = std::chrono::steady_clock::now();
                     if (it >= 5) {

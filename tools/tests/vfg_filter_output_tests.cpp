@@ -262,6 +262,26 @@ Pixels probe(obs_source_t* src, const Pixels& background, bool sourceOver)
     return out;
 }
 
+// Removing the owner closes its kill-on-close job. Observe the actual child
+// exit first so libobs never tears down imported textures mid-presentation.
+void stop_preview(const std::filesystem::path& log, obs_properties_t* props, obs_source_t* filter)
+{
+    std::ifstream stream(log);
+    DWORD pid{};
+    for (std::string line; std::getline(stream, line);) {
+        if (!line.starts_with("event=offer ")) continue;
+        const auto pos = line.find(" pid=");
+        if (pos != std::string::npos) pid = std::stoul(line.substr(pos + 5));
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> process(
+        OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+    expect(process != nullptr, "open active preview");
+    expect(obs_property_button_clicked(obs_properties_get(props, "vfg_stop"), filter), "stop preview");
+    expect(WaitForSingleObject(process.get(), 3000) == WAIT_OBJECT_0, "preview stop timeout");
+    DWORD status{};
+    expect(GetExitCodeProcess(process.get(), &status) && status == 0, "preview exit");
+}
+
 void canvas_contract(const std::filesystem::path& log)
 {
     TapLogCapture shared;
@@ -301,7 +321,7 @@ void canvas_contract(const std::filesystem::path& log)
     expect(obs_property_modified(nextBackend, nextOpen.get()) &&
         std::string_view(obs_property_description(nextStatus)).find("XeSS 3.0.2 runtime") != std::string_view::npos,
         "editing next-open backend while active updates readiness");
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()), "stop preview");
+    stop_preview(log, props.get(), filter.get());
     expect(probe(input.get(), blue, true) == red, "stopping preview restores source");
     obs_queue_task(OBS_TASK_GRAPHICS, [](void*) {}, nullptr, true);
     obs_source_filter_remove(input.get(), filter.get());
@@ -310,9 +330,9 @@ void canvas_contract(const std::filesystem::path& log)
 using Clock = std::chrono::steady_clock;
 namespace fs = std::filesystem;
 
-struct Handle {
+struct ChangeNotification {
     HANDLE value{};
-    ~Handle() { if (value) CloseHandle(value); }
+    ~ChangeNotification() { if (value) FindCloseChangeNotification(value); }
 };
 
 std::string text_of(const fs::path& path)
@@ -328,7 +348,7 @@ void await_file_change(const fs::path& path, Predicate ready, const char* descri
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
     for (;;) {
         if (ready()) return;
-        Handle watch;
+        ChangeNotification watch;
         watch.value = FindFirstChangeNotificationW(path.parent_path().c_str(), FALSE,
             FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
         if (watch.value == INVALID_HANDLE_VALUE) {
@@ -346,7 +366,7 @@ void await_file_change(const fs::path& path, Predicate ready, const char* descri
     }
 }
 
-void properties_contract(const fs::path& data, const fs::path& scratch)
+void properties_contract(const fs::path& data, const fs::path& scratch, const fs::path& previewLog)
 {
     quality_contract();
     const auto locale_lookup = [&](const char* locale) {
@@ -764,6 +784,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
         struct ClearOutput { ~ClearOutput() { obs_set_output_source(0, nullptr); } } clearOutput;
         TapLogCapture tapLog;
         auto* backendRow = obs_properties_get(opened.props.get(), "vfg_backend");
+        const auto offset = text_of(previewLog).size();
         expect(obs_property_button_clicked(obs_properties_get(opened.props.get(), "vfg_start"), opened.source.get()),
             "start a 6x XeFG preview from the property sheet");
         expect(!tapLog.wait_last("[vfg] open request mode=6x", std::chrono::seconds(2)).empty(),
@@ -783,8 +804,10 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
             "no provider sample is invented before the presenter reports one");
         std::printf("XeFG live telemetry: %s\n", shown.c_str());
         std::fflush(stdout);
-        expect(obs_property_button_clicked(obs_properties_get(opened.props.get(), "vfg_stop"), opened.source.get()),
-            "stop the 6x XeFG preview");
+        await_file_change(previewLog, [&] {
+            return text_of(previewLog).find("event=present_original ", offset) != std::string::npos;
+        }, "6x request preview published an original");
+        stop_preview(previewLog, opened.props.get(), opened.source.get());
         obs_source_filter_remove(input.get(), opened.source.get());
     }
     }
@@ -805,6 +828,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
         expect(liveStatus != nullptr, "live status row exists");
         expect(liveShared != nullptr, "live shared status row exists");
         expect(liveRuntime != nullptr, "live runtime info row exists");
+        const auto offset = text_of(previewLog).size();
         expect(obs_property_button_clicked(obs_properties_get(liveProps.get(), "vfg_off"), liveFilter.get()),
             "start live-state preview");
         expect(obs_property_modified(liveBackend, liveData.get()), "refresh live status");
@@ -818,8 +842,10 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
             obs_property_description(liveStatus), obs_property_description(liveShared),
             obs_property_description(liveRuntime));
         std::fflush(stdout);
-        expect(obs_property_button_clicked(obs_properties_get(liveProps.get(), "vfg_stop"), liveFilter.get()),
-            "stop live-state preview");
+        await_file_change(previewLog, [&] {
+            return text_of(previewLog).find("event=present_original ", offset) != std::string::npos;
+        }, "live-state preview published an original");
+        stop_preview(previewLog, liveProps.get(), liveFilter.get());
         expect(obs_property_modified(liveBackend, liveData.get()), "refresh closed status");
         expect(std::string_view(obs_property_description(liveShared)).find("Unavailable") !=
             std::string_view::npos, "closed preview reports Unavailable");
@@ -887,21 +913,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
             "invalid dedup mode is normalized in saved settings");
         std::printf("live clamp: %s\n", clamped.c_str());
         std::fflush(stdout);
-        // Observe the preview's actual process exit before removing its owner.
-        const std::string session = text_of(log).substr(offset);
-        const auto pidField = session.find(" pid=");
-        expect(pidField != std::string::npos, "live-control preview logged its PID");
-        const auto pid = std::stoul(session.substr(pidField + 5));
-        Handle preview;
-        preview.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        expect(preview.value != nullptr, "open the running live-control preview");
-        expect(obs_property_button_clicked(obs_properties_get(propsLive.get(), "vfg_stop"), liveFilter.get()),
-            "stop live-control preview");
-        expect(WaitForSingleObject(preview.value, 3000) == WAIT_OBJECT_0,
-            "live-control preview exited after stop");
-        DWORD previewExit{};
-        expect(GetExitCodeProcess(preview.value, &previewExit) != FALSE, "read preview exit status");
-        expect(previewExit == 0, "live-control preview exited cleanly");
+        stop_preview(log, propsLive.get(), liveFilter.get());
         obs_source_filter_remove(input.get(), liveFilter.get());
     }
     const auto tap = text_of(data.parent_path() / "src" / "fg" / "fg_tap.cpp");
@@ -1063,8 +1075,7 @@ void pacing_repair_ab_case(const fs::path& log)
     }
     await([&] { return countWhere(0, seg2EndIdx) >= 56; }, "segment 3 (OFF) 56 originals", 10000);
 
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()),
-        "stop NativeVfg after real-OBS pacing repair A/B");
+    stop_preview(log, props.get(), filter.get());
     obs_source_filter_remove(input.get(), filter.get());
 
     const auto fullLog = text_of(log);
@@ -1198,8 +1209,7 @@ void frame_interval_120_case(const fs::path& log, const std::string& graphics)
     expect(medianQpc >= 6'000'000 && medianQpc <= 12'000'000, "120Hz presenter cadence near 8.33 ms");
     expect(std::llabs(medianTick - medianQpc) <= 2'000'000, "presenter follows the OBS 120Hz tick");
 
-    expect(obs_property_button_clicked(obs_properties_get(props.get(), "vfg_stop"), filter.get()),
-        "stop 120Hz tap preview");
+    stop_preview(log, props.get(), filter.get());
     obs_source_filter_remove(input.get(), filter.get());
     obs_queue_task(OBS_TASK_GRAPHICS, [](void*) {}, nullptr, true);
     std::puts("PASS 120Hz obs_reset_video tap delivery");
@@ -1252,7 +1262,7 @@ int run_host(int argc, wchar_t** argv)
             SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str());
             const std::wstring_view scenario = argv[6];
             if (scenario == L"properties") {
-                properties_contract(fs::path(argv[2]), scratch);
+                properties_contract(fs::path(argv[2]), scratch, log);
                 (void)obs_wait_for_destroy_queue(); // The return counts work processed, not success.
                 return 0;
             }

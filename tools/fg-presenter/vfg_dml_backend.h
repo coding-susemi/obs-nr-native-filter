@@ -29,7 +29,7 @@ public:
     const char* name() const noexcept override { return "VFG DirectML"; }
     unsigned version_tag() const noexcept override { return 225; }
     bool faulted() const noexcept override;
-    size_t max_in_flight_pairs() const noexcept override { return batch_capacity; }
+    size_t max_in_flight_pairs() const noexcept override { return presentation_depth; }
     std::optional<uint32_t> try_reserve_bank() noexcept override;
     void release_reserved_bank(uint32_t) noexcept override;
     std::optional<FgPairTicket> submit_pair(const FgPairDesc&, unsigned, unsigned) override;

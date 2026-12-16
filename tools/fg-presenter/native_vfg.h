@@ -26,7 +26,7 @@ public:
     bool subframe_ready(const FgPairTicket&, uint32_t sub) override;
     bool retired_work_complete(const FgPairTicket&) override;
     void resolve_subframe(ID3D12GraphicsCommandList*, const FgPairTicket&, ID3D12Resource*, uint32_t sub) override;
-    size_t max_in_flight_pairs() const noexcept override { return batch_capacity; }
+    size_t max_in_flight_pairs() const noexcept override { return presentation_depth; }
     void retire_pair(const FgPairTicket&, ID3D12Fence* consumeFence = nullptr, uint64_t consumeValue = 0) noexcept override;
     void synchronize() override;
 };

@@ -204,6 +204,8 @@ struct Fixture {
 
 void rejection(Fixture& f, VfgDmlBackend& backend) {
     const auto a = backend.try_reserve_bank(), b = backend.try_reserve_bank();
+    std::array<uint32_t, batch_capacity - 2> held{};
+    for (auto& bank : held) bank = backend.try_reserve_bank().value();
     require(a && b && a != b && !backend.try_reserve_bank(), "full ring admitted");
     FgPairDesc pair{f.prev.Get(), f.curr.Get(), 1, 2, 0, false};
     pair.reservedBank = b;
@@ -226,6 +228,7 @@ void rejection(Fixture& f, VfgDmlBackend& backend) {
     require(!backend.subframe_ready(*ticket, 1), "stale bank reused");
     backend.release_reserved_bank(*a);
     backend.release_reserved_bank(*b);
+    for (auto bank : held) backend.release_reserved_bank(bank);
     std::puts("busy ring, malformed plans, stale ticket and consumer fence PASS");
 }
 

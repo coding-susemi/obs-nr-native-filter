@@ -176,12 +176,12 @@ struct Model {
 
     static constexpr uint32_t kDescsPerSlot = 6u;
     static constexpr uint32_t kPreSlotBase = 0u;
-    static constexpr uint32_t kAttn4SlotBase = 6u;
-    static constexpr uint32_t kAttn5SlotBase = 10u;
-    static constexpr uint32_t kMidWarpSlot = 14u;
-    static constexpr uint32_t kMedGeluA1Slot = 15u;
-    static constexpr uint32_t kMedGeluA2Slot = 16u;
-    static constexpr uint32_t kMergeSlotBase = 17u;
+    static constexpr uint32_t kAttn4SlotBase = kPreSlotBase + batch_capacity;
+    static constexpr uint32_t kAttn5SlotBase = kAttn4SlotBase + 4;
+    static constexpr uint32_t kMidWarpSlot = kAttn5SlotBase + 4;
+    static constexpr uint32_t kMedGeluA1Slot = kMidWarpSlot + 1;
+    static constexpr uint32_t kMedGeluA2Slot = kMedGeluA1Slot + 1;
+    static constexpr uint32_t kMergeSlotBase = kMedGeluA2Slot + 1;
 
     static constexpr uint32_t kTotalDescSlots = kMergeSlotBase + batch_capacity * max_pair_subframes;
     ComPtr<ID3D12DescriptorHeap> descHeap;

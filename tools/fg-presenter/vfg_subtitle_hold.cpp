@@ -169,7 +169,7 @@ void VfgSubtitleHold::allocate(Pair& p)
     for (auto& m : p.subMask) m = ctx_.make(size_,flag);
 }
 
-void VfgSubtitleHold::prepare(Command cmd, Pair& p, bool reset)
+void VfgSubtitleHold::prepare(Command cmd, Pair& p, bool resetHistory)
 {
     const auto& z = zone_;
     const auto& r = rule_;
@@ -177,10 +177,10 @@ void VfgSubtitleHold::prepare(Command cmd, Pair& p, bool reset)
     const auto& b = p.raw[1];
     auto& prev = p.subMask[0];
     auto& now = p.subMask[1];
-    if (!reset) Context::copy(cmd,prev.get(),history_.get());
+    if (!resetHistory) Context::copy(cmd,prev.get(),history_.get());
     const Size blockGrid{(blocks_.w+7)/8,(blocks_.h+7)/8};
     const auto constants = [&](UINT stage) {
-        return std::array<UINT,20>{z.x,z.y,z.w,stage,ctx_.mode,reset,UINT(r.flank),UINT(r.stand),
+        return std::array<UINT,20>{z.x,z.y,z.w,stage,ctx_.mode,resetHistory,UINT(r.flank),UINT(r.stand),
             UINT(r.longest),UINT(r.shortest),UINT(r.fresh),UINT(r.memory),UINT(r.grow),UINT(r.reach),
             blocks_.w,UINT(r.hole),z.h,blocks_.h};
     };
@@ -191,7 +191,7 @@ void VfgSubtitleHold::prepare(Command cmd, Pair& p, bool reset)
     ctx_.run(cmd,{track_,grid_,constants(4),{&accept_,&prev,&prev,&prev,&prev},{&now,&memory_[1]}});
     // promotePrev can demote a moving tentative glyph, too. Refill both
     // endpoints from this pair's HUD-clean base, never the prior ticket.
-    if (reset) Context::copy(cmd,prev.get(),now.get());
+    if (resetHistory) Context::copy(cmd,prev.get(),now.get());
     else ctx_.run(cmd,{track_,grid_,constants(5),{&b,&a,&now,&accept_,&moving_},{&prev,&memory_[1]}});
     std::swap(memory_[0],memory_[1]);
     Context::copy(cmd,history_.get(),now.get());

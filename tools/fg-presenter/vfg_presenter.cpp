@@ -280,7 +280,7 @@ struct PendingPair {
     unsigned nextSub{1}, shotParity{};
     uint64_t stageStart{}, readyAfter{};
     bool stretched{}, learn{}, originalFallback{};
-    bool repeat{}, updateHud{true}, resetHud{}, discontinuity{};
+    bool repeat{}, discontinuity{};
     // Repeats own a presentation slot, never the unique-content anchor.
     const ContentFrame& anchor() const { return repeat ? prevFrame : currFrame; }
     uint64_t due() const {
@@ -476,7 +476,7 @@ void frames(Feed& f)
         if (std::uncaught_exceptions() == 0) throw DrainFailure{};
     };
     uint64_t flowUnavailable = 0;
-    const bool hudLockSupported = f.view.backend != Backend::XeFg && !typed;
+    const bool hudLockSupported = f.view.backend != Backend::XeFg;
     const auto work = [&] {
     const auto* providerRuntime = xefgRuntime.get();
     auto& inputMv = motionOwner->textures;
@@ -631,7 +631,7 @@ void frames(Feed& f)
     uint64_t previousRepairedPtsNs{}, uniqueOrdinal{}, lastChangedNs{}, previousObsTick{};
     int64_t transportNs = TransportIntervalEstimator::kDefaultNs;
     bool staticHold = false, menuHold = false, wasRepairing = false, wasAdaptive = false, backendFault = false;
-    bool hudEnabled = false, hudReset = true;
+    bool hudEnabled = false, hudReset = true, historyBroken = true;
     uint64_t hudEpoch = 0;
     bool hudUnsupportedLogged = false;
     const auto sync_hud_lock = [&] {
@@ -669,6 +669,7 @@ void frames(Feed& f)
     GpuOverloadGuard overload;
     FullTierBackoff backoff(int64_t{f.view.vfgBackoffMaxSec} * 10'000'000);
     auto* native = dynamic_cast<NativeVfg*>(vfg);
+    if (vfg && !vfg->owns_presentation()) gpu.configure_guards(f.view, preferDml && !native);
     if (native) trace(f, "event=cuda_slice_guard low_100ns=%lld high_100ns=%lld\n",
         CudaSliceGuard::lo100ns, CudaSliceGuard::hi100ns);
     const auto delayReady = fixture_ms(f.view, L"OBS_NR_TEST_DELAY_READY_MS");
@@ -717,7 +718,7 @@ void frames(Feed& f)
     uint32_t lastHudPos = UINT32_MAX;
     std::string hudText = "-- FPS", lastHudText;
     auto refresh_hud = [&](bool isOriginal) {
-        if (typed) return;
+        if (f.view.shapeFormat == DXGI_FORMAT_B8G8R8A8_UNORM) return;
         ++hudPresentedFrames;
         if (isOriginal) ++hudOrigFrames;
         const uint64_t now = clock_ns();
@@ -762,6 +763,7 @@ void frames(Feed& f)
             const auto& ticket = *p.ticket;
             check(gpu.drawQueue->Signal(pairRetireFence.Get(), ++retireSeq), "pair retirement signal");
             vfg->retire_pair(ticket, pairRetireFence.Get(), retireSeq);
+            gpu.retire_guards(ticket.slotParity, {pairRetireFence.Get(), retireSeq});
             lastRetire[ticket.slotParity] = retireSeq;
             retired[ticket.slotParity].emplace(Retired{ticket, retireSeq, clock_ns()});
             trace(f, "event=pair_retired b=%llu bank=%u fence=%llu reason=%s depth=%zu\n",
@@ -777,7 +779,7 @@ void frames(Feed& f)
         history.invalidate();
         gpu.discard_compare();
         if (incoming) { incoming->continuous = false; incoming->compareStart = 0; }
-        hudReset = true;
+        historyBroken = true;
         cadence.reset(); repair.reset(); rate.reset(); liveClock.reset(); halfRate = {};
         resetTiming();
         transport.reset(); previousObsTick = 0;
@@ -797,13 +799,13 @@ void frames(Feed& f)
         history.invalidate();
         gpu.discard_compare();
         if (incoming) incoming->compareStart = 0;
-        hudReset = true;
+        historyBroken = true;
         validSharedChain = false;
         xefgHeldAnchor = false;
         lastOriginalTarget = 0;
     };
     const auto ingest = [&] {
-        std::array<unsigned, 2 * batch_capacity> pins{};
+        std::array<unsigned, 2 * presentation_depth> pins{};
         size_t count = 0;
         for (const auto& p : queue) { pins[count++] = p.prevFrame.index; pins[count++] = p.currFrame.index; }
         const auto index = history.input_index(std::span(pins).first(count));
@@ -819,7 +821,7 @@ void frames(Feed& f)
         if (oldest && oldest->flow.hasSharedMv && oldest->shape.guides.width && oldest->shape.guides.height)
             motion = ensure_mv(index, oldest->shape.guides);
         gpu.prepare_input(index);
-        const auto next = consumer.copy_next(gpu.input[index].Get(), split ? gpu.before[index].Get() : nullptr,
+        const auto next = consumer.copy_next(gpu.rawInput[index].Get(), split ? gpu.before[index].Get() : nullptr,
             motion);
         if (!next.current) {
             if (next.status != ipc::Status::Pending && next.status != ipc::Status::Dropped) check(E_FAIL, "IPC copy_next");
@@ -999,11 +1001,6 @@ void frames(Feed& f)
         };
         const auto retry = [&] { wake = std::min(wake, clock_ns() + 350'000); return false; };
         const bool compose = p.telemetry.hudLock && hudEnabled && p.hudEpoch == hudEpoch;
-        if (compose && p.updateHud && !p.repeat) {
-            if (!gpu.commands_ready()) return retry();
-            gpu.update_hud_lock(index, p.prevFrame.index, p.resetHud);
-            p.updateHud = false;
-        }
         if (p.ticket && p.nextSub <= p.ticket->lastSubmittedSub) {
             const auto& ticket = *p.ticket;
             const unsigned sub = p.nextSub;
@@ -1023,7 +1020,9 @@ void frames(Feed& f)
                 reflex.oob_marker(ReflexMarker::OutOfBandRenderSubmitStart, p.fid, sub);
                 reflex.oob_marker(ReflexMarker::OutOfBandRenderSubmitEnd, p.fid, sub);
                 reflex.oob_marker(ReflexMarker::OutOfBandPresentStart, p.fid, sub);
-                auto* texture = gpu.syntheticTex[ticket.slotParity * (max_multiplier - 1) + sub - 1].Get();
+                // Resolve and consume on one direct list. Only the pair's backing
+                // tensors and masks span displays; the resolve surface is scratch.
+                auto* texture = gpu.syntheticTex.front().Get();
                 const Gpu::SyntheticFrame synthetic{texture, [&](ID3D12GraphicsCommandList* cmd) {
                     vfg->resolve_subframe(cmd, ticket, texture, sub);
                 }, ticket.prevIndex, ticket.currIndex, f.view.gpuShotChange != 0, p.shotParity, compose, sub - 1, ticket.slotParity};
@@ -1068,7 +1067,7 @@ void frames(Feed& f)
         UINT pid = 0;
         if (vfg && vfg->owns_presentation()) {
             FgOriginalDesc original{};
-            original.color = gpu.input[index].Get();
+            original.color = gpu.rawInput[index].Get();
             original.index = index;
             original.multiplier = p.telemetry.multiplier;
             // XeFG synthesizes inside Present, not in our synthetic slots.
@@ -1089,7 +1088,7 @@ void frames(Feed& f)
             uint64_t start{}, finish{};
             if (blit.source) {
                 const auto submitted = gpu.record_draw([&](auto* cmd) {
-                    gpu.record_present_copy(cmd, {gpu.input[index].Get(), blit.source.Get(),
+                    gpu.record_present_copy(cmd, {gpu.rawInput[index].Get(), blit.source.Get(),
                         split ? static_cast<int>(index) : -1, split ? f.split.current() : 50, split && f.split.swapped()});
                     blit.record(cmd, gpu.swapchain());
                 });
@@ -1099,7 +1098,7 @@ void frames(Feed& f)
                 pid = blit.flip(gpu.swapchain());
                 finish = clock_ns();
             } else {
-                pid = gpu.present(gpu.input[index].Get(), false, split ? static_cast<int>(index) : -1,
+                pid = gpu.present(gpu.rawInput[index].Get(), false, split ? static_cast<int>(index) : -1,
                     split ? f.split.current() : 50, split && f.split.swapped());
                 start = gpu.last_present_start_ns();
                 finish = gpu.last_present_end_ns();
@@ -1429,9 +1428,11 @@ void frames(Feed& f)
         auto& pending = queue.emplace_back(PendingPair{anchor.value_or(current), current, telemetry, plan, 0, fid, hudEpoch});
         pending.shotParity = shotParity;
         pending.stretched = stretched;
-        pending.resetHud = hudReset || telemetry.shotCut || !anchor;
+        const bool resetHistory = historyBroken || !continuous || flowCut;
+        // Only a successful admission advances both temporal trackers.
+        // A live HUD epoch change alone never breaks subtitle continuity.
+        historyBroken = true;
         pending.discontinuity = !continuous;
-        if (telemetry.hudLock) hudReset = false;
         // Reflex sleep is a pacing wait, not a submission dependency. The
         // queued predecessor already paces this overlap; never sleep across it.
         if (!overlap) reflex.sleep(clock_ns(), clock_ns);
@@ -1470,7 +1471,7 @@ void frames(Feed& f)
                     budget.noteFullEval(at);
                 }
             }
-            FgPairDesc pair{gpu.input[anchor->index].Get(), gpu.input[index].Get(), a.serial, b.serial, activeMult,
+            FgPairDesc pair{gpu.rawInput[anchor->index].Get(), gpu.rawInput[index].Get(), a.serial, b.serial, activeMult,
                 !continuous, telemetry.shotCut, imported[index],
                 [&] { record(f, "stage_queued", b, &a, 0, telemetry, clock_ns() - stageStart); },
                 {}, overlap};
@@ -1488,11 +1489,17 @@ void frames(Feed& f)
                 };
             }
             const bool skipPair = pairLate || (stepDown && !pair.mixedForBudget);
-            if (localVfg && !skipPair) pair.reservedBank = vfg->try_reserve_bank();
-            const auto ticket = skipPair || (localVfg && !pair.reservedBank) ? std::nullopt :
-                vfg->try_submit_pair(pair, anchor->index, index);
-            if (!ticket && pair.reservedBank) vfg->release_reserved_bank(*pair.reservedBank);
+            if (!skipPair && continuous) pair.reservedBank = vfg->try_reserve_bank();
+            const bool staged = pair.reservedBank && gpu.prepare_pair(pair,
+                {anchor->index, index, hudReset, telemetry.hudLock, resetHistory});
+            const auto ticket = staged ? vfg->try_submit_pair(pair, anchor->index, index) : std::nullopt;
+            if (!ticket && pair.reservedBank) {
+                if (staged) gpu.retire_guards(*pair.reservedBank);
+                vfg->release_reserved_bank(*pair.reservedBank);
+            }
             if (ticket) {
+                hudReset = false;
+                historyBroken = false;
                 pending.ticket.emplace(*ticket);
 #ifdef OBS_NR_HAS_VFG_DML
                 if (auto* dml = dynamic_cast<VfgDmlBackend*>(vfg)) {

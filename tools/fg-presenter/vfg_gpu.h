@@ -5,6 +5,8 @@
 #include "vfg_content.h"
 #include "vfg_shot_change.h"
 #include "vfg_hud_lock.h"
+#include "vfg_anti_flicker.h"
+#include "vfg_border_guard.h"
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <array>
@@ -49,6 +51,7 @@ class Gpu final {
         ComPtr<ID3D12GraphicsCommandList> list;
         UINT64 fenceVal{};
         std::shared_ptr<VfgHudLock> hudUse;
+        ComPtr<ID3D12Resource> overlayUse;
     };
     static constexpr size_t ring_slots = 4;
     std::array<CmdSlot, ring_slots> ring_{};
@@ -70,6 +73,11 @@ class Gpu final {
     void init_flip_scale(UINT count);
     void record_flip_scale(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT index);
     ComPtr<ID3D12Resource> hudUpload_;
+    ComPtr<ID3D12Resource> overlayBackground_, overlayResult_;
+    ComPtr<ID3D12RootSignature> overlayRoot_;
+    ComPtr<ID3D12PipelineState> overlayPipeline_;
+    ComPtr<ID3D12DescriptorHeap> overlayViews_;
+    void composite_hud(guards::Command, ID3D12Resource*);
     ComPtr<ID3D12Resource> dividerUpload_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT dividerFp_{};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT hudFp_{};
@@ -83,6 +91,20 @@ class Gpu final {
     uint64_t compareFence_{}, discardedCompareFence_{};
     std::unique_ptr<VfgShotChange> shotChange_;
     std::shared_ptr<VfgHudLock> hudLock_;
+    struct GuardBank {
+        VfgHudLock::Ticket ticket{};
+        VfgBorderGuard border;
+        VfgAntiFlicker flicker;
+        PairPlan steps{};
+        uint32_t multiplier{};
+        uint64_t preparation{};
+        bool active{};
+    };
+    static_assert(batch_capacity == VfgHudLock::max_banks);
+    std::array<GuardBank, batch_capacity> guards_;
+    std::unique_ptr<VfgHudLock> protection_;
+    bool subtitles_{}, border_{}, flicker_{}, rife_{}, dml_{};
+    void prepare_post(guards::Command, GuardBank&, const FgPairDesc&);
     uint32_t compareParity_{};
     uint32_t compareDedupMode_{};
     uint64_t lastPresentStartNs_{};
@@ -118,6 +140,8 @@ public:
         bool splitSwap = false;
     };
     ComPtr<ID3D12CommandQueue> ipcQueue, drawQueue;
+    std::array<ComPtr<ID3D12Resource>, content_input_count> rawInput;
+    // Legacy callers see the IPC textures until admission binds protected endpoints.
     std::array<ComPtr<ID3D12Resource>, content_input_count> input;
     std::array<ComPtr<ID3D12Resource>, content_input_count> before;
     std::array<ComPtr<ID3D12Resource>, 2 * (max_multiplier - 1)> syntheticTex;
@@ -158,6 +182,10 @@ public:
     // Speculative admission never waits on the ring. Zero means no submission.
     [[nodiscard]] uint64_t record_draw(const Draw&);
     void mark_inputs_read(unsigned prevIndex, unsigned currIndex, uint64_t fenceVal);
+    void configure_guards(const Session&, bool dml);
+    struct Endpoints { unsigned previous, current; bool hudReset, hud; bool resetHistory{}; };
+    bool prepare_pair(FgPairDesc&, Endpoints);
+    void retire_guards(unsigned bank, FgFencePoint display = {});
     // A backend may own its command allocators but still reads these inputs
     // on drawQueue. Insert its reader fence into the IPC recycle timeline.
     void mark_external_inputs_read(unsigned prevIndex, unsigned currIndex)

@@ -75,7 +75,9 @@ public:
     unsigned version_tag() const noexcept override { return 0x04260000u; }
     bool faulted() const noexcept override;
     const std::string& last_error() const noexcept { return error_; }
-    size_t max_in_flight_pairs() const noexcept override { return batch_capacity; }
+    size_t max_in_flight_pairs() const noexcept override { return presentation_depth; }
+    std::optional<uint32_t> try_reserve_bank() noexcept override;
+    void release_reserved_bank(uint32_t) noexcept override;
 
     std::optional<FgPairTicket> submit_pair(const FgPairDesc&, unsigned prevIndex, unsigned currIndex) override;
     bool subframe_ready(const FgPairTicket&, uint32_t sub) override;

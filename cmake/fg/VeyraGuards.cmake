@@ -20,13 +20,22 @@ foreach(pass HudLockUpdate HudLockMask HudLockInpaint HudLockDynamic HudLockFill
     DEPENDS "${guard_dir}/${pass}.hlsl" "${guard_dir}/HudLockWeight.hlsli" VERBATIM)
   list(APPEND guard_headers "${header}")
 endforeach()
-add_custom_target(vfg_guards_shaders DEPENDS ${guard_headers})
+set(overlay "${CMAKE_CURRENT_BINARY_DIR}/OverlayComposite.h")
+add_custom_command(OUTPUT "${overlay}"
+  COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -I "${CMAKE_CURRENT_SOURCE_DIR}/src/nis"
+    -Fh "${overlay}" -Vn OverlayComposite "${guard_dir}/OverlayComposite.hlsl"
+  DEPENDS "${guard_dir}/OverlayComposite.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/src/nis/HdrColor.hlsli" VERBATIM)
+add_custom_target(vfg_guards_shaders DEPENDS ${guard_headers} "${overlay}")
 
 function(veyra_guard_dependencies)
   foreach(target IN LISTS VEYRA_PORT_TARGETS)
     if(TARGET ${target})
       add_dependencies(${target} ${VEYRA_GUARDS_SHADER_TARGETS})
       target_include_directories(${target} PRIVATE src src/fg "${CMAKE_CURRENT_BINARY_DIR}")
+      get_target_property(sources ${target} SOURCES)
+      if("${sources}" MATCHES "vfg_gpu\\.cpp")
+        target_sources(${target} PRIVATE tools/fg-presenter/vfg_guard_chain.cpp tools/fg-presenter/vfg_overlay.cpp)
+      endif()
     endif()
   endforeach()
 endfunction()
@@ -122,4 +131,15 @@ foreach(t IN ITEMS obs-nr-fg-presenter obs-nr-fg-presenter-xefg-mock)
   endif()
 endforeach()
 
+if(TARGET rife_trt)
+  add_executable(vfg_guard_chain_smoke tools/tests/vfg_guard_chain_smoke.cpp
+    tools/fg-presenter/vfg_gpu.cpp tools/fg-presenter/vfg_hud_lock.cpp tools/fg-presenter/vfg_shot_change.cpp)
+  target_compile_features(vfg_guard_chain_smoke PRIVATE cxx_std_20)
+  target_compile_options(vfg_guard_chain_smoke PRIVATE /W4 /WX /permissive-)
+  target_link_libraries(vfg_guard_chain_smoke PRIVATE rife_trt fg_ipc d3d12 dxgi user32 winmm bcrypt)
+  add_dependencies(vfg_guard_chain_smoke vfg_presenter_shaders)
+  add_test(NAME vfg_guard_chain COMMAND vfg_guard_chain_smoke
+    "$<TARGET_FILE_DIR:vfg_guard_chain_smoke>/rife" "${OBS_NR_TRT_BIN}")
+  set_tests_properties(vfg_guard_chain PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS gpu)
+endif()
 cmake_language(DEFER CALL veyra_guard_dependencies)

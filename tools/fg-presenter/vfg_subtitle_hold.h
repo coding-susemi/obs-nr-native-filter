@@ -16,7 +16,7 @@ class VfgSubtitleHold final {
 public:
     explicit VfgSubtitleHold(guards::Context&);
     void allocate(guards::Pair&);
-    void prepare(guards::Command, guards::Pair&, bool reset);
+    void prepare(guards::Command, guards::Pair&, bool resetHistory);
     void compose(guards::Command, const guards::Pair&, float phase);
 };
 }

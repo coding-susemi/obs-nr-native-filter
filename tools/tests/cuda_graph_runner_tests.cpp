@@ -69,7 +69,7 @@ int main(int argc, char** argv)
                 "fallback stats recorded cleanly");
         }
 
-        // 2) Real RIFE 1080p half CUDA Graph 300-frame bank0<->bank1 parity
+        // 2) Real RIFE 1080p half CUDA Graph 300-frame bank rotation.
         Session s{};
         s.width = 1920;
         s.height = 1080;
@@ -95,6 +95,9 @@ int main(int argc, char** argv)
             pair.currSerial = pair.prevSerial + 1;
             const auto t = backend.submit_pair(pair, 0, 1);
             expect(t.has_value(), "300-frame CUDA graph submit_pair failed");
+            expect(t->slotParity == static_cast<unsigned>(frame) % batch_capacity, "graph bank rotation");
+            backend.retire_pair(*t); // No display consumer in this throughput test.
+            if (t->slotParity + 1 == batch_capacity) backend.synchronize();
         }
         backend.synchronize();
         expect(!backend.faulted(), "RifeTrtBackend faulted during 300-frame CUDA Graph run");

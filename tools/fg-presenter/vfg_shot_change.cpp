@@ -31,7 +31,7 @@ VfgShotChange::VfgShotChange(ID3D12Device* device)
     }
     parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[3].Constants = {0, 0, 4};
+    parameters[3].Constants = {0, 0, 5};
     D3D12_ROOT_SIGNATURE_DESC signature{};
     signature.NumParameters = 4;
     signature.pParameters = parameters;
@@ -87,8 +87,8 @@ void VfgShotChange::record(ID3D12GraphicsCommandList* cmd, const Pair& pair, ID3
     cmd->SetComputeRootDescriptorTable(0, pair.previous);
     cmd->SetComputeRootDescriptorTable(1, pair.current);
     cmd->SetComputeRootUnorderedAccessView(2, results_->GetGPUVirtualAddress());
-    const uint32_t constants[]{pair.width, pair.height, offset, pair.compare};
-    cmd->SetComputeRoot32BitConstants(3, 4, constants, 0);
+    const uint32_t constants[]{pair.width, pair.height, offset, pair.compare, pair.colorMode};
+    cmd->SetComputeRoot32BitConstants(3, 5, constants, 0);
     cmd->Dispatch(1, 1, 1);
     barrier = transition(results_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     cmd->ResourceBarrier(1, &barrier);

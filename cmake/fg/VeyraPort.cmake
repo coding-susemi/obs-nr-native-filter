@@ -19,6 +19,7 @@ set(VEYRA_PORT_TARGETS
   mv_sign_oracle_tests
   vfg_shot_change_gpu_tests
   vfg_hud_lock_gpu_tests
+  vfg_guard_chain_smoke
   xefg_presenter_tests
   vfg_fractional_bank_tests
   rife_trt_backend_tests
@@ -37,6 +38,8 @@ function(veyra_port_fanout)
     if(TARGET ${target})
       if(port_sources)
         target_sources(${target} PRIVATE ${port_sources})
+        # PresentBlit uses Gpu::check, whose error type lives in fg_ipc.
+        target_link_libraries(${target} PRIVATE fg_ipc)
       endif()
       if(VEYRA_DML_INCLUDE_DIRS)
         target_include_directories(${target} PRIVATE ${VEYRA_DML_INCLUDE_DIRS})

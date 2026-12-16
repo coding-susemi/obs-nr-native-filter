@@ -101,9 +101,9 @@ VfgHudLock::Ticket VfgHudLock::prepare(Command cmd, Admission a)
     Context::copy(cmd, p.raw[0].get(), a.older);
     Context::copy(cmd, p.raw[1].get(), a.newer);
     for (unsigned i : {0u,1u}) Context::copy(cmd, p.fgInput[i].get(), p.raw[i].get());
-    const bool reset = a.reset || !serial_;
-    if (mask_) protect(cmd, p, reset);
-    if (subtitles_) subtitles_->prepare(cmd, p, reset);
+    const bool resetHistory = a.reset || !serial_;
+    if (mask_ && a.hud) protect(cmd, p, resetHistory || a.hudReset);
+    if (subtitles_) subtitles_->prepare(cmd, p, resetHistory);
     p.serial = ++serial_;
     return {a.bank, p.serial};
 }
@@ -149,7 +149,7 @@ ID3D12Resource* VfgHudLock::compose(Command cmd, Ticket ticket, Generated frame)
     validate(frame.texture);
     Context::copy(cmd, p.output.get(), frame.texture);
     const auto [w,h] = ctx_.size;
-    if (mask_)
+    if (mask_ && frame.hud)
         ctx_.run(cmd, {compose_, groups(ctx_.size), {w,h,ctx_.mode,1,cell_,frame.newerHud,5,std::bit_cast<UINT>(frame.phase)},
             {&p.raw[0],&p.raw[1],&p.hudMask[0],&p.hudMask[1],&p.fgInput[0],&p.fgInput[1],&p.hudDynamic},
             {&p.output}});

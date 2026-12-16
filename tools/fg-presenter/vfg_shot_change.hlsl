@@ -6,6 +6,7 @@ cbuffer Constants : register(b0)
     uint height;
     uint cutFlagByteOffset;
     uint compare;
+    uint colorMode;
 };
 
 Texture2D<float4> previousFrame : register(t0);
@@ -22,7 +23,12 @@ groupshared uint histogramL1;
 
 uint lumaAt(Texture2D<float4> frame, uint x, uint y)
 {
-    const uint3 rgb = uint3(round(frame.Load(int3(x, y, 0)).rgb * 255.0));
+    const float3 color = frame.Load(int3(x, y, 0)).rgb;
+    if (colorMode == 1u) {
+        const float yLinear = max(0.0, dot(color, float3(0.2126, 0.7152, 0.0722)));
+        return min(uint(round(255.0 * (yLinear / (1.0 + yLinear)))), 255u);
+    }
+    const uint3 rgb = uint3(round(color * 255.0));
     return (54u * rgb.r + 183u * rgb.g + 19u * rgb.b + 128u) >> 8;
 }
 

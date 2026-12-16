@@ -58,7 +58,9 @@ public:
     struct Admission {
         unsigned bank;
         ID3D12Resource *older, *newer;
-        bool reset;
+        bool reset; // Common scene/history break, not a live HUD toggle.
+        bool hud = true;
+        bool hudReset{};
     };
     struct Options { bool hud, subtitles; };
     VfgHudLock(ID3D12Device*, D3D12_RESOURCE_DESC, Options);
@@ -67,7 +69,7 @@ public:
     // retire after the last display submission. Keep this owner alive until drain.
     Ticket prepare(guards::Command, Admission);
     ID3D12Resource* input(Ticket, unsigned endpoint) const;
-    struct Generated { ID3D12Resource* texture; float phase; bool newerHud = false; };
+    struct Generated { ID3D12Resource* texture; float phase; bool newerHud = false; bool hud = true; };
     ID3D12Resource* compose(guards::Command, Ticket, Generated);
     void retire(Ticket, ID3D12Fence*, UINT64 displayValue);
 

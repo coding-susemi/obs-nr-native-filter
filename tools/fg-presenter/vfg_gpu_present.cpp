@@ -10,7 +10,7 @@ PresentBlit::PresentBlit(Gpu& gpu, const Session& session, uint32_t ceiling)
     auto* chain = gpu.swapchain();
     if (!chain) return;
     check(chain->GetDesc1(&output_), "PresentBlit swapchain");
-    auto input = gpu.input.front()->GetDesc();
+    auto input = gpu.rawInput.front()->GetDesc();
     auto* device = gpu.d3d_device();
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     const auto format = static_cast<DXGI_FORMAT>(session.shapeFormat);
@@ -23,7 +23,8 @@ PresentBlit::PresentBlit(Gpu& gpu, const Session& session, uint32_t ceiling)
                 check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture)), "typed presenter input");
         };
-        allocate(gpu.input, input);
+        allocate(gpu.rawInput, input);
+        gpu.input = gpu.rawInput;
         if (session.splitCompare) allocate(gpu.before, input);
         if (ceiling > 1) {
             auto synthetic = input;

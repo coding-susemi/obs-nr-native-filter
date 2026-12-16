@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vfg_gpu.h"
+#include "vfg_fence_wait.h"
 #include "vfg_reflex.h"
 #include <algorithm>
 #include <dxgi1_5.h>
@@ -132,15 +133,17 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     desc_.Width = s.width; desc_.Height = s.height;
     desc_.DepthOrArraySize = desc_.MipLevels = 1;
     desc_.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc_.SampleDesc.Count = 1;
+    if (!create_swapchain && s.shapeFormat) desc_.Format = static_cast<DXGI_FORMAT>(s.shapeFormat);
     if (flipWidth_ && (flipWidth_ != s.width || flipHeight_ != s.height)) {
         DXGI_SWAP_CHAIN_DESC1 matched{};
         check(swap_->GetDesc1(&matched), "flip swapchain descriptor");
         init_flip_scale(matched.BufferCount);
     }
     const auto heap = gpu_heap();
-    for (auto& t : input)
+    for (auto& t : rawInput)
         check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc_,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)), "private IPC input");
+    input = rawInput;
     if (s.splitCompare) {
         for (auto& t : before)
             check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc_,
@@ -185,7 +188,7 @@ void Gpu::init_compare()
     compareViewStride_ = device_->GetDescriptorHandleIncrementSize(views.Type);
     auto handle = compareViews_->GetCPUDescriptorHandleForHeapStart();
     const DescriptorStager stager(device_.Get());
-    for (const auto& texture : input) {
+    for (const auto& texture : rawInput) {
         stager.write_srv(texture.Get(), nullptr, handle);
         handle.ptr += compareViewStride_;
     }
@@ -277,14 +280,14 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
     cmd->ResourceBarrier(1, &flagsToCopy);
     cmd->CopyBufferRegion(compareFlags_.Get(), 0, compareZero_.Get(), 0, compare_bytes);
     D3D12_RESOURCE_BARRIER barriers[4]{
-        transition(input[previous].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(input[current].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        transition(rawInput[previous].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        transition(rawInput[current].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(compareFlags_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     };
     const auto shotIndex = shotPrevious.value_or(previous);
     const bool thirdInput = shotChange_ && shotIndex != previous;
     const UINT barrierCount = thirdInput ? 4 : 3;
-    if (thirdInput) barriers[3] = transition(input[shotIndex].Get(), D3D12_RESOURCE_STATE_COMMON,
+    if (thirdInput) barriers[3] = transition(rawInput[shotIndex].Get(), D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     cmd->ResourceBarrier(barrierCount, barriers);
     ID3D12DescriptorHeap* heaps[]{compareViews_.Get()};
@@ -307,7 +310,8 @@ bool Gpu::begin_compare(unsigned previous, unsigned current, HANDLE ready, uint3
         compareParity_ = shotSlot;
         const D3D12_GPU_DESCRIPTOR_HANDLE shotView{base + UINT64{compareViewStride_} * shotIndex};
         shotChange_->record(cmd, {shotView, currentView, static_cast<uint32_t>(desc_.Width), desc_.Height,
-            compareParity_, 1}, compareReadback_.Get());
+            compareParity_, 1, rawInput[current]->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u},
+            compareReadback_.Get());
     }
     for (unsigned i = 0; i < 2; ++i)
         std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
@@ -452,7 +456,8 @@ void Gpu::sync_hud_lock(bool enabled)
 
 bool Gpu::drain_hud_on_unwind() const noexcept
 {
-    if (std::none_of(ring_.begin(), ring_.end(), [](const auto& slot) { return bool(slot.hudUse); })) return true;
+    if (!protection_ && !overlayPipeline_ &&
+        std::none_of(ring_.begin(), ring_.end(), [](const auto& slot) { return bool(slot.hudUse); })) return true;
     // ExecuteCommandLists precedes the regular signal. Mark the queue again rather
     // than trusting a slot fence that may not have been updated before the throw.
     ComPtr<ID3D12Fence> drain;
@@ -461,7 +466,7 @@ bool Gpu::drain_hud_on_unwind() const noexcept
         (ready.h = CreateEventW(nullptr, FALSE, FALSE, nullptr)) &&
         SUCCEEDED(drawQueue->Signal(drain.Get(), 1)) &&
         SUCCEEDED(drain->SetEventOnCompletion(1, ready.h)) &&
-        WaitForSingleObject(ready.h, 240) == WAIT_OBJECT_0 && drain->GetCompletedValue() == 1)
+        wait_for_fence_event({device_.Get(), drain.Get(), ready.h, 1, 240}) == WAIT_OBJECT_0)
         return true;
     return FAILED(device_->GetDeviceRemovedReason());
 }
@@ -469,7 +474,7 @@ bool Gpu::drain_hud_on_unwind() const noexcept
 void Gpu::update_hud_lock(unsigned current, unsigned previous, bool reset)
 {
     if (!hudLock_) {
-        hudLock_ = std::make_shared<VfgHudLock>(device_.Get(), input, syntheticTex);
+        hudLock_ = std::make_shared<VfgHudLock>(device_.Get(), rawInput, syntheticTex);
         reset = true;
     }
     const auto held = reset ? current : previous;
@@ -485,7 +490,9 @@ void Gpu::set_hud(uint32_t pos, uint32_t inset, uint32_t w, uint32_t h, const ui
         hudW_ = hudH_ = 0;
         return;
     }
-    if (!hudUpload_) {
+    if (!hudUpload_ ||
+        std::any_of(ring_.begin(), ring_.end(), [&](const auto& slot) { return slot.overlayUse == hudUpload_; })) {
+        hudUpload_.Reset();
         D3D12_HEAP_PROPERTIES up{};
         up.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd{};
@@ -500,7 +507,7 @@ void Gpu::set_hud(uint32_t pos, uint32_t inset, uint32_t w, uint32_t h, const ui
     const UINT rowPitch = (w * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
     hudFp_ = {};
     hudFp_.Offset = 0;
-    hudFp_.Footprint.Format = desc_.Format;
+    hudFp_.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     hudFp_.Footprint.Width = w;
     hudFp_.Footprint.Height = h;
     hudFp_.Footprint.Depth = 1;
@@ -554,13 +561,20 @@ ID3D12Resource* Gpu::record_synthetic_display(ID3D12GraphicsCommandList* cmd, co
 {
     frame.resolve(cmd);
     auto* display = frame.texture;
-    if (frame.hudLock) {
+    auto& bank = guards_.at(frame.slotParity);
+    if (bank.active) {
+        const float phase = bank.steps.count ? bank.steps.timesteps.at(frame.subframe) :
+            float(frame.subframe + 1) / float(bank.multiplier);
+        if (border_) bank.border.compose(cmd, {0, display, 1, phase});
+        if (flicker_) bank.flicker.compose(cmd, {0, display, 1, phase});
+        display = protection_->compose(cmd, bank.ticket, {display, phase, phase > .5f, frame.hudLock});
+    } else if (frame.hudLock) {
         hudLock_->compose(cmd, frame.slotParity * (max_multiplier - 1) + frame.subframe, frame.prevIndex);
         ring_[ringIdx_].hudUse = hudLock_; // Also protects scratch through cut copy and the present copy.
         display = hudLock_->output();
     }
     if (shotChange_ && frame.shotCompared)
-        shotChange_->replace_on_cut(cmd, display, input[frame.currIndex].Get(), frame.shotParity);
+        shotChange_->replace_on_cut(cmd, display, rawInput[frame.currIndex].Get(), frame.shotParity);
     return display;
 }
 
@@ -582,7 +596,7 @@ void Gpu::draw_hud_onto(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuff
 
 void Gpu::record_present_copy(ID3D12GraphicsCommandList* cmd, const PresentCopy& copy)
 {
-    const auto drawHud = [&] { draw_hud_onto(cmd, copy.destination, D3D12_RESOURCE_STATE_COPY_DEST); };
+    const auto drawHud = [&] { composite_hud(cmd, copy.destination); };
     const auto drawSplit = [&] {
         const UINT width = static_cast<UINT>(desc_.Width);
         const UINT split = static_cast<UINT>(UINT64{width} * std::min(copy.splitPercent, 100u) / 100);
@@ -710,8 +724,8 @@ UINT Gpu::present_ready(ID3D12Resource* source, bool synthetic, int beforeIndex,
     }
     const auto submitted = finish(false);
     if (!synthetic) {
-        for (unsigned i = 0; i < input.size(); ++i)
-            if (source == input[i].Get()) mark_inputs_read(i, i, submitted);
+        for (unsigned i = 0; i < rawInput.size(); ++i)
+            if (source == rawInput[i].Get()) mark_inputs_read(i, i, submitted);
     }
     if (beforeIndex >= 0) {
         const auto index = static_cast<unsigned>(beforeIndex);

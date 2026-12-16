@@ -469,14 +469,17 @@ struct RifeTrtBackend::Impl {
     ComPtr<ID3D12PipelineState> unpackPso;
     ComPtr<ID3D12DescriptorHeap> descHeap;
     UINT descStride{};
-    ComPtr<ID3D12CommandAllocator> packAlloc;
     ComPtr<ID3D12GraphicsCommandList> packList;
+    ComPtr<ID3D12Fence> packed;
+    CUexternalSemaphore packedSem{};
     ComPtr<ID3D12Fence> sharedFence;
     HANDLE sharedFenceHandle{};
     CUexternalSemaphore cudaSem{};
     uint64_t fenceSeq{};
 
     struct Bank {
+        ComPtr<ID3D12CommandAllocator> packAlloc;
+        bool reserved{}, retired{};
         SharedBuffer img0;
         SharedBuffer img1;
         std::array<SharedBuffer, max_pair_subframes> out{};
@@ -489,7 +492,7 @@ struct RifeTrtBackend::Impl {
         std::array<float, max_pair_subframes> capturedTsHalf{};
         uint64_t pairId{};
         uint64_t gpuReadyFence{};
-        ID3D12Fence* consumeFence{};
+        ComPtr<ID3D12Fence> consumeFence;
         uint64_t consumeValue{};
         uint32_t lastSubmittedSub{};
         bool activeHalf{};
@@ -521,6 +524,7 @@ struct RifeTrtBackend::Impl {
             b.img1.release(&api);
         }
         if (cudaSem) api.cuDestroyExternalSemaphore(cudaSem);
+        if (packedSem) api.cuDestroyExternalSemaphore(packedSem);
         if (sharedFenceHandle) CloseHandle(sharedFenceHandle);
         if (stream) api.cudaStreamDestroy(stream);
     }
@@ -559,7 +563,7 @@ struct RifeTrtBackend::Impl {
             return false;
         }
         // Descriptor heap: 16 slots per bank * batch_capacity (plenty for pack & unpack passes)
-        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64,
+        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16 * batch_capacity,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap)))) {
             error = "RIFE descriptor heap failed";
@@ -567,8 +571,13 @@ struct RifeTrtBackend::Impl {
         }
         descStride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&packAlloc))) ||
-            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, packAlloc.Get(), nullptr,
+        for (auto& bank : banks) {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&bank.packAlloc)))) {
+                error = "RIFE pack allocator creation failed";
+                return false;
+            }
+        }
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, banks.front().packAlloc.Get(), nullptr,
                 IID_PPV_ARGS(&packList))) ||
             FAILED(packList->Close())) {
             error = "RIFE command list creation failed";
@@ -803,6 +812,21 @@ RifeTrtBackend::RifeTrtBackend(Gpu& gpu, const Session& session, const fs::path&
         return;
     }
 
+    // Separate producer timelines: packing B/C must never signal completion
+    // of A/B's CUDA output before TensorRT has written it.
+    Handle packedHandle;
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&p_->packed))) ||
+        FAILED(dev->CreateSharedHandle(p_->packed.Get(), nullptr, GENERIC_ALL, nullptr, &packedHandle.h))) {
+        error_ = "RIFE pack fence creation failed";
+        p_->faulted = true;
+        return;
+    }
+    sh.handle.win32.handle = packedHandle.h;
+    if (p_->api.cuImportExternalSemaphore(&p_->packedSem, &sh) != CUDA_SUCCESS) {
+        error_ = "RIFE pack fence import failed";
+        p_->faulted = true;
+        return;
+    }
     const EngineSlot& primary = p_->useHalf ? p_->halfSlot : p_->fullSlot;
     const size_t tensorBytes = size_t{3} * primary.entry.padWidth * primary.entry.padHeight * sizeof(float);
     for (auto& b : p_->banks) {
@@ -860,6 +884,30 @@ double RifeTrtBackend::last_stage_ms() const noexcept { return p_ ? p_->lastStag
 int RifeTrtBackend::stream_priority() const noexcept { return p_ ? p_->streamPriority : 0; }
 void RifeTrtBackend::force_close_failure_for_test() noexcept { if (p_) p_->forceCloseFailure = true; }
 
+std::optional<uint32_t> RifeTrtBackend::try_reserve_bank() noexcept
+{
+    if (faulted()) return {};
+    const auto produced = p_->sharedFence->GetCompletedValue();
+    if (produced == UINT64_MAX) return {};
+    for (uint32_t i = 0; i < batch_capacity; ++i) {
+        const auto index = static_cast<uint32_t>((p_->nextPairId + i) % batch_capacity);
+        auto& bank = p_->banks[index];
+        if (bank.reserved || (bank.pairId && !bank.retired) || produced < bank.gpuReadyFence) continue;
+        if (bank.consumeFence) {
+            const auto done = bank.consumeFence->GetCompletedValue();
+            if (done == UINT64_MAX || done < bank.consumeValue) continue;
+        }
+        bank.reserved = true;
+        return index;
+    }
+    return {};
+}
+
+void RifeTrtBackend::release_reserved_bank(uint32_t index) noexcept
+{
+    if (p_ && index < batch_capacity) p_->banks[index].reserved = false;
+}
+
 std::optional<FgPairTicket> RifeTrtBackend::submit_pair(const FgPairDesc& pair, unsigned prevIndex, unsigned currIndex)
 {
     if (faulted() || !pair.prevTex || !pair.currTex || pair.discontinuity) return {};
@@ -893,8 +941,11 @@ std::optional<FgPairTicket> RifeTrtBackend::submit_pair(const FgPairDesc& pair, 
         p_->useHalf = true;
     }
     EngineSlot& activeSlot = p_->useHalf ? p_->halfSlot : p_->fullSlot;
-    const uint32_t bankIdx = static_cast<uint32_t>(p_->nextPairId % batch_capacity);
+    const auto reservation = pair.reservedBank ? pair.reservedBank : try_reserve_bank();
+    if (!reservation || *reservation >= batch_capacity || !p_->banks[*reservation].reserved) return {};
+    const auto bankIdx = *reservation;
     auto& bank = p_->banks[bankIdx];
+    bank.reserved = bank.retired = false;
     bank.pairId = ++p_->nextPairId;
     bank.activeHalf = p_->useHalf;
     bank.activeCount = subCount;
@@ -941,7 +992,7 @@ std::optional<FgPairTicket> RifeTrtBackend::submit_pair(const FgPairDesc& pair, 
     writeRawUav(bank.img0.d3d.Get(), bank.img0.bytes, baseSlot + 1);
     writeRawUav(bank.img1.d3d.Get(), bank.img1.bytes, baseSlot + 3);
 
-    if (FAILED(p_->packAlloc->Reset()) || FAILED(p_->packList->Reset(p_->packAlloc.Get(), p_->packPso.Get()))) {
+    if (FAILED(bank.packAlloc->Reset()) || FAILED(p_->packList->Reset(bank.packAlloc.Get(), p_->packPso.Get()))) {
         error_ = "RIFE D3D12 command list reset failed";
         p_->faulted = true;
         return {};
@@ -986,7 +1037,7 @@ std::optional<FgPairTicket> RifeTrtBackend::submit_pair(const FgPairDesc& pair, 
     p_->gpu.drawQueue->ExecuteCommandLists(1, lists);
     p_->gpu.mark_external_inputs_read(prevIndex, currIndex);
     const uint64_t d3dReadyVal = ++p_->fenceSeq;
-    if (FAILED(p_->gpu.drawQueue->Signal(p_->sharedFence.Get(), d3dReadyVal))) {
+    if (FAILED(p_->gpu.drawQueue->Signal(p_->packed.Get(), d3dReadyVal))) {
         error_ = "RIFE shared fence signal failed";
         p_->faulted = true;
         return {};
@@ -997,7 +1048,7 @@ std::optional<FgPairTicket> RifeTrtBackend::submit_pair(const FgPairDesc& pair, 
 
     CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wp{};
     wp.params.fence.value = d3dReadyVal;
-    if (p_->api.cuWaitExternalSemaphoresAsync(&p_->cudaSem, &wp, 1, reinterpret_cast<CUstream>(p_->stream)) != CUDA_SUCCESS) {
+    if (p_->api.cuWaitExternalSemaphoresAsync(&p_->packedSem, &wp, 1, reinterpret_cast<CUstream>(p_->stream)) != CUDA_SUCCESS) {
         error_ = "RIFE CUDA wait semaphore failed";
         p_->faulted = true;
         return {};
@@ -1048,7 +1099,7 @@ bool RifeTrtBackend::subframe_ready(const FgPairTicket& ticket, uint32_t sub)
 {
     if (faulted() || ticket.slotParity >= batch_capacity || sub == 0 || sub > max_pair_subframes) return false;
     auto& bank = p_->banks[ticket.slotParity];
-    if (bank.pairId != ticket.pairId || sub > bank.lastSubmittedSub) return false;
+    if (bank.pairId != ticket.pairId || bank.retired || sub > bank.lastSubmittedSub) return false;
     if (p_->sharedFence->GetCompletedValue() < bank.gpuReadyFence &&
         p_->api.cudaEventQuery(bank.subEvents[sub - 1]) != cudaSuccess) {
         return false;
@@ -1068,7 +1119,8 @@ void RifeTrtBackend::retire_pair(const FgPairTicket& ticket, ID3D12Fence* consum
 {
     if (!p_ || ticket.slotParity >= batch_capacity) return;
     auto& bank = p_->banks[ticket.slotParity];
-    if (bank.pairId != ticket.pairId) return;
+    if (bank.pairId != ticket.pairId || bank.retired) return;
+    bank.retired = true;
     bank.consumeFence = consumeFence;
     bank.consumeValue = consumeValue;
 }
@@ -1079,9 +1131,12 @@ bool RifeTrtBackend::retired_work_complete(const FgPairTicket& ticket)
     if (ticket.slotParity >= batch_capacity) return true;
     const auto& bank = p_->banks[ticket.slotParity];
     if (bank.pairId != ticket.pairId) return true;
-    if (bank.lastSubmittedSub && !subframe_ready(ticket, bank.lastSubmittedSub)) return false;
-    if (bank.consumeFence && bank.consumeValue && bank.consumeFence->GetCompletedValue() < bank.consumeValue)
-        return false;
+    const auto produced = p_->sharedFence->GetCompletedValue();
+    if (!bank.retired || produced == UINT64_MAX || produced < bank.gpuReadyFence) return false;
+    if (bank.consumeFence) {
+        const auto done = bank.consumeFence->GetCompletedValue();
+        if (done == UINT64_MAX || done < bank.consumeValue) return false;
+    }
     return true;
 }
 
@@ -1091,8 +1146,8 @@ void RifeTrtBackend::resolve_subframe(ID3D12GraphicsCommandList* cmd, const FgPa
     if (faulted() || !cmd || !outTex || ticket.slotParity >= batch_capacity || sub == 0 ||
         sub > max_multiplier - 1) return;
     const auto& bank = p_->banks[ticket.slotParity];
-    if (bank.pairId != ticket.pairId) return;
-    (void)p_->gpu.drawQueue->Wait(p_->sharedFence.Get(), bank.gpuReadyFence);
+    if (bank.pairId != ticket.pairId || bank.retired || sub > bank.lastSubmittedSub) return;
+    check(p_->gpu.drawQueue->Wait(p_->sharedFence.Get(), bank.gpuReadyFence), "RIFE output wait");
 
     ID3D12Device* dev = p_->gpu.d3d_device();
     const DescriptorStager stager(dev);
