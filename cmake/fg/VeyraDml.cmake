@@ -46,13 +46,18 @@ set(VEYRA_DML_SOURCES
   "${_presenter}/vfg_dml_runtime.cpp"
   "${_presenter}/VfgEma32OnnxBuilder.cpp"
   "${_presenter}/VfgMediumOnnxBuilder.cpp")
+set(VEYRA_BUILDER_SOURCES ${VEYRA_DML_SOURCES})
+list(APPEND VEYRA_DML_SOURCES
+  "${_presenter}/vfg_dml_backend.cpp"
+  "${_presenter}/vfg_ampere_compat.cpp")
 
 # The orchestrator adds sources/includes once the late K-1 targets exist.
 function(veyra_dml_dependencies)
-  foreach(target IN LISTS VEYRA_PORT_TARGETS ITEMS vfg_dml_builder_tests)
+  foreach(target IN LISTS VEYRA_PORT_TARGETS ITEMS vfg_dml_builder_tests vfg_dml_backend_tests)
     if(TARGET ${target})
       add_dependencies(${target} vfg_dml_shaders)
-      target_link_libraries(${target} PRIVATE bcrypt version)
+      target_link_libraries(${target} PRIVATE bcrypt version d3d12 dxgi)
+      target_include_directories(${target} PRIVATE src src/fg)
       target_compile_features(${target} PRIVATE cxx_std_20)
       target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN OBS_NR_HAS_VFG_DML=1)
     endif()
@@ -60,7 +65,7 @@ function(veyra_dml_dependencies)
 endfunction()
 cmake_language(DEFER CALL veyra_dml_dependencies)
 
-add_executable(vfg_dml_builder_tests tools/tests/vfg_dml_builder_tests.cpp ${VEYRA_DML_SOURCES})
+add_executable(vfg_dml_builder_tests tools/tests/vfg_dml_builder_tests.cpp ${VEYRA_BUILDER_SOURCES})
 target_compile_options(vfg_dml_builder_tests PRIVATE /W4 /WX /permissive-)
 target_include_directories(vfg_dml_builder_tests PRIVATE "${_presenter}" ${VEYRA_DML_INCLUDE_DIRS})
 target_link_libraries(vfg_dml_builder_tests PRIVATE d3d12)
@@ -68,3 +73,9 @@ set(OBS_VFG_TEST_MODEL "" CACHE FILEPATH "Optional read-only nvVFXVideoFrameGene
 set(OBS_VFG_TEST_RUNTIME "" CACHE PATH "Optional trusted vfg-dml directory for DML session tests")
 add_test(NAME vfg_dml_builder COMMAND vfg_dml_builder_tests "${OBS_VFG_TEST_MODEL}" "${OBS_VFG_TEST_RUNTIME}")
 set_tests_properties(vfg_dml_builder PROPERTIES TIMEOUT 90)
+
+add_executable(vfg_dml_backend_tests tools/tests/vfg_dml_backend_tests.cpp ${VEYRA_DML_SOURCES})
+target_compile_options(vfg_dml_backend_tests PRIVATE /W4 /WX /permissive-)
+target_include_directories(vfg_dml_backend_tests PRIVATE "${_presenter}" ${VEYRA_DML_INCLUDE_DIRS})
+add_test(NAME vfg_dml_backend COMMAND vfg_dml_backend_tests "${OBS_VFG_TEST_MODEL}" "${OBS_VFG_TEST_RUNTIME}")
+set_tests_properties(vfg_dml_backend PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)

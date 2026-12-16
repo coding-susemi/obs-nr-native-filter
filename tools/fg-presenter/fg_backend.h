@@ -100,6 +100,11 @@ struct FgPairDesc {
     std::function<void(uint64_t workNs, uint64_t endNs)> onEnqueued{};
     bool deferNativeEnqueue{};
     PairPlan plan{};
+    // A successful submission transfers the reservation to ticket.slotParity.
+    // On rejection the caller still owns it and must release it.
+    std::optional<uint32_t> reservedBank{};
+    bool mixedForBudget{};
+    std::optional<uint32_t> cutSlot{}; // Defaults to the reserved bank.
 };
 
 // One original frame that a presentation-owning backend must display. The
@@ -122,6 +127,9 @@ public:
     virtual unsigned version_tag() const noexcept = 0;
     virtual bool faulted() const noexcept = 0;
     virtual size_t max_in_flight_pairs() const noexcept { return 1; }
+    // Legacy backends still select their own bank inside submit_pair.
+    virtual std::optional<uint32_t> try_reserve_bank() noexcept { return std::nullopt; }
+    virtual void release_reserved_bank(uint32_t) noexcept {}
     // A pair still occupies its bank while presentation reads it. retire_pair
     // records the consumer completion point: the bank must stay reserved until
     // every queued draw that reads the pair has finished on the GPU as well.
@@ -145,7 +153,7 @@ public:
     // be ordered on the draw queue before submitting the pair.
     virtual std::optional<FgPairTicket> submit_pair(const FgPairDesc&, unsigned prevIndex, unsigned currIndex) = 0;
     virtual bool subframe_ready(const FgPairTicket&, uint32_t sub) = 0;
-    // Called on an admitted draw list after subframe_ready. outTex is RGBA8
+    // Called on an admitted draw list after subframe_ready. outTex is a matching
     // Texture2D in COMMON, and must be returned to COMMON before presenting.
     virtual void resolve_subframe(ID3D12GraphicsCommandList*, const FgPairTicket&, ID3D12Resource* outTex,
         uint32_t sub) = 0;
