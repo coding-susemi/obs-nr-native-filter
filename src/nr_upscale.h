@@ -2,11 +2,45 @@
 #pragma once
 #include "nr_contract.h"
 #include "nr_runtime.h"
+#include "nis/SmartSr.h"
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <span>
 
 namespace nr {
+
+// One instance per in-flight slot. Keep alive through completion, then reuse.
+// All textures are linear RGBA16F; record methods enter and leave COMMON.
+struct ScaleFrame { ID3D12Resource *input, *output; };
+struct ScalePlan { Extent source, output; bool hdr; };
+struct ProbeSubmission { ID3D12Fence* fence; UINT64 signal; };
+class SmartSR {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    SmartSR(ID3D12Device*,Extent,const std::filesystem::path& shaders);
+    ~SmartSR();
+    // Call once per source frame. If a probe is recorded, signal its fence after execution.
+    bool probe(ID3D12GraphicsCommandList*,ID3D12Resource*,ProbeSubmission);
+    Extent update(SmartSrSource);
+    bool reduce(ID3D12GraphicsCommandList*,ScaleFrame,SmartSrSource);
+};
+class NisScaler {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    NisScaler(ID3D12Device*,ScalePlan,const std::filesystem::path& shaders);
+    ~NisScaler();
+    bool record(ID3D12GraphicsCommandList*,ScaleFrame,float sharpness = .25f);
+};
+class Lanczos2Reduce {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    Lanczos2Reduce(ID3D12Device*,const std::filesystem::path& shaders);
+    ~Lanczos2Reduce();
+    bool record(ID3D12GraphicsCommandList*,ScaleFrame,bool hdr);
+};
 
 struct CasConstants {
     uint32_t mode, srcW, srcH, outW;

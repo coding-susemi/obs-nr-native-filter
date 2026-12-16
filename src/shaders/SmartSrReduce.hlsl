@@ -1,0 +1,118 @@
+// SmartSrReduce: one separable pass of the inverse of the source's own upscale
+// ("descale"). Smart SR uses it when the source
+// enlarged its own render (a console's 1080p game sent as 4K): an area shrink
+// blurs that render again, the inverse recovers it. The console scaled coded values, so the filter runs on coded
+// samples (sRGB for SDR, PQ for HDR10: SmartSrCoding.hlsli): rows read the
+// linear source and code each tap, columns decode what they write. One dispatch
+// covers one tap phase: outputs phase, phase + q, ... along the filtered axis.
+// Taps: pipeline/SmartSr.h smartSrInverseAxis.
+#include "SmartSrCoding.hlsli"
+
+Texture2D<float4> inputTex : register(t0);
+RWTexture2D<float4> outputTex : register(u0);
+
+cbuffer SmartSrConstants : register(b0)
+{
+    uint inputLength;   // source samples along the filtered axis
+    uint otherLength;   // lines across the axis to write
+    uint outputLength;  // render samples along the filtered axis
+    uint vertical;      // 0: filter rows (x), 1: filter columns (y)
+    uint phase;         // render index modulo phaseCount handled here
+    uint phaseCount;    // q render samples ...
+    uint period;        // ... per p source samples
+    uint coding;        // bit 0: input is linear, code each tap; bit 1: decode the output to linear;
+                        // bit 2: PQ (HDR10) instead of sRGB codes
+    uint legacyDirect;  // 1 forces legacy direct-load path (A/B benchmark switch)
+    float4 taps[7];     // 28 taps over source samples centre-14 .. centre+13
+};
+
+// SR-6: LDS tiling across the 16-thread filtered-axis strip.
+// Each thread steps by exactly `period` source samples:
+//   centre(phase + (g + i)*q) = centre(phase + g*q) + i*p
+// Total unique source pixels per line in a 16-thread strip = 15*p + 28.
+// Stride 121 (odd, gcd(121, 32) == 1) avoids bank conflicts across both
+// orientations; 4 * 16 * 121 * 4 bytes = 30,976 B <= 32 KB D3D12 LDS limit,
+// covering all console ratios up to p <= 6 (1080p p=2, 1440p p=3, 720p p=3,
+// 1620p p=4, 864p p=5, 1800p p=6).
+static const uint kTileCap = 121u;
+groupshared float tileR[16][kTileCap];
+groupshared float tileG[16][kTileCap];
+groupshared float tileB[16][kTileCap];
+groupshared float tileA[16][kTileCap];
+
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    // Threads along x walk adjacent texels of the line for both orientations.
+    const uint o = phase + (vertical != 0 ? id.y : id.x) * phaseCount;
+    const uint k = vertical != 0 ? id.x : id.y;
+    const bool active = (o < outputLength && k < otherLength);
+    const int last = int(inputLength) - 1;
+    const uint domain = (coding >> 2) & 1u;
+    const uint span = 15u * period + 28u;
+
+    if (legacyDirect == 0u && span <= kTileCap) {
+        const uint lineIdx = vertical != 0 ? gtid.x : gtid.y;
+        const uint axisIdx = vertical != 0 ? gtid.y : gtid.x;
+        const uint oFirst = phase + ((vertical != 0 ? gid.y : gid.x) * 16u) * phaseCount;
+        const int centre0 = int(((2u * oFirst + 1u) * period) / (2u * phaseCount));
+        const int sBase = centre0 - 14;
+        if (k < otherLength) {
+            for (uint u = axisIdx; u < span; u += 16u) {
+                const int s = clamp(sBase + int(u), 0, last);
+                float4 value = vertical != 0 ? inputTex[uint2(k, s)] : inputTex[uint2(s, k)];
+                if ((coding & 1u) != 0) {
+                    value.rgb = SmartSrEncode(value.rgb, domain);
+                }
+                tileR[lineIdx][u] = value.r;
+                tileG[lineIdx][u] = value.g;
+                tileB[lineIdx][u] = value.b;
+                tileA[lineIdx][u] = value.a;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (!active) {
+            return;
+        }
+        const uint baseU = axisIdx * period;
+        float4 sum = 0.0;
+        [unroll]
+        for (uint t = 0u; t < 28u; ++t) {
+            const float w = taps[t >> 2][t & 3];
+            const uint u = baseU + t;
+            sum += w * float4(tileR[lineIdx][u], tileG[lineIdx][u], tileB[lineIdx][u], tileA[lineIdx][u]);
+        }
+        if ((coding & 2u) != 0) {
+            sum = float4(SmartSrDecode(sum.rgb, domain), saturate(sum.a));
+        }
+        if (vertical != 0) {
+            outputTex[uint2(k, o)] = sum;
+        } else {
+            outputTex[uint2(o, k)] = sum;
+        }
+        return;
+    }
+
+    if (!active) {
+        return;
+    }
+    const int centre = int(((2u * o + 1u) * period) / (2u * phaseCount));
+    float4 sum = 0.0;
+    [unroll]
+    for (int t = 0; t < 28; ++t) {
+        const int s = clamp(centre - 14 + t, 0, last);
+        float4 value = vertical != 0 ? inputTex[uint2(k, s)] : inputTex[uint2(s, k)];
+        if ((coding & 1u) != 0) {
+            value.rgb = SmartSrEncode(value.rgb, domain);
+        }
+        sum += taps[t >> 2][t & 3] * value;
+    }
+    if ((coding & 2u) != 0) {
+        sum = float4(SmartSrDecode(sum.rgb, domain), saturate(sum.a));
+    }
+    if (vertical != 0) {
+        outputTex[uint2(k, o)] = sum;
+    } else {
+        outputTex[uint2(o, k)] = sum;
+    }
+}

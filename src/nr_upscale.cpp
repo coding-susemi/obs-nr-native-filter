@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "nr_upscale.h"
+#include "nis/Spatial.h"
+#include "nis/SmartDispatch.h"
 #include <array>
 #include <stdexcept>
 
@@ -46,6 +48,37 @@ __declspec(noinline) NVSDK_NGX_Result seh_release_sr(
     __except (EXCEPTION_EXECUTE_HANDLER) { seh = GetExceptionCode(); return NVSDK_NGX_Result_FAIL_PlatformError; }
 }
 } // namespace
+
+NisScaler::NisScaler(ID3D12Device* device,ScalePlan plan,const std::filesystem::path& shaders) {
+    if (!device || !plan.source.width || !plan.source.height || !plan.output.width || !plan.output.height ||
+        std::max({plan.source.width,plan.source.height,plan.output.width,plan.output.height}) > 16384)
+        throw std::invalid_argument("invalid NIS extent");
+    impl = std::make_unique<Impl>(device,plan,shaders);
+}
+NisScaler::~NisScaler() = default;
+bool NisScaler::record(ID3D12GraphicsCommandList* cmd,ScaleFrame frame,float sharpness) {
+    return cmd && std::isfinite(sharpness) && scale::valid(frame) &&
+        scale::size(frame.input) == impl->plan.source && scale::size(frame.output) == impl->plan.output &&
+        impl->record(cmd,frame,std::clamp(sharpness,0.f,1.f));
+}
+
+Lanczos2Reduce::Lanczos2Reduce(ID3D12Device* d,const std::filesystem::path& shaders)
+    : impl(std::make_unique<Impl>(d,shaders / "Lanczos2Reduce.dxil")) {}
+Lanczos2Reduce::~Lanczos2Reduce() = default;
+bool Lanczos2Reduce::record(ID3D12GraphicsCommandList* cmd,ScaleFrame frame,bool hdr) {
+    if (!cmd || !scale::valid(frame)) return false;
+    const auto a = scale::size(frame.input), b = scale::size(frame.output);
+    const auto tile = [](UINT source,UINT output,UINT capacity) {
+        return UINT(std::clamp(int((capacity-1)*output/source)-3,1,8));
+    };
+    const auto x = tile(a.width,b.width,48), y = tile(a.height,b.height,32);
+    const scale::Views views{frame.input,frame.output};
+    impl->bind(cmd,views);
+    impl->dispatch(cmd,std::array<UINT,8>{a.width,a.height,b.width,b.height,std::bit_cast<UINT>(float(hdr)),x,y,0},
+                   {scale::groups(b.width,x),scale::groups(b.height,y)});
+    impl->finish(cmd,views);
+    return true;
+}
 
 D3D12CasPass::D3D12CasPass(ID3D12Device* device, std::span<const std::byte> shader) : device_(device) {
     if (!device || shader.empty()) throw std::invalid_argument("CAS shader required");

@@ -50,3 +50,57 @@ target_compile_options(nr_finetune_hdr_gpu_tests PRIVATE /W4 /WX /permissive-)
 add_test(NAME nr_finetune_hdr_gpu COMMAND nr_finetune_hdr_gpu_tests
   "${NR_CODEC_DXIL}" "${CMAKE_CURRENT_BINARY_DIR}/NrTemporalReduce.dxil")
 set_tests_properties(nr_finetune_hdr_gpu PROPERTIES RESOURCE_LOCK nr_gpu TIMEOUT 90)
+
+# Todo 9: D3D11<->D3D12 interop Deblur, NIS, Lanczos2, SmartSR, PresentBlit.
+# Own all paths locally; never rely on variables leaked by VeyraGuards.cmake.
+if(NOT DEFINED NR_COLOR_ROOT)
+  get_filename_component(NR_COLOR_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+endif()
+set(t9_bins "${CMAKE_CURRENT_BINARY_DIR}")
+set(t9_inc "${CMAKE_CURRENT_SOURCE_DIR}/src/nis")
+set(t9_src "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders")
+
+function(t9_compute name file profile)
+  add_custom_command(OUTPUT "${t9_bins}/${name}.dxil"
+    COMMAND "${NR_COLOR_DXC}" -WX -Ges -T ${profile} -E main -I "${t9_inc}" ${ARGN}
+      -Fo "${t9_bins}/${name}.dxil" "${file}"
+    DEPENDS "${file}" "${t9_inc}/NIS_Config.h" "${t9_inc}/NIS_Scaler.h"
+      "${t9_inc}/HdrColor.hlsli" "${t9_inc}/Lanczos2AA.hlsli"
+      "${t9_inc}/Lanczos2Reduce.hlsli" "${t9_src}/SmartSrCoding.hlsli" VERBATIM)
+  set(t9_outputs ${t9_outputs} "${t9_bins}/${name}.dxil" PARENT_SCOPE)
+endfunction()
+
+set(t9_outputs)
+foreach(mode IN ITEMS Sdr Hdr)
+  set(hdr 0)
+  if(mode STREQUAL Hdr)
+    set(hdr 1)
+  endif()
+  t9_compute(Nis${mode} "${t9_src}/Nis.hlsl" cs_6_0 -DNIS_HDR_MODE=${hdr})
+  t9_compute(Nis${mode}Fp16 "${t9_src}/Nis.hlsl" cs_6_2 -DNIS_HDR_MODE=${hdr}
+    -enable-16bit-types -DNIS_USE_HALF_PRECISION=1 -DNIS_HLSL_6_2=1)
+endforeach()
+foreach(name IN ITEMS ScaleBlit SmartSrProbeReduce SmartSrProbeResidual SmartSrReduce HdrVideoSrRestore)
+  t9_compute(${name} "${t9_src}/${name}.hlsl" cs_6_0)
+endforeach()
+t9_compute(Lanczos2Reduce "${t9_inc}/Lanczos2Reduce.hlsl" cs_6_0)
+add_custom_target(veyra_upscale_shaders DEPENDS ${t9_outputs})
+list(APPEND VEYRA_NRSR_SHADER_TARGETS veyra_upscale_shaders)
+install(FILES ${t9_outputs} DESTINATION bin/64bit)
+
+add_dependencies(nr_color veyra_upscale_shaders)
+add_dependencies(obs-nr-filter veyra_upscale_shaders)
+add_custom_command(TARGET obs-nr-filter POST_BUILD COMMAND "${CMAKE_COMMAND}" -E
+  copy_if_different ${t9_outputs} "$<TARGET_FILE_DIR:obs-nr-filter>" VERBATIM)
+target_sources(nr_color PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_upscale_vsr.cpp")
+target_include_directories(nr_color PRIVATE "${t9_inc}")
+target_link_libraries(nr_color PUBLIC nr_runtime nr_interop crypt32)
+
+foreach(name IN ITEMS upscale_nis_lanczos_gpu smart_sr vsr_deblur_contract present_blit_gpu)
+  add_executable(${name}_tests "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/${name}_tests.cpp")
+  target_link_libraries(${name}_tests PRIVATE nr_color)
+  target_compile_options(${name}_tests PRIVATE /W4 /WX /permissive-)
+  target_include_directories(${name}_tests PRIVATE "${t9_bins}")
+  add_dependencies(${name}_tests nr_color_shaders nr_interop_shaders veyra_upscale_shaders veyra_present_blit)
+  add_test(NAME ${name} COMMAND ${name}_tests WORKING_DIRECTORY "${t9_bins}")
+endforeach()
