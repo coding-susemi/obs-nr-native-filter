@@ -111,6 +111,8 @@ uint32_t obs_source_get_base_width(obs_source_t* s) {return s?1920u:0u;}
 uint32_t obs_source_get_base_height(obs_source_t* s) {return s?1080u:0u;}
 enum gs_color_space obs_source_get_color_space(obs_source_t*,size_t,const enum gs_color_space*) {return GS_CS_SRGB;}
 uint64_t obs_get_video_frame_time(void) {return 0;}
+float obs_get_video_sdr_white_level(void) {return 80.0f;}
+bool obs_video_active(void) {return false;}
 uint64_t obs_get_frame_interval_ns(void) {return 1;}
 void obs_register_source_s(const struct obs_source_info*,size_t) {}
 obs_module_t* obs_current_module(void) {return nullptr;}

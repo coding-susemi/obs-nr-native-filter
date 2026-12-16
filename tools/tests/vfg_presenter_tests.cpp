@@ -18,19 +18,23 @@ void expect(bool ok, const char* msg)
 int main()
 {
     try {
-        // Verify Session v6 RifeTrt contract and 4-mode GPU priority table
         Session s{};
-        expect(validate_session_header(s), "v6 default session header valid");
-        expect(s.sessionVersion == 6 && max_pair_subframes == 7, "v6 session_version=6 max_pair_subframes=7");
+        expect(validate_session_header(s), "default session header valid");
+        expect(s.sessionVersion == 7 && max_pair_subframes == 7, "Session v7 with seven subframes");
         s.backend = Backend::RifeTrt;
+        s.multiplier = 4;
         s.prioritySplitMode = 2;
         s.cudaGraphEnabled = 1;
-        expect(validate_session_header(s), "v6 RifeTrt prioritySplitMode=2 valid");
+        expect(validate_session_header(s), "RifeTrt prioritySplitMode=2 valid");
         expect(d3d_queue_priority_for_mode(0, false) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, "mode 0 queue normal");
         expect(d3d_queue_priority_for_mode(1, false) == D3D12_COMMAND_QUEUE_PRIORITY_HIGH, "mode 1 queue high");
-        expect(d3d_queue_priority_for_mode(2, false) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, "mode 2 queue normal");
+        expect(d3d_queue_priority_for_mode(s.prioritySplitMode, false) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+            "mode 2 queue normal");
+        expect(d3d_queue_priority_for_mode(s.prioritySplitMode, true) == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+            "mode 2 overrides legacy high queue priority");
         expect(d3d_queue_priority_for_mode(3, false) == D3D12_COMMAND_QUEUE_PRIORITY_HIGH, "mode 3 queue high");
-        expect(cuda_stream_priority_for_mode(0) == 0 && cuda_stream_priority_for_mode(2) == 0, "mode 0/2 cuda normal");
+        expect(cuda_stream_priority_for_mode(0) == 0 && cuda_stream_priority_for_mode(s.prioritySplitMode) == 0,
+            "mode 0/2 cuda normal");
         expect(cuda_stream_priority_for_mode(1) < 0 && cuda_stream_priority_for_mode(3) < 0, "mode 1/3 cuda high");
         std::printf("PASS vfg_presenter contract checks verified\n");
         return 0;

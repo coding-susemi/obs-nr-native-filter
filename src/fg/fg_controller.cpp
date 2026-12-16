@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include "fg_dml_model.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -131,7 +132,7 @@ bool has_dml_vfg_dlls(const fs::path& dir) noexcept
     return fs::is_regular_file(dir / L"DirectML.dll", ec) &&
            fs::is_regular_file(dir / L"onnxruntime.dll", ec) &&
            fs::is_regular_file(dir / L"onnxruntime_providers_shared.dll", ec) &&
-           fs::is_regular_file(dir / L"nvVFXVideoFrameGeneration.dll", ec);
+           !find_dml_model(dir).empty();
 }
 using VersionTriple = std::array<uint32_t, 3>;
 std::optional<VersionTriple> parse_version_dir(std::wstring_view name) noexcept

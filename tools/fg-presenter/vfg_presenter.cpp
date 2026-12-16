@@ -12,6 +12,7 @@
 #include "vfg_recovery_budget.h"
 #include "vfg_gpu_overload_guard.h"
 #ifdef OBS_NR_HAS_VFG_DML
+#include "fg_dml_model.h"
 #include "vfg_dml_backend.h"
 #endif
 #ifdef OBS_NR_HAS_RIFE_TRT
@@ -515,7 +516,7 @@ void frames(Feed& f)
 #ifdef OBS_NR_HAS_VFG_DML
             if (preferDml) {
                 const std::filesystem::path root(f.view.dmlRuntimeDir);
-                const VfgDmlBackend::Config config{root, root / L"nvVFXVideoFrameGeneration.dll",
+                const VfgDmlBackend::Config config{root, find_dml_model(root),
                     f.view.width, f.view.height, gpu.input.front()->GetDesc().Format, f.view.quality,
                     f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult > 2};
                 std::string reason;

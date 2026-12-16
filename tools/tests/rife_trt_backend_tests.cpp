@@ -353,14 +353,16 @@ int main(int argc, char** argv)
             // Benchmark batch on full/half
             if (flowMode == 0u || flowMode == 1u) {
                 std::vector<double> wallMs;
-                for (int it = 0; it < 30; ++it) {
+                // Each bank has its own pack allocator and shared tensors. Warm the whole ring.
+                constexpr uint32_t measuredPairs = 25;
+                for (uint32_t it = 0; it < batch_capacity + measuredPairs; ++it) {
                     const auto t0 = std::chrono::steady_clock::now();
                     const auto bt = backend.submit_pair(pair, 0, 1);
                     expect(bt.has_value(), "bench submit_pair failed");
                     backend.retire_pair(*bt);
                     backend.synchronize();
                     const auto t1 = std::chrono::steady_clock::now();
-                    if (it >= 5) {
+                    if (it >= batch_capacity) {
                         wallMs.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
                     }
                 }
