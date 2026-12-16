@@ -140,8 +140,13 @@ struct Settings {
     const StabilizeSettings stabilize{};
     // 310.9.16.0 performance model switch and worker duplicate-frame reuse; off by default.
     const bool perfModel=false, dedupReuse=false;
+    const NrFineTuneSettings fineTune{};
+    const NrTemporalSettings temporal{};
+    const NrReuseMode reuse=NrReuseMode::Off;
+    const CompositionStrength stackStrength{1};
     bool valid() const { return revision.value != 0 && !runtimePath.empty() && strength.valid() && tuning.valid() &&
-        (!pass2Tuning || pass2Tuning->valid()) && stabilize.valid() &&
+        (!pass2Tuning || pass2Tuning->valid()) && stabilize.valid() && fineTune.valid() &&
+        temporal.valid() && valid_nr_reuse_mode(reuse) && stackStrength.valid() &&
         passes >= 1 && passes <= 2 && workScale >= 50 && workScale <= 100; }
     bool operator==(const Settings&) const = default;
 };

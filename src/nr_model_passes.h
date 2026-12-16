@@ -3,6 +3,36 @@
 #include "nr_contract.h"
 #include <memory>
 namespace nr::model {
+struct NrReuseHistory {
+    uint64_t observed=0,lastInferred=0;
+    struct Pair {uint64_t current=0,previous=0;} flowPair;
+    unsigned inferred=0;
+    bool chained() const {return observed && observed!=lastInferred;}
+    static bool allowed(const IngressSample& sample) {
+        const auto& s=sample.settings;
+        const auto& f=s.fineTune;
+        const auto& d=sample.descriptor;
+        return s.valid() && s.enabled && s.reuse!=NrReuseMode::Off && d.color==ColorSpace::Rec709Srgb &&
+            d.active==Rect{0,0,d.allocation.width,d.allocation.height} &&
+            !(f.active() && (f.maxBrighten>0 || f.maxDarken>0 || f.maxChroma>0));
+    }
+    bool warp(const IngressSample& sample,Pair flow,bool reset) const {
+        if(reset || !allowed(sample) || !observed || chained() || flow.previous!=observed ||
+           flow.current!=sample.key.ingressSequence || flow.current<=observed || flow.current-observed!=1)return false;
+        switch(sample.settings.reuse) {
+        case NrReuseMode::Off:return false;
+        case NrReuseMode::Auto:case NrReuseMode::Quarter:return inferred>=3;
+        case NrReuseMode::Third:return inferred>=2;
+        case NrReuseMode::Half:return inferred>=1;
+        }
+        return false;
+    }
+    void submitted(Pair flow,bool reused) {
+        flowPair=flow;observed=flow.current;
+        if(reused)inferred=0;
+        else {lastInferred=observed;inferred=std::min(3u,inferred+1);}
+    }
+};
 struct PassStatus {
     uint32_t requested=1,effective=0,failedPass=0,code=0;
     bool operator==(const PassStatus&) const=default;

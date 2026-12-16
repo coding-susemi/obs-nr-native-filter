@@ -97,7 +97,7 @@ public:
 // Clamp restores its answer to UAV and leaves C UAV; evaluator temporarily makes C readable.
 // Resolve leaves the final A/B answer readable and output UAV. Other A/B/C remain UAV.
 // The worker owns lists, barriers to external COMMON and fence retirement, never OBS context.
-class D3D12Codec final : public Codec {
+class D3D12Codec : public Codec {
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
@@ -110,5 +110,48 @@ public:
     bool downsample(const CoreInput&,const CoreTexture&,const CoreTexture&) override;
     bool clamp(const CoreInput&,const CoreTexture&,const CoreTexture&,uint32_t) override;
     bool resolve(const CoreInput&,const CodecConstants&,const CoreTexture&,const CoreTexture&) override;
+};
+
+// Worker-private kernels. The owner settles the preceding submission before
+// recording again. Each dispatch within one recording has its own table.
+using NrImage=Microsoft::WRL::ComPtr<ID3D12Resource>;
+using NrList=ID3D12GraphicsCommandList;
+inline constexpr auto nrRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+inline constexpr auto nrWrite=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+void nr_transition(NrList*,ID3D12Resource*,D3D12_RESOURCE_STATES,D3D12_RESOURCE_STATES);
+NrImage nr_image(ID3D12Device*,Extent,DXGI_FORMAT=DXGI_FORMAT_R16G16B16A16_FLOAT);
+struct NrDispatch {
+    NrList* list;
+    Extent size;
+    UINT group;
+    std::initializer_list<ID3D12Resource*> inputs,outputs;
+    UINT slot=0;
+};
+class NrKernel {
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
+    void dispatch(const NrDispatch&,const void*,UINT) const;
+public:
+    NrKernel(ID3D12Device*,std::span<const unsigned char>,UINT slots=1);
+    template<class T> void run(const NrDispatch& job,const T& constants) const {
+        static_assert(sizeof(T)%4==0 && sizeof(T)/4<=kNrResidualConstantCount);
+        dispatch(job,&constants,sizeof(T)/4);
+    }
+};
+
+// Uses the audited codec only for the inter-evaluation clamp. Output and keep
+// remain linear BT.709 until the worker has applied temporal/hold/reuse.
+class NrLinearCodec final : public D3D12Codec {
+    NrKernel encode_,reduce_,half_,decode_,composite_;
+    NrImage reduced_,decoded_,first_;
+public:
+    NrLinearCodec(ID3D12Device*,std::span<const std::byte>,const Settings&,Extent);
+    bool encode(const CoreInput&,const CodecConstants&) override;
+    bool downsample(const CoreInput&,const CoreTexture&,const CoreTexture&) override;
+    bool resolve(const CoreInput&,const CodecConstants&,const CoreTexture&,const CoreTexture&) override;
+    // Returns an SRV, released back to UAV by the caller when distinct from source.
+    ID3D12Resource* finish(const CoreInput&,ID3D12Resource* source);
 };
 }

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "nr_core.h"
+#include "ParityEncode.h"
+#include "ParityDecode.h"
+#include "NrDownsampleEncode.h"
+#include "NrDownsampleEncode2x.h"
+#include "NrResidualComposite.h"
 #include <stdexcept>
 #include <utility>
 namespace nr {
@@ -79,10 +84,134 @@ CoreResult Core::record(const CoreInput& in) {
 }
 namespace {
 void checked(HRESULT result) { if(FAILED(result)) throw std::runtime_error("D3D12 codec initialization failed"); }
-void transition(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
+}
+void nr_transition(NrList* list,ID3D12Resource* texture,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition={texture,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,before,after}; list->ResourceBarrier(1,&b);
 }
+NrImage nr_image(ID3D12Device* device,Extent size,DXGI_FORMAT format) {
+    D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width=size.width;d.Height=size.height;d.Format=format;d.MipLevels=d.DepthOrArraySize=1;
+    d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    NrImage image;
+    checked(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,nrWrite,nullptr,IID_PPV_ARGS(&image)));
+    return image;
+}
+NrKernel::NrKernel(ID3D12Device* device,std::span<const unsigned char> bytes,UINT slots):device_(device) {
+    static_assert(kNrResidualConstantCount+1<=64);
+    D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,7,0,0,0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,7}};
+    D3D12_ROOT_PARAMETER p[2]{};
+    p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants={0,0,kNrResidualConstantCount};
+    p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[1].DescriptorTable={2,ranges};
+    D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+    for(UINT i=0;i<2;++i) {
+        auto& s=samplers[i];s.ShaderRegister=i;
+        s.Filter=i?D3D12_FILTER_MIN_MAG_MIP_LINEAR:D3D12_FILTER_MIN_MAG_MIP_POINT;
+        s.AddressU=s.AddressV=s.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        s.MaxLOD=D3D12_FLOAT32_MAX;s.MaxAnisotropy=1;s.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+    }
+    D3D12_ROOT_SIGNATURE_DESC desc{2,p,2,samplers,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    Microsoft::WRL::ComPtr<ID3DBlob> blob,error;
+    checked(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&error));
+    checked(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root_)));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};ps.pRootSignature=root_.Get();ps.CS={bytes.data(),bytes.size()};
+    checked(device->CreateComputePipelineState(&ps,IID_PPV_ARGS(&pipeline_)));
+    D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,10*slots,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    checked(device->CreateDescriptorHeap(&h,IID_PPV_ARGS(&heap_)));
+}
+void NrKernel::dispatch(const NrDispatch& job,const void* data,UINT count) const {
+    auto* h=heap_.Get();auto* list=job.list;
+    if(!list || !job.group || !job.inputs.size() || !job.outputs.size() || job.inputs.size()>7 ||
+       job.outputs.size()>3 || job.slot>=h->GetDesc().NumDescriptors/10)
+        throw std::invalid_argument("NR dispatch table");
+    const UINT stride=device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpu=h->GetCPUDescriptorHandleForHeapStart();auto gpu=h->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr+=SIZE_T(job.slot)*10*stride;gpu.ptr+=UINT64(job.slot)*10*stride;
+    for(UINT i=0;i<10;++i) {
+        if(i<7)device_->CreateShaderResourceView(job.inputs.begin()[i%job.inputs.size()],nullptr,cpu);
+        else device_->CreateUnorderedAccessView(job.outputs.begin()[(i-7)%job.outputs.size()],nullptr,nullptr,cpu);
+        cpu.ptr+=stride;
+    }
+    list->SetDescriptorHeaps(1,&h);list->SetComputeRootSignature(root_.Get());list->SetPipelineState(pipeline_.Get());
+    list->SetComputeRoot32BitConstants(0,count,data,0);list->SetComputeRootDescriptorTable(1,gpu);
+    list->Dispatch((job.size.width+job.group-1)/job.group,(job.size.height+job.group-1)/job.group,1);
+}
+namespace {
+ID3D12Resource* image(const CoreTexture& t) {return static_cast<ID3D12Resource*>(t.native);}
+struct Parity {
+    float white=1,transfer=1,color=1,hdr=0;
+    Extent size;
+    uint32_t srgb=0,bypass=0;
+};
+Parity parity(const CoreInput& in,Extent size) {
+    const bool sdr=in.codecColor==ColorSpace::Rec709Srgb;
+    return {1,1,1,sdr?0.f:1.f,size,sdr?1u:0u,0};
+}
+struct Residual {
+    float total=1,darken=1,brighten=1,color=1,luminance=1,protection=0,feather=0,hdr=0;
+    float regionsAndCorrection[28]{};
+    float limit=.5f,detail=0,stackStrength=0,stack=0,encode=0,dither=0;
+    std::array<float,kNrFineTuneConstantCount> fine{};
+};
+static_assert(offsetof(Residual,fine)==4*kNrFineTuneConstantOffset && sizeof(Residual)==4*kNrResidualConstantCount);
+}
+NrLinearCodec::NrLinearCodec(ID3D12Device* d,std::span<const std::byte> clampShader,const Settings& settings,Extent size)
+    :D3D12Codec(d,clampShader),encode_(d,nr_ParityEncode),reduce_(d,nr_NrDownsampleEncode),
+    half_(d,nr_NrDownsampleEncode2x),decode_(d,nr_ParityDecode),composite_(d,nr_NrResidualComposite,3) {
+    const auto work=work_extent({0,0,size.width,size.height},settings.workScale);
+    if(settings.workScale<100)reduced_=nr_image(d,work);
+    decoded_=nr_image(d,work);first_=nr_image(d,size);
+}
+bool NrLinearCodec::encode(const CoreInput& in,const CodecConstants&) {
+    const auto& r=in.resources;auto* list=static_cast<NrList*>(in.commands);
+    const auto size=r.raw.allocation;
+    const auto d=first_->GetDesc(),w=decoded_->GetDesc();
+    if(!list || d.Width!=size.width || d.Height!=size.height || !in.job.input.settings.valid() ||
+       w.Width!=r.model.allocation.width || w.Height!=r.model.allocation.height ||
+       bool(reduced_)!=(in.job.input.settings.workScale<100))return false;
+    encode_.run({list,size,16,{image(r.raw)},{image(r.proxy),image(r.keep)}},parity(in,size));
+    for(auto* t:{image(r.proxy),image(r.keep)})nr_transition(list,t,nrWrite,nrRead);
+    return true;
+}
+bool NrLinearCodec::downsample(const CoreInput& in,const CoreTexture& from,const CoreTexture& to) {
+    if(!reduced_ || to.allocation!=in.resources.model.allocation)return false;
+    auto* list=static_cast<NrList*>(in.commands);
+    const auto s=from.allocation,w=to.allocation;
+    const struct {Extent src,dst;float hdr;UINT x,y,pad;} c{s,w,parity(in,w).hdr,8,8,0};
+    const auto& kernel=s.width==2*w.width && s.height==2*w.height?half_:reduce_;
+    kernel.run({list,w,8,{image(in.resources.keep)},{reduced_.Get(),image(to)}},c);
+    for(auto* t:{reduced_.Get(),image(to)})nr_transition(list,t,nrWrite,nrRead);
+    return true;
+}
+bool NrLinearCodec::resolve(const CoreInput& in,const CodecConstants& c,const CoreTexture& source,const CoreTexture& answer) {
+    auto* list=static_cast<NrList*>(in.commands);const auto& r=in.resources;
+    auto* base=image(r.keep);auto* low=reduced_?reduced_.Get():base;
+    const auto size=r.raw.allocation;const auto& s=in.job.input.settings;
+    const auto params=parity(in,source.allocation);
+    nr_transition(list,image(answer),nrWrite,nrRead);
+    decode_.run({list,source.allocation,16,{low,image(source),image(answer)},{decoded_.Get()}},params);
+    nr_transition(list,decoded_.Get(),nrWrite,nrRead);
+    Residual k;k.hdr=params.hdr;k.total=c.strength;k.fine=s.fineTune.constants();
+    composite_.run({list,size,16,{base,low,decoded_.Get()},{first_.Get()}},k);
+    nr_transition(list,first_.Get(),nrWrite,nrRead);
+    // Fine controls shape the look, never select the codec or disable the Lab layer.
+    k.stack=1;k.stackStrength=s.stackStrength.value;
+    composite_.run({list,size,16,{first_.Get(),base,decoded_.Get()},{image(r.output)},1},k);
+    for(auto* t:{first_.Get(),decoded_.Get()})nr_transition(list,t,nrRead,nrWrite);
+    if(reduced_)nr_transition(list,low,nrRead,nrWrite);
+    return true;
+}
+ID3D12Resource* NrLinearCodec::finish(const CoreInput& in,ID3D12Resource* source) {
+    if(in.codecColor!=ColorSpace::Rec709Srgb)return source;
+    auto* list=static_cast<NrList*>(in.commands);
+    Residual k;k.total=0;k.encode=1;k.dither=1.f/255;
+    composite_.run({list,in.resources.raw.allocation,16,{source,image(in.resources.keep),image(in.resources.raw)},
+        {first_.Get()},2},k);
+    nr_transition(list,first_.Get(),nrWrite,nrRead);
+    return first_.Get();
 }
 D3D12Codec::D3D12Codec(ID3D12Device* device,std::span<const std::byte> shader) : device_(device) {
     if(!device || shader.empty()) throw std::invalid_argument("device and compiled shader required");
@@ -146,18 +275,18 @@ bool D3D12Codec::dispatch(const CoreInput& in,const CodecConstants& constants,
         }
         cpu.ptr+=stride_;
     }
-    if(constants.mode==1) transition(cmd,textures[1],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if(constants.mode==3) transition(cmd,textures[0],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if(constants.mode==1) nr_transition(cmd,textures[1],nrWrite,nrRead);
+    if(constants.mode==3) nr_transition(cmd,textures[0],nrWrite,nrRead);
     auto gpu=heap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr+=static_cast<UINT64>(offset)*stride_;
     cmd->SetDescriptorHeaps(1,&heap); cmd->SetComputeRootSignature(root_.Get()); cmd->SetPipelineState(pipeline_.Get());
     cmd->SetComputeRoot32BitConstants(0,sizeof(CodecConstants)/4,&constants,0);
     cmd->SetComputeRootDescriptorTable(1,gpu); cmd->Dispatch((constants.width+7)/8,(constants.height+7)/8,1);
     if(constants.mode==0) {
-        transition(cmd,textures[3],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        transition(cmd,textures[4],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        nr_transition(cmd,textures[3],nrWrite,nrRead);
+        nr_transition(cmd,textures[4],nrWrite,nrRead);
     }
-    if(constants.mode==2) transition(cmd,textures[3],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if(constants.mode==3) transition(cmd,textures[0],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if(constants.mode==2) nr_transition(cmd,textures[3],nrWrite,nrRead);
+    if(constants.mode==3) nr_transition(cmd,textures[0],nrRead,nrWrite);
     return true;
 }
 bool D3D12Codec::encode(const CoreInput& in,const CodecConstants& c) {

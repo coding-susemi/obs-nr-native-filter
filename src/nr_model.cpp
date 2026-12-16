@@ -1025,7 +1025,10 @@ struct Processor::Impl {
     // Immutable device-bound pipelines are shared; each job retains its own lease
     // until its command list and descriptors are retired.
     std::shared_ptr<D3D12ColorPass> color;
-    std::shared_ptr<D3D12Codec> codec;
+    std::shared_ptr<NrLinearCodec> codec;
+    std::unique_ptr<NrTemporal> temporal;
+    std::unique_ptr<NrReuse> reuse;
+    NrReuseHistory history;
     std::unique_ptr<D3D12StabilizePass> stabilizer;
     std::optional<Extent> stabilizeExtent;
     std::array<ComPtr<ID3D12Resource>,2> stabilizeOrig,stabilizeTemporal,stabilizeHold;
@@ -1092,7 +1095,10 @@ struct Processor::Impl {
             !historyRecorded || completion==runtime::Completion::Complete || completion==runtime::Completion::Discarded,
             pending->eligible})) {diagSettle.store(3);return false;}
         if(pending->failedPass) {reset=true;lastResetSetter="pass-failed";}
-        if(!pending->eligible){previousNrColor.Reset();dedupAnchor.reset();}
+        if(!pending->eligible){
+            previousNrColor.Reset();dedupAnchor.reset();history={};
+            if(pending->reused || pending->completedPasses) {reset=true;lastResetSetter="ineligible-history";}
+        }
         passStatus.store(pack_pass_status(chain.status()),std::memory_order_release);
         pendingGuide.reset(); pending->resources->unsubscribe(); pending.reset(); return true;
     }
@@ -1344,6 +1350,7 @@ bool Processor::publish(const std::shared_ptr<Job>& job,const Selection& selecte
         !interop::publishable(physical,job->contract.key) || physical.consumerOpen) return false;
     bool expected=false;
     if(!job->published.compare_exchange_strong(expected,true)) return false;
+    job->displayed.store(selected.frame->ingressSequence,std::memory_order_release);
     impl_->appliedCount.fetch_add(1,std::memory_order_relaxed); return true;
 }
 std::string Processor::diag() const {
@@ -1382,7 +1389,8 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     // failure handling as every other worker-side submission. Its exact fence and
     // leases outlive this job if the compare has not retired; a stale result is
     // discarded by begin(), never by blocking the worker.
-    if(job->fault==Fault::None && work.job.input.settings.dedupReuse && work.job.input.settings.valid() &&
+    const bool duplicateMode=work.job.input.settings.dedupReuse && work.job.input.settings.reuse==NrReuseMode::Off;
+    if(job->fault==Fault::None && duplicateMode && work.job.input.settings.valid() &&
        !p.reset && !stop.stop_requested() && p.previousFrame && p.previousKey && p.dedupAnchor && p.previousNrColor) {
         const auto& candidate=work.job.input.descriptor;
         const Extent candidateSize{candidate.active.width,candidate.active.height};
@@ -1469,6 +1477,7 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
             require(p.guides->close(),"old generation guides close"); p.guides.reset();
             p.flowBroker.reset();
         }
+        p.codec.reset();p.temporal.reset();p.reuse.reset();p.history={};
         p.settings.emplace(work.job.input.settings);p.extent.emplace(size);p.generation=work.job.key.resourceGeneration;
         p.chain.reset(work.job.input.settings.passes);
         p.passStatus.store(pack_pass_status(p.chain.status()),std::memory_order_release);
@@ -1653,7 +1662,7 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     // The comparison was submitted before settle; guide submission gives it
     // time to complete before polling or taking the bounded wait. A duplicate still owns its
     // guide submission, so the next evaluation sees contiguous guide history.
-    if(work.job.input.settings.dedupReuse && job->fault==Fault::None && !reset &&
+    if(duplicateMode && job->fault==Fault::None && !reset &&
        p.dedupAnchor && p.previousNrColor && p.previousKey->submissionSerial<work.job.key.submissionSerial) {
         std::optional<bool> duplicate;
         if(dedupQueued) {
@@ -1761,24 +1770,40 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     barrier(list,r.colors[0].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const auto ct=[&](size_t i) {const auto extent=layout.extents()[i];
         return CoreTexture{r.colors[i].Get(),extent,{0,0,extent.width,extent.height}};};
-    const CoreResources resources{ct(0),ct(1),ct(2),ct(3),ct(4),
-        {guide->depth,d.allocation,d.active},{guide->motion,d.allocation,d.active},r.codecHeap.Get()};
     // Foreign evaluator consumes explicit readable guides, leaving model output UAV.
     barrier(list,guide->depth,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(list,guide->motion,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const bool canReuse=job->fault==Fault::None && !job->warmup && NrReuseHistory::allowed(work.job.input);
+    const NrReuseHistory::Pair pair{work.job.key.frame.ingressSequence,previous?previous->key.frame.ingressSequence:0};
+    const bool restart=reset || guide->reset || !canReuse || pair.previous!=p.history.observed;
+    if(restart)p.history={};
+    const bool warp=p.history.warp(work.job.input,pair,restart);
+    if(canReuse && !p.reuse)p.reuse=std::make_unique<NrReuse>(device,size);
+    auto* motion=guide->motion;
+    if(warp || p.history.chained())motion=p.reuse->compose(list,motion,p.history.chained());
+    const CoreResources resources{ct(0),ct(1),ct(2),ct(3),ct(4),
+        {guide->depth,d.allocation,d.active},{motion,d.allocation,d.active},r.codecHeap.Get()};
     const Epochs epochs{work.job.key.frame.instanceId,work.job.key.frame.contentEpoch,
         work.job.key.historyEpoch,work.job.key.resourceGeneration};
     const CoreInput input{work.job,epochs,resources,{work.job.key.historyEpoch,!reset,reset},list,
         plan->whitePoint,float(working.width)/float(size.width),float(working.height)/float(size.height),
         plan->codecColor,plan->codecAlpha,gate.ready,ct(5),ct(6),ct(7)};
     const int64_t tCore0=stamp();
-    if(!p.codec) p.codec=std::make_shared<D3D12Codec>(device,p.config.codec);
+    if(!p.codec) p.codec=std::make_shared<NrLinearCodec>(device,p.config.codec,*p.settings,size);
     r.core=std::make_unique<Core>(p.instance,std::make_unique<TracedCodec>(p.codec,*job),
         std::make_unique<Evaluator>(std::array{p.passes[0].get(),p.passes[1].get()},job));
     const int64_t tCore1=stamp();
     p.subscribe(job);
     stampAt(4);
-    const auto result=r.core->record(input);
+    const auto record=[&]() -> CoreResult {
+        if(!warp)return r.core->record(input);
+        job->chronology[1]=stamp();
+        if(!p.codec->encode(input,{}))return {CoreState::EncodeError,false,false,0};
+        p.reuse->warp(list,r.colors[2].Get(),r.colors[4].Get());
+        job->chronology[3]=stamp();job->reused=true;
+        return {CoreState::Recorded,false,true,0};
+    };
+    const auto result=record();
     stampStage(5,4);
     if(!job->warmup && job->chronology[1]>tCore1) {
         prepPre.fetch_add(tGuide0-job->qaTiming[1],std::memory_order_relaxed);prepGuide.fetch_add(tGuide1-tGuide0,std::memory_order_relaxed);
@@ -1804,7 +1829,22 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     ID3D12Resource* canonicalOutput=r.colors[4].Get();
     uint32_t stabCur=p.stabilizeIndex, stabPrev=stabCur^1u;
     bool stabDispatched=false;
-    if(useStabilizer) {
+    if(canReuse && !warp)p.reuse->store(list,r.colors[2].Get(),canonicalOutput);
+    if(p.settings->temporal.active()) {
+        if(!p.temporal) {
+            std::array<wchar_t,32768> pluginPath{};
+            const auto length=GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase),pluginPath.data(),DWORD(pluginPath.size()));
+            require(length && length<pluginPath.size(),"NR companion shader directory");
+            p.temporal=std::make_unique<NrTemporal>(device,size,
+                std::filesystem::path(pluginPath.data()).parent_path()/L"NrTemporalReduce.dxil");
+        }
+        stampAt(6);
+        canonicalOutput=p.temporal->record({list,r.colors[2].Get(),canonicalOutput,guide->motion,
+            reset || guide->reset,d.color!=ColorSpace::Rec709Srgb,
+            p.config.frameIntervalNs?double(p.config.frameIntervalNs)/1e6:1000./60,*p.settings});
+        barrier(list,canonicalOutput,nrWrite,nrRead);
+        stampStage(7,8);
+    } else if(useStabilizer) {
         if(!p.stabilizer) p.stabilizer=std::make_unique<D3D12StabilizePass>(device,p.config.stabilize);
         if(!r.stabilizeHeap) r.stabilizeHeap=heap(device,9);
         if(!p.stabilizeExtent || *p.stabilizeExtent!=size || !p.stabilizeOrig[0]) {
@@ -1823,7 +1863,7 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
             barrier(list,res,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         stampAt(6);
         require(p.stabilizer->record(list,r.stabilizeHeap.Get(),size,stabCfg,hasStabHistory,
-            r.colors[0].Get(),r.colors[4].Get(),guide->motion,
+            r.colors[2].Get(),r.colors[4].Get(),guide->motion,
             p.stabilizeOrig[stabPrev].Get(),p.stabilizeTemporal[stabPrev].Get(),p.stabilizeHold[stabPrev].Get(),
             p.stabilizeHold[stabCur].Get(),p.stabilizeTemporal[stabCur].Get(),p.stabilizeOrig[stabCur].Get()),
             "actual anti-flicker stabilize pass");
@@ -1843,8 +1883,12 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     list->ResourceBarrier(1,&order);
     job->referenceValid=!reset&&previous.has_value();
     stampAt(8);
-    require(r.color->record(list,r.restoreHeap.Get(),*plan,job->frame->original.Get(),canonicalOutput,
+    auto* restored=p.codec->finish(input,canonicalOutput);
+    require(r.color->record(list,r.restoreHeap.Get(),*plan,job->frame->original.Get(),restored,
         view->output,r.status.Get(),true,job->referenceValid),"actual source-relative color restore");
+    if(restored!=canonicalOutput)barrier(list,restored,nrRead,nrWrite);
+    if(p.settings->temporal.active())barrier(list,canonicalOutput,nrRead,nrWrite);
+    if(motion!=guide->motion)barrier(list,motion,nrRead,nrWrite);
     stampStage(9,16);
     if(stabDispatched) barrier(list,p.stabilizeHold[stabCur].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
     barrier(list,r.status.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1853,7 +1897,7 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     barrier(list,job->frame->original.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
     barrier(list,guide->depth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
     barrier(list,guide->motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-    if(work.job.input.settings.dedupReuse && job->fault==Fault::None) {
+    if(duplicateMode && job->fault==Fault::None) {
         // Bridge output slots recycle independently of model history. Keep one
         // private restored-color allocation, never pin a reusable Bridge slot.
         const auto desc=view->output->GetDesc();
@@ -1873,7 +1917,8 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
         p.previousNrColor.Reset();
         barrier(list,view->output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
     }
-    const auto states=final_color_states(result.passes);
+    auto states=final_color_states(result.passes);
+    if(warp) {states[3]=nrWrite;states[5]=nrWrite;states[6]=nrWrite;}
     for(size_t i=0;i<r.colors.size();++i) if(r.colors[i])
         barrier(list,r.colors[i].Get(),states[i],D3D12_RESOURCE_STATE_COMMON);
     if(auto* o=job->observation) {
@@ -1919,7 +1964,11 @@ pipeline::Processed Processor::process(const pipeline::Work& work,std::stop_toke
     if(stabDispatched && job->submitted) { p.stabilizeValid=true; p.stabilizeIndex=stabCur^1u; }
     else p.stabilizeValid=false;
     p.previousKey.emplace(work.job.key); p.previousFrame=job->frame;
-    if(job->submitted)p.dedupAnchor=job->frame;
+    if(job->submitted && !warp)p.dedupAnchor=job->frame;
+    if(job->submitted && canReuse) {
+        p.history.submitted(pair,warp);
+        job->reuseHistory=p.history;
+    }
     p.signal(job);
     p.diagOk.fetch_add(1);
     return {work.job,job->submitted,job};
@@ -1967,6 +2016,7 @@ void Processor::worker_stopping() noexcept {
                 if(p.dedup && !p.dedup->retired())return false;
                 if(!release_passes(p.prewarmed) || !release_passes(p.passes))return false;
                 p.dedup.reset();p.previousNrColor.Reset();
+                p.temporal.reset();p.reuse.reset();p.codec.reset();
                 p.previousFrame.reset();p.previousKey.reset();p.dedupAnchor.reset();p.pool.reset();
                 p.stabilizeOrig={};p.stabilizeTemporal={};p.stabilizeHold={};p.stabilizer.reset();
                 p.stabilizeValid=false;p.stabilizeExtent.reset();
