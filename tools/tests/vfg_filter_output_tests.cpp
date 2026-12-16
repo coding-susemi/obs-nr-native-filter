@@ -115,6 +115,30 @@ auto source(const char* id, obs_data_t* data = nullptr)
 
 void quality_contract()
 {
+    struct ScopedVendorEnv {
+        std::wstring prior;
+        bool had{};
+        explicit ScopedVendorEnv(const wchar_t* value)
+        {
+            wchar_t buf[64]{};
+            const auto n = GetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", buf, ARRAYSIZE(buf));
+            if (n && n < ARRAYSIZE(buf)) {
+                had = true;
+                prior.assign(buf, n);
+            }
+            SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", value);
+        }
+        ~ScopedVendorEnv()
+        {
+            SetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", had ? prior.c_str() : nullptr);
+        }
+    };
+    const auto list_values = [](obs_property_t* property) {
+        std::vector<long long> out;
+        for (size_t i = 0; i < obs_property_list_item_count(property); ++i)
+            out.push_back(obs_property_list_item_int(property, i));
+        return out;
+    };
     const auto check = [](long long legacy, long long expected, bool newer = false) {
         auto values = settings();
         obs_data_set_int(values.get(), "vfg_quality", legacy);
@@ -126,20 +150,68 @@ void quality_contract()
         expect(!obs_data_has_user_value(saved.get(), "vfg_quality") &&
             obs_data_get_int(saved.get(), "vfg_quality_mode") == expected, "legacy label meaning must survive reload");
     };
-    auto filter = source(filterId);
-    const auto defaults = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
-        obs_source_get_settings(filter.get()), obs_data_release);
-    expect(obs_data_get_int(defaults.get(), "vfg_quality_mode") == 1, "Balanced is the default");
-    const auto props = properties(filter.get());
-    auto* mode = obs_properties_get(props.get(), "vfg_quality_mode");
-    expect(mode && obs_property_list_item_count(mode) == 3, "three quality options");
-    for (size_t i = 0; i < 3; ++i)
-        expect(obs_property_list_item_int(mode, i) == static_cast<long long>(i), "Low/Medium/High UI values");
-    check(0, 2);
-    check(1, 1);
-    check(2, 0);
-    check(-1, 1);
-    check(0, 0, true);
+    // NVIDIA path: 2x offers 3 single-model modes (0..2); 3x+ offers all 6 modes (0..5).
+    {
+        const ScopedVendorEnv nvidia(L"0x10DE");
+        auto filter = source(filterId);
+        const auto defaults = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
+            obs_source_get_settings(filter.get()), obs_data_release);
+        expect(obs_data_get_int(defaults.get(), "vfg_quality_mode") == 1, "Balanced is the default");
+        const auto props = properties(filter.get());
+        auto* mode = obs_properties_get(props.get(), "vfg_quality_mode");
+        expect(mode && list_values(mode) == std::vector<long long>{0, 1, 2}, "2x offers three quality options");
+        auto values3x = settings();
+        obs_data_set_int(values3x.get(), "vfg_multiplier", 3);
+        auto filter3x = source(filterId, values3x.get());
+        const auto props3x = properties(filter3x.get());
+        auto* mode3x = obs_properties_get(props3x.get(), "vfg_quality_mode");
+        expect(mode3x && list_values(mode3x) == std::vector<long long>{0, 1, 2, 3, 4, 5},
+            "3x+ offers all six quality options including mixed tiers");
+        check(0, 2);
+        check(1, 1);
+        check(2, 0);
+        check(-1, 1);
+        check(0, 0, true);
+    }
+    // AMD path (0x1002): 2x offers {1,2}, 3x+ offers {1,2,3}, Quality=3 allowed,
+    // 0.3.8 Quality=Low (0) and 4/5 normalized to Medium (1), vfg_perf_optimized locked ON.
+    {
+        const ScopedVendorEnv amd(L"0x1002");
+        auto filter2x = source(filterId);
+        const auto props2x = properties(filter2x.get());
+        auto* mode2x = obs_properties_get(props2x.get(), "vfg_quality_mode");
+        auto* perf2x = obs_properties_get(props2x.get(), "vfg_perf_optimized");
+        expect(mode2x && list_values(mode2x) == std::vector<long long>{1, 2}, "AMD 2x offers Medium/High only");
+        expect(perf2x && !obs_property_enabled(perf2x), "AMD locks vfg_perf_optimized ON");
+
+        auto values3x = settings();
+        obs_data_set_int(values3x.get(), "vfg_multiplier", 3);
+        obs_data_set_int(values3x.get(), "vfg_quality_mode", 3);
+        obs_data_set_bool(values3x.get(), "vfg_perf_optimized", false);
+        auto filter3x = source(filterId, values3x.get());
+        obs_source_load(filter3x.get());
+        const auto saved3x = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
+            obs_source_get_settings(filter3x.get()), obs_data_release);
+        expect(obs_data_get_int(saved3x.get(), "vfg_quality_mode") == 3 &&
+            obs_data_get_bool(saved3x.get(), "vfg_perf_optimized"),
+            "AMD 3x allows Quality=3 (MixedHighMed) and forces vfg_perf_optimized=true");
+        const auto props3x = properties(filter3x.get());
+        auto* mode3x = obs_properties_get(props3x.get(), "vfg_quality_mode");
+        expect(mode3x && list_values(mode3x) == std::vector<long long>{1, 2, 3},
+            "AMD 3x+ exposes Quality 1/2/3 only");
+
+        for (const long long blocked : {0LL, 4LL, 5LL}) {
+            auto bad = settings();
+            obs_data_set_int(bad.get(), "vfg_multiplier", 3);
+            obs_data_set_int(bad.get(), "vfg_quality_mode", blocked);
+            auto f = source(filterId, bad.get());
+            obs_source_load(f.get());
+            const auto saved = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>(
+                obs_source_get_settings(f.get()), obs_data_release);
+            expect(obs_data_get_int(saved.get(), "vfg_quality_mode") == 1,
+                "AMD migrates 0.3.8 Low(0) and 4/5 to Medium(1)");
+        }
+    }
 }
 
 void render_fixture(void*, gs_effect_t*)
@@ -300,13 +372,15 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
         for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int>>{
                  {"vfg_multiplier", 2}, {"vfg_quality_mode", 1}, {"vfg_fps_overlay", 1}, {"vfg_dedup_mode", 1},
                  {"vfg_backend", 0}, {"vfg_adaptive_target_fps", 0},
+                 {"vfg_flow_resolution", 540}, {"vfg_backoff_max_sec", 60},
                  {"cas_strength", 35}, {"scaling_backend", 0}, {"dlss_model", 1}, {"split_compare_position", 50}})
             expect(obs_data_get_int(saved.get(), key) == expected, key);
         for (const auto* key : {"vfg_low_latency", "vfg_gpu_priority", "vfg_live_anchor", "vfg_shared_nvof",
-                 "vfg_pacing_repair"})
+                 "vfg_pacing_repair", "vfg_perf_optimized"})
             expect(obs_data_get_bool(saved.get(), key), key);
         for (const auto* key : {"vfg_hide_from_capture", "vfg_hide_source_canvas", "vfg_upscale", "vfg_upscale_compare",
-                 "split_compare_enabled", "vfg_hud_lock",
+                 "split_compare_enabled", "vfg_hud_lock", "vfg_fg_smooth", "vfg_subtitle_hold",
+                 "vfg_dynamic_hud", "vfg_anti_flicker", "vfg_border_guard",
                  "vfg_gpu_shot_change", "vfg_adaptive_fg", "vfg_xefg_mfg_unlock",
                  "vfg_xefg_pacing"})
             expect(!obs_data_get_bool(saved.get(), key), key);
@@ -383,6 +457,45 @@ void properties_contract(const fs::path& data, const fs::path& scratch)
         std::string_view(obs_property_list_item_name(dedup, 2)) == text("VFG.DedupMode.Adaptive") &&
         std::string_view(obs_property_list_item_name(dedup, 3)) == text("VFG.DedupMode.Fixed"),
         "dedup choices use their locale labels");
+    // fgSmooth <-> Adaptive60To30 linkage: enabling fgSmooth promotes dedup to 5,
+    // and changing dedup away from 5 disables fgSmooth (both UI callbacks and update).
+    {
+        auto* fgSmoothProp = get("vfg_fg_smooth");
+        auto linkValues = settings();
+        obs_data_set_int(linkValues.get(), "vfg_dedup_mode", 1);
+        obs_data_set_bool(linkValues.get(), "vfg_fg_smooth", true);
+        expect(obs_property_modified(fgSmoothProp, linkValues.get()) &&
+            obs_data_get_int(linkValues.get(), "vfg_dedup_mode") == 5,
+            "enabling fgSmooth promotes vfg_dedup_mode to Adaptive60To30 (5)");
+        obs_data_set_int(linkValues.get(), "vfg_dedup_mode", 1);
+        expect(obs_property_modified(dedup, linkValues.get()) &&
+            !obs_data_get_bool(linkValues.get(), "vfg_fg_smooth"),
+            "changing vfg_dedup_mode away from Adaptive60To30 clears fgSmooth");
+
+        auto linkFilter = source(filterId, linkValues.get());
+        auto turnOn = settings();
+        obs_data_set_int(turnOn.get(), "vfg_dedup_mode", 1);
+        obs_data_set_bool(turnOn.get(), "vfg_fg_smooth", true);
+        obs_source_update(linkFilter.get(), turnOn.get());
+        obs_source_load(linkFilter.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> afterOn(
+            obs_source_get_settings(linkFilter.get()), obs_data_release);
+        expect(obs_data_get_bool(afterOn.get(), "vfg_fg_smooth") &&
+            obs_data_get_int(afterOn.get(), "vfg_dedup_mode") == 5,
+            "apply_settings promotes dedup to Adaptive60To30 when fgSmooth turns on");
+        auto turnOff = settings();
+        obs_data_set_int(turnOff.get(), "vfg_dedup_mode", 0);
+        obs_data_set_bool(turnOff.get(), "vfg_fg_smooth", true);
+        obs_source_update(linkFilter.get(), turnOff.get());
+        obs_source_load(linkFilter.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> afterOff(
+            obs_source_get_settings(linkFilter.get()), obs_data_release);
+        expect(!obs_data_get_bool(afterOff.get(), "vfg_fg_smooth") &&
+            obs_data_get_int(afterOff.get(), "vfg_dedup_mode") == 0,
+            "apply_settings turns fgSmooth off when dedup leaves Adaptive60To30");
+    }
+    list(get("vfg_flow_resolution"), {540, 720, 864, 1080});
+    list(get("vfg_backoff_max_sec"), {60, 64, 120});
     auto* anchor = get("vfg_live_anchor");
     expect(obs_property_get_type(anchor) == OBS_PROPERTY_BOOL &&
         std::string_view(obs_property_description(anchor)) == text("VFG.LiveAnchor"), "live anchor bool label");
@@ -1156,6 +1269,7 @@ int run_host(int argc, wchar_t** argv)
         }
         canvas_contract(log);
         frame_interval_120_case(log, graphics);
+        (void)obs_wait_for_destroy_queue(); // The return counts work processed, not success.
         std::puts("PASS vfg_filter_output: RGBA zero, scene blend, preview feed and restore");
         return 0;
     } catch (const std::exception& e) {

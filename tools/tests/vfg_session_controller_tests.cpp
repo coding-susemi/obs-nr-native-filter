@@ -27,17 +27,26 @@ void check_header()
 {
     LaunchOptions opts{};
     expect(opts.backend == Backend::NativeVfg && opts.multiplier == 2 &&
+        opts.vfgPerfOptimized == 1 && opts.vfgFlowResolution == 540 &&
+        !opts.fgSmooth && !opts.subtitleHold && !opts.dynamicHud &&
+        !opts.fgAntiFlicker && !opts.borderGuard && opts.vfgBackoffMaxSec == 60 &&
+        opts.dmlRuntimeDir.empty() &&
         !opts.gpuShotChange && !opts.hudLock && !opts.pacingRepair &&
         !opts.adaptiveFg && !opts.adaptiveTargetFps && !opts.dedupMode && !opts.liveAnchor && !opts.transportIntervalNs &&
         !opts.xefgStabilityMask && !opts.sharedNvofEnabled && opts.xessRuntimeDir.empty(),
-        "v0.2.12 launch defaults");
+        "v7 launch defaults");
     Session s{};
-    expect(s.sessionVersion == 6 && s.sessionBytes == sizeof(Session) && !s.dedupMode && !s.liveAnchor &&
+    expect(s.sessionVersion == 7 && s.sessionBytes == sizeof(Session) &&
+        s.vfgPerfOptimized == 1 && s.vfgFlowResolution == 540 &&
+        !s.fgSmooth && !s.subtitleHold && !s.dynamicHud &&
+        !s.fgAntiFlicker && !s.borderGuard && s.vfgBackoffMaxSec == 60 &&
+        s.shapeFormat == 0 && s.shapeColorSpace == 0 &&
+        !s.dedupMode && !s.liveAnchor &&
         !s.transportIntervalNs && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
         !s.xefgRequested && !s.xefgConfigured && !s.xefgObserved && !s.xefgRequestMultiplier && !s.xefgRefusalCode &&
         !s.pacingMode && !s.rifeFlowMode && !s.rifePrecision && s.xefgSceneThresholdMilli == 700 &&
         !s.xefgUiMode && !s.smoothMotionDrs && !s.cudaGraphEnabled && !s.prioritySplitMode &&
-        validate_session_header(s), "default v6 session");
+        validate_session_header(s), "default v7 session");
     for (const LONG mode : {0L, 1L, 5L, 6L}) {
         s.dedupMode = mode;
         expect(validate_session_header(s), "accept DedupMode v3 header");
@@ -54,11 +63,50 @@ void check_header()
     s.liveAnchor = 0;
     s.sessionVersion = 99;
     expect(!validate_session_header(s), "reject bad ABI version");
-    for (const uint32_t legacy : {2u, 3u, 4u, 5u}) {
+    for (const uint32_t legacy : {2u, 3u, 4u, 5u, 6u}) {
         s.sessionVersion = legacy;
-        expect(!validate_session_header(s), "reject pre-v6 ABI version");
+        expect(!validate_session_header(s), "reject pre-v7 ABI version");
     }
-    s.sessionVersion = 6;
+    s.sessionVersion = 7;
+    for (uint32_t q = 0; q < vfg_quality_count; ++q) {
+        s.quality = q;
+        expect(validate_session_header(s), "accept quality 0..5");
+    }
+    s.quality = vfg_quality_count;
+    expect(!validate_session_header(s), "reject quality 6");
+    s.quality = 1;
+    s.reservedProviderTail[0] = 1;
+    expect(!validate_session_header(s), "reject non-zero reservedProviderTail[0]");
+    s.reservedProviderTail[0] = 0;
+    s.reservedProviderTail[ARRAYSIZE(s.reservedProviderTail) - 1] = 0xdeadbeefu;
+    expect(!validate_session_header(s), "reject non-zero reservedProviderTail[last]");
+    s.reservedProviderTail[ARRAYSIZE(s.reservedProviderTail) - 1] = 0;
+    s.vfgFlowResolution = 123;
+    expect(!validate_session_header(s), "reject invalid vfgFlowResolution");
+    s.vfgFlowResolution = 1080;
+    expect(validate_session_header(s), "accept vfgFlowResolution 1080");
+    s.vfgFlowResolution = 540;
+    s.vfgBackoffMaxSec = 10;
+    expect(!validate_session_header(s), "reject vfgBackoffMaxSec below 32s");
+    s.vfgBackoffMaxSec = 64;
+    expect(validate_session_header(s), "accept vfgBackoffMaxSec 64s");
+    s.vfgBackoffMaxSec = 60;
+    s.shapeFormat = static_cast<uint32_t>(DXGI_FORMAT_R10G10B10A2_UNORM);
+    s.shapeColorSpace = static_cast<uint32_t>(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    expect(validate_session_header(s), "accept HDR10 PQ shape in session v7");
+    s.shapeFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    s.shapeColorSpace = static_cast<uint32_t>(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+    expect(validate_session_header(s), "accept scRGB shape in session v7");
+    s.shapeFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_UINT);
+    expect(!validate_session_header(s), "reject unsupported shapeFormat");
+    s.shapeFormat = 0;
+    s.shapeColorSpace = 99;
+    expect(!validate_session_header(s), "reject unsupported shapeColorSpace");
+    s.shapeColorSpace = 0;
+    std::fill_n(s.dmlRuntimeDir, ARRAYSIZE(s.dmlRuntimeDir), L'x');
+    expect(!validate_session_header(s), "reject unterminated dmlRuntimeDir");
+    s.dmlRuntimeDir[ARRAYSIZE(s.dmlRuntimeDir) - 1] = L'\0';
+    s.dmlRuntimeDir[0] = L'\0';
     ++s.sessionBytes;
     expect(!validate_session_header(s), "reject oversized ABI byte count");
     --s.sessionBytes;
@@ -134,10 +182,10 @@ void check_header()
     stamp_exit_reason(s, ExitReason::Fault);
     stamp_exit_reason(s, ExitReason::UserClosed);
     expect(read_exit_reason(s) == ExitReason::Fault, "the first exit reason wins");
-    std::printf("PASS vfg_session_controller: session_v6 dedup={0,1,5,6} liveAnchor={0,1} accepted; "
-        "sessionVersion={2,3,4,5,99}, backend=6 and retired {1,2,4}, RifeTrt=5 accepted, dedupMode=99, liveAnchor=2, "
-        "reserved PushFlow/ANR words, XeFG admission and 1x recovery, stability bits (0x8 rejected), "
-        "xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
+    std::printf("PASS vfg_session_controller: session_v7 dedup={0,1,5,6} liveAnchor={0,1} quality=0..5 accepted; "
+        "sessionVersion={2,3,4,5,6,99}, backend=6 and retired {1,2,4}, RifeTrt=5 accepted, dedupMode=99, liveAnchor=2, "
+        "reservedProviderTail, dmlRuntimeDir, shapeFormat/shapeColorSpace, XeFG admission and 1x recovery, "
+        "stability bits (0x8 rejected), xefg telemetry 0..6 (7 rejected), and mismatched sessionBytes rejected\n");
 }
 
 void reject_parent_options()
@@ -164,6 +212,96 @@ void reject_parent_options()
     xeFgLong.backend = Backend::XeFg;
     xeFgLong.xessRuntimeDir.assign(520, L'x');
     reject(xeFgLong, "VFG runtime path too long");
+    LaunchOptions dmlLong{};
+    dmlLong.dmlRuntimeDir.assign(260, L'x');
+    reject(dmlLong, "VFG DML runtime path too long");
+    for (const Quality blocked : {Quality::Low, Quality::MixedHighLow, Quality::MixedMedLow}) {
+        LaunchOptions amdBlocked{};
+        amdBlocked.backend = Backend::NativeVfg;
+        amdBlocked.multiplier = 3;
+        amdBlocked.quality = blocked;
+        amdBlocked.adapterVendorId = amd_vendor_id;
+        reject(amdBlocked, "AMD VFG supports Medium, High, and High+Medium quality only");
+    }
+}
+
+void runtime_less_and_amd_dml_contract(const fs::path& exe, const fs::path& scratch)
+{
+    const auto emptyLocalApp = fs::absolute(scratch / L"empty-localapp");
+    fs::create_directories(emptyLocalApp);
+    SetEnvironmentVariableW(L"OBS_NR_VFG_RUNTIME", nullptr);
+    SetEnvironmentVariableW(L"OBS_NR_VFG_DML_RUNTIME", nullptr);
+    SetEnvironmentVariableW(L"LOCALAPPDATA", emptyLocalApp.c_str());
+    SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", exe.c_str());
+    SetEnvironmentVariableW(L"OBS_NR_VFG_LOG", (scratch / L"runtime-less.log").c_str());
+
+    // 1. Runtime-less launch: no CUDA or DML DLLs present, yet NativeVfg degrades
+    // cleanly to 1x passthrough using exeDir, and offer() stamps shapeFormat/shapeColorSpace.
+    {
+        LaunchOptions opts{};
+        opts.backend = Backend::NativeVfg;
+        opts.multiplier = 2;
+        opts.quality = Quality::Medium;
+        opts.vfgPerfOptimized = 1;
+        opts.adapterVendorId = 0x10DEu;
+        Controller ctrl(opts);
+        const auto initial = ctrl.live_settings();
+        expect(initial.multiplier == 1, "runtime-less launch degrades cleanly to 1x passthrough");
+        expect(initial.vfgPerfOptimized == 1 && initial.vfgFlowResolution == 540 &&
+            initial.vfgBackoffMaxSec == 60, "v7 fields populated in session view");
+        const nr::fg::ipc::Offer offer{L"Local\\vfg-v7-offer-shape", 7};
+        const nr::fg::ipc::Shape hdrShape{1920, 1080, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020};
+        expect(ctrl.offer(offer, hdrShape, LUID{1, 0}), "offer stamps HDR PQ shape into Session v7");
+        const auto afterOffer = ctrl.live_settings();
+        expect(afterOffer.shapeFormat == static_cast<uint32_t>(DXGI_FORMAT_R10G10B10A2_UNORM) &&
+            afterOffer.shapeColorSpace == static_cast<uint32_t>(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+            "Controller::offer() records shapeFormat and shapeColorSpace into Session");
+        ctrl.stop(true);
+        expect(ctrl.await_exit_cleanup(2000), "runtime-less controller cleanup");
+    }
+
+    // 2. AMD DML unlock without CUDA DLLs: 4 DML DLLs only (no NVVideoEffects/cudart64_12)
+    // allows Quality=3 (MixedHighMed), forces vfgPerfOptimized=1, and keeps multiplier=3.
+    const auto dmlDir = (scratch / L"dml-only-runtime").lexically_normal();
+    fs::create_directories(dmlDir);
+    for (const wchar_t* dll : {L"DirectML.dll", L"onnxruntime.dll",
+             L"onnxruntime_providers_shared.dll", L"nvVFXVideoFrameGeneration.dll"}) {
+        std::ofstream(dmlDir / dll) << "dml discovery fixture";
+    }
+    SetEnvironmentVariableW(L"OBS_NR_VFG_DML_RUNTIME", dmlDir.c_str());
+    expect(!Controller::has_cuda_runtime_dlls(dmlDir.wstring()), "DML-only dir must not satisfy CUDA check");
+    expect(Controller::has_dml_runtime_dlls(dmlDir.wstring()), "DML-only dir satisfies DML check");
+    expect(Controller::find_dml_runtime_dir() == dmlDir.wstring(), "find_dml_runtime_dir discovers DML dir");
+    {
+        LaunchOptions opts{};
+        opts.backend = Backend::NativeVfg;
+        opts.multiplier = 3;
+        opts.quality = Quality::MixedHighMed;
+        opts.vfgPerfOptimized = 0; // AMD must force ON
+        opts.vfgFlowResolution = 720;
+        opts.fgSmooth = 1;
+        opts.subtitleHold = 1;
+        opts.dynamicHud = 1;
+        opts.fgAntiFlicker = 1;
+        opts.borderGuard = 1;
+        opts.vfgBackoffMaxSec = 64;
+        opts.adapterVendorId = amd_vendor_id;
+        Controller ctrl(opts);
+        const auto live = ctrl.live_settings();
+        expect(live.multiplier == 3 && live.quality == static_cast<uint32_t>(Quality::MixedHighMed) &&
+            live.vfgPerfOptimized == 1 && live.vfgFlowResolution == 720 &&
+            live.fgSmooth == 1 && live.subtitleHold == 1 && live.dynamicHud == 1 &&
+            live.fgAntiFlicker == 1 && live.borderGuard == 1 && live.vfgBackoffMaxSec == 64 &&
+            std::wstring(live.dmlRuntimeDir) == dmlDir.wstring(),
+            "AMD DML unlocks Quality=3 without CUDA DLLs and transports all v7 fields");
+        ctrl.stop(true);
+        expect(ctrl.await_exit_cleanup(2000), "AMD DML controller cleanup");
+    }
+    SetEnvironmentVariableW(L"OBS_NR_VFG_DML_RUNTIME", nullptr);
+    fs::remove_all(dmlDir);
+    fs::remove_all(emptyLocalApp);
+    std::printf("PASS vfg_session_controller: runtime_less_1x + offer_shape_pq + amd_dml_quality3_unlock\n");
 }
 
 void runtime_version_order(const fs::path& scratch)
@@ -275,32 +413,39 @@ void xefg_stability_mask_transport(const fs::path& exe, const fs::path& scratch)
 
 void malformed_child(const fs::path& exe, const fs::path& log)
 {
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    const Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(Session), nullptr)};
-    auto* view = static_cast<Session*>(MapViewOfFile(mapping.value, FILE_MAP_WRITE, 0, 0, sizeof(Session)));
-    expect(view != nullptr, "map malformed child session");
-    *view = Session{};
-    view->sessionVersion = 99;
-    UnmapViewOfFile(view);
-    Handle parent;
-    expect(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent.value,
-        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0) != FALSE, "duplicate test parent");
-    const auto num = [](HANDLE value) { return std::to_wstring(reinterpret_cast<uintptr_t>(value)); };
-    auto cmd = L"\"" + exe.wstring() + L"\" " + num(parent.value) + L" " + num(mapping.value) + L" \"" +
-        exe.parent_path().wstring() + L"\" \"" + log.wstring() + L"\" off";
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION pi{};
-    expect(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, exe.parent_path().c_str(), &startup, &pi) != FALSE, "launch malformed session fixture");
-    const Handle process{pi.hProcess}, thread{pi.hThread};
-    const bool exited = WaitForSingleObject(process.value, 3000) == WAIT_OBJECT_0;
-    if (!exited) TerminateProcess(process.value, 5);
-    DWORD code{};
-    expect(exited && GetExitCodeProcess(process.value, &code) && code != 0, "malformed child must exit promptly");
-    std::ifstream stream(log);
-    const std::string text{std::istreambuf_iterator<char>(stream), {}};
-    expect(text.find("event=error message=unsupported_session_version") != std::string::npos &&
-        text.find("event=initialized ") == std::string::npos, "malformed child rejects before backend init");
+    const auto probe_reject = [&](const wchar_t* tag, auto mutate) {
+        const auto caseLog = log.parent_path() / (std::wstring(L"malformed-") + tag + L".log");
+        fs::remove(caseLog);
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+        const Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(Session), nullptr)};
+        auto* view = static_cast<Session*>(MapViewOfFile(mapping.value, FILE_MAP_WRITE, 0, 0, sizeof(Session)));
+        expect(view != nullptr, "map malformed child session");
+        *view = Session{};
+        mutate(*view);
+        UnmapViewOfFile(view);
+        Handle parent;
+        expect(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent.value,
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0) != FALSE, "duplicate test parent");
+        const auto num = [](HANDLE value) { return std::to_wstring(reinterpret_cast<uintptr_t>(value)); };
+        auto cmd = L"\"" + exe.wstring() + L"\" " + num(parent.value) + L" " + num(mapping.value) + L" \"" +
+            exe.parent_path().wstring() + L"\" \"" + caseLog.wstring() + L"\" off";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION pi{};
+        expect(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+            nullptr, exe.parent_path().c_str(), &startup, &pi) != FALSE, "launch malformed session fixture");
+        const Handle process{pi.hProcess}, thread{pi.hThread};
+        const bool exited = WaitForSingleObject(process.value, 3000) == WAIT_OBJECT_0;
+        if (!exited) TerminateProcess(process.value, 5);
+        DWORD code{};
+        expect(exited && GetExitCodeProcess(process.value, &code) && code != 0, "malformed child must exit promptly");
+        std::ifstream stream(caseLog);
+        const std::string text{std::istreambuf_iterator<char>(stream), {}};
+        expect(text.find("event=error message=unsupported_session_version") != std::string::npos &&
+            text.find("event=initialized ") == std::string::npos, "malformed child rejects before backend init");
+    };
+    probe_reject(L"v99", [](Session& s) { s.sessionVersion = 99; });
+    probe_reject(L"v6", [](Session& s) { s.sessionVersion = 6; });
+    probe_reject(L"tail", [](Session& s) { s.reservedProviderTail[7] = 1; });
 }
 
 void cancel_io_contract(const fs::path& scratch)
@@ -479,13 +624,14 @@ int wmain(int argc, wchar_t** argv)
         SetEnvironmentVariableW(L"OBS_NR_VFG_PRESENTER", (scratch / L"must-not-run.exe").c_str());
         reject_parent_options();
         runtime_version_order(scratch);
+        runtime_less_and_amd_dml_contract(exe, scratch);
         malformed_child(exe, log);
         cancel_io_contract(scratch);
         fallback_live_settings_survive(exe, scratch);
         xefg_stability_mask_transport(exe, scratch);
-        std::puts("PASS vfg_session_controller: v5 defaults, malformed header and paths, parent and child admission, "
-            "numeric runtime order, overlapped cancel contract, live dedup/anchor/XeFG across fallback, "
-            "XeFG opt-in mask transport");
+        std::puts("PASS vfg_session_controller: v7 defaults, malformed header/v6/tail and paths, parent and child admission, "
+            "numeric runtime order, runtime-less 1x + offer shape + AMD DML unlock, overlapped cancel contract, "
+            "live dedup/anchor/XeFG across fallback, XeFG opt-in mask transport");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL vfg_session_controller: %s\n", e.what());

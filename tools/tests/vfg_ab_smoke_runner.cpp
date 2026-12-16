@@ -695,9 +695,10 @@ bool parse_u32_token(const wchar_t* text, uint32_t& out)
 
 bool valid_cell(const SessionCell& cell, std::string& why)
 {
-    static_assert(session_version == 5 || session_version == 6, "session ABI version");
-    if (cell.abi != L"v5" && cell.abi != L"v6") { why = "session ABI"; return false; }
-    if ((session_version == 5) != (cell.abi == L"v5")) {
+    static_assert(session_version == 5 || session_version == 6 || session_version == 7, "session ABI version");
+    if (cell.abi != L"v5" && cell.abi != L"v6" && cell.abi != L"v7") { why = "session ABI"; return false; }
+    const std::wstring expectedAbi = L"v" + std::to_wstring(session_version);
+    if (cell.abi != expectedAbi) {
         why = "runner binary and --session-abi disagree";
         return false;
     }
@@ -872,7 +873,7 @@ bool session_abi_selftest()
     const uint32_t heights[] = {1080, 1440};
     const uint32_t rates[] = {60, 96, 120, 144, 240};
     const uint32_t fps[] = {30, 35, 45, 58};
-    const std::wstring abi = session_version == 5 ? L"v5" : L"v6";
+    const std::wstring abi = L"v" + std::to_wstring(session_version);
     unsigned cells = 0;
     for (const auto height : heights) {
         for (const auto hz : rates) {
@@ -888,9 +889,23 @@ bool session_abi_selftest()
     }
     expect(cells == 36, "36 evaluated cells");
     std::string why;
-    SessionCell bad{abi == L"v5" ? L"v6" : L"v5", L"native", 35, 1080, 144, 64};
-    expect(!valid_cell(bad, why), "the other ABI is rejected");
-    bad = {abi, L"native", 60, 1080, 144, 64};
+    for (const wchar_t* legacy : {L"v5", L"v6"}) {
+        if (abi != legacy) {
+            SessionCell badAbi{legacy, L"native", 35, 1080, 144, 64};
+            expect(!valid_cell(badAbi, why), "legacy ABI is rejected");
+        }
+    }
+    Session s{};
+    expect(s.sessionVersion == 7 && validate_session_header(s), "v7 session header valid");
+    s.sessionVersion = 6;
+    expect(!validate_session_header(s), "v6 session header rejected");
+    s.sessionVersion = 5;
+    expect(!validate_session_header(s), "v5 session header rejected");
+    s.sessionVersion = 7;
+    s.reservedProviderTail[0] = 1;
+    expect(!validate_session_header(s), "corrupt v7 reservedProviderTail rejected");
+    s.reservedProviderTail[0] = 0;
+    SessionCell bad{abi, L"native", 60, 1080, 144, 64};
     expect(!valid_cell(bad, why), "fps 60 rejected");
     bad = {abi, L"native", 35, 720, 144, 64};
     expect(!valid_cell(bad, why), "height 720 rejected");
@@ -938,7 +953,7 @@ int wmain(int argc, wchar_t** argv)
         }
 
         if (mode == L"--session-abi") {
-            expect(argc == 15, "usage: ... --session-abi <v5|v6> --fps <30|35|45|58> "
+            expect(argc == 15, "usage: ... --session-abi <v5|v6|v7> --fps <30|35|45|58> "
                 "--height <1080|1440> --hz <60|96|120|144|240> --frames <32..200> "
                 "--backend <control|native|xefg>");
             expect(std::wstring_view(argv[5]) == L"--fps" && std::wstring_view(argv[7]) == L"--height" &&

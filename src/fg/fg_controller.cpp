@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -114,7 +116,7 @@ fs::path host_exe_dir()
     if (!n || n >= ARRAYSIZE(buf)) return {};
     return fs::path(buf).parent_path();
 }
-bool has_vfg_dlls(const fs::path& dir)
+bool has_cuda_vfg_dlls(const fs::path& dir) noexcept
 {
     std::error_code ec;
     return fs::is_regular_file(dir / L"NVVideoEffects.dll", ec) &&
@@ -122,6 +124,14 @@ bool has_vfg_dlls(const fs::path& dir)
            fs::is_regular_file(dir / L"nvVFXVideoFrameGeneration.dll", ec) &&
            fs::is_regular_file(dir / L"nvngxruntime.dll", ec) &&
            fs::is_regular_file(dir / L"cudart64_12.dll", ec);
+}
+bool has_dml_vfg_dlls(const fs::path& dir) noexcept
+{
+    std::error_code ec;
+    return fs::is_regular_file(dir / L"DirectML.dll", ec) &&
+           fs::is_regular_file(dir / L"onnxruntime.dll", ec) &&
+           fs::is_regular_file(dir / L"onnxruntime_providers_shared.dll", ec) &&
+           fs::is_regular_file(dir / L"nvVFXVideoFrameGeneration.dll", ec);
 }
 using VersionTriple = std::array<uint32_t, 3>;
 std::optional<VersionTriple> parse_version_dir(std::wstring_view name) noexcept
@@ -143,7 +153,8 @@ std::optional<VersionTriple> parse_version_dir(std::wstring_view name) noexcept
     return i == name.size() ? std::optional<VersionTriple>(out) : std::nullopt;
 }
 // Veyra installs versioned runtimes under LOCALAPPDATA; compare parsed versions numerically so 2.10.0 beats 2.2.1.
-fs::path newest_veyra_runtime(const std::wstring& localApp)
+fs::path newest_veyra_runtime(const std::wstring& localApp, const wchar_t* runtimeSubdir,
+    bool (*has_dlls)(const fs::path&) noexcept)
 {
     const fs::path versions = fs::path(localApp) / L"Programs" / L"Veyra (NVIDIA)" / L"versions";
     std::error_code ec;
@@ -155,8 +166,8 @@ fs::path newest_veyra_runtime(const std::wstring& localApp)
         if (!it->is_directory(typeEc) || typeEc) continue;
         const auto version = parse_version_dir(it->path().filename().wstring());
         if (!version) continue;
-        const auto runtime = (it->path() / L"runtime" / L"nvidia-vfg").lexically_normal();
-        if (!has_vfg_dlls(runtime)) continue;
+        const auto runtime = (it->path() / L"runtime" / runtimeSubdir).lexically_normal();
+        if (!has_dlls(runtime)) continue;
         if (!bestVersion || *version > *bestVersion) {
             bestVersion = version;
             best = runtime;
@@ -456,9 +467,42 @@ struct Controller::ChildSession {
     }
 };
 
+bool Controller::has_cuda_runtime_dlls(const std::wstring& dir) noexcept
+{
+    return !dir.empty() && has_cuda_vfg_dlls(fs::path(dir));
+}
+
+bool Controller::has_dml_runtime_dlls(const std::wstring& dir) noexcept
+{
+    return !dir.empty() && has_dml_vfg_dlls(fs::path(dir));
+}
+
+uint32_t Controller::primary_adapter_vendor_id() noexcept
+{
+    wchar_t overrideBuf[64]{};
+    const auto n = GetEnvironmentVariableW(L"OBS_NR_VFG_TEST_VENDOR_ID", overrideBuf, ARRAYSIZE(overrideBuf));
+    if (n && n < ARRAYSIZE(overrideBuf)) {
+        wchar_t* end = nullptr;
+        const auto parsed = std::wcstoul(overrideBuf, &end, 0);
+        if (end && end != overrideBuf && *end == L'\0') return static_cast<uint32_t>(parsed);
+    }
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return 0u;
+    for (UINT i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (!adapter) continue;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc))) continue;
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        return desc.VendorId;
+    }
+    return 0u;
+}
+
 std::wstring Controller::find_runtime_dir()
 {
-    if (auto p = env_path(L"OBS_NR_VFG_RUNTIME"); !p.empty() && has_vfg_dlls(p)) return p;
+    if (auto p = env_path(L"OBS_NR_VFG_RUNTIME"); !p.empty() && has_cuda_vfg_dlls(p)) return p;
     wchar_t localApp[4096]{};
     const auto la = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, ARRAYSIZE(localApp));
     const bool hasLocalApp = la && la < ARRAYSIZE(localApp);
@@ -470,7 +514,8 @@ std::wstring Controller::find_runtime_dir()
         mod / L".." / L".." / L"bin" / L"64bit" / L"nvidia-vfg"
     };
     if (hasLocalApp) {
-        if (auto versioned = newest_veyra_runtime(localApp); !versioned.empty()) candidates.push_back(versioned);
+        if (auto versioned = newest_veyra_runtime(localApp, L"nvidia-vfg", has_cuda_vfg_dlls); !versioned.empty())
+            candidates.push_back(versioned);
         candidates.push_back(fs::path(localApp) / L"Programs" / L"Veyra-2.1.9-NVIDIA-Virtual-Camera" /
             L"Veyra-2.1.9-virtual-camera-NVIDIA-win64-portable" / L"runtime" / L"nvidia-vfg");
     }
@@ -481,7 +526,41 @@ std::wstring Controller::find_runtime_dir()
     }
     for (const auto& c : candidates) {
         const auto norm = c.lexically_normal();
-        if (!norm.empty() && has_vfg_dlls(norm) && !wcschr(norm.c_str(), L'"')) return norm.wstring();
+        if (!norm.empty() && has_cuda_vfg_dlls(norm) && !wcschr(norm.c_str(), L'"')) return norm.wstring();
+    }
+    return {};
+}
+
+std::wstring Controller::find_dml_runtime_dir()
+{
+    if (auto p = env_path(L"OBS_NR_VFG_DML_RUNTIME"); !p.empty() && has_dml_vfg_dlls(p)) return p;
+    if (auto p = env_path(L"OBS_NR_VFG_RUNTIME"); !p.empty() && has_dml_vfg_dlls(p)) return p;
+    wchar_t localApp[4096]{};
+    const auto la = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, ARRAYSIZE(localApp));
+    const bool hasLocalApp = la && la < ARRAYSIZE(localApp);
+    const auto mod = own_module_dir();
+    const auto exe = host_exe_dir();
+    std::vector<fs::path> candidates{
+        exe / L"vfg-dml",
+        mod / L"vfg-dml",
+        mod / L".." / L".." / L"bin" / L"64bit" / L"vfg-dml",
+        exe / L"nvidia-vfg",
+        mod / L"nvidia-vfg",
+        mod / L".." / L".." / L"bin" / L"64bit" / L"nvidia-vfg"
+    };
+    if (hasLocalApp) {
+        if (auto versioned = newest_veyra_runtime(localApp, L"vfg-dml", has_dml_vfg_dlls); !versioned.empty())
+            candidates.push_back(versioned);
+        candidates.push_back(fs::path(localApp) / L"Programs" / L"Veyra (NVIDIA)" / L"app" / L"runtime" / L"vfg-dml");
+    }
+    wchar_t progFiles[4096]{};
+    const auto pf = GetEnvironmentVariableW(L"ProgramFiles", progFiles, ARRAYSIZE(progFiles));
+    if (pf && pf < ARRAYSIZE(progFiles)) {
+        candidates.push_back(fs::path(progFiles) / L"Veyra-NRVideo" / L"runtime" / L"vfg-dml");
+    }
+    for (const auto& c : candidates) {
+        const auto norm = c.lexically_normal();
+        if (!norm.empty() && has_dml_vfg_dlls(norm) && !wcschr(norm.c_str(), L'"')) return norm.wstring();
     }
     return {};
 }
@@ -490,6 +569,14 @@ Controller::Controller(const LaunchOptions& options) : Controller(options, false
 
 Controller::Controller(const LaunchOptions& options, bool fallback) : options_(options)
 {
+    const uint32_t vendorId = options.adapterVendorId ? options.adapterVendorId : primary_adapter_vendor_id();
+    const bool isAmd = (vendorId == amd_vendor_id);
+    const auto requestedMult = std::clamp<uint32_t>(options.multiplier, 1, backend_multiplier_limit(options.backend));
+    if (isAmd && backend_uses_native_vfg(options.backend) && requestedMult > 1 &&
+        !is_amd_supported_quality(options.quality)) {
+        throw ipc::Error(ipc::Status::ProtocolError, E_INVALIDARG,
+            "AMD VFG supports Medium, High, and High+Medium quality only");
+    }
     Session header{};
     header.backend = options.backend;
     header.gpuShotChange = options.gpuShotChange != 0;
@@ -499,6 +586,15 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     header.launchEpoch = fallback ? 2 : 1;
     header.xefgStabilityMask = xefg_stability_mask_for(options.backend, options.xefgStabilityMask);
     header.sharedNvofEnabled = options.sharedNvofEnabled;
+    header.quality = static_cast<uint32_t>(options.quality);
+    header.vfgPerfOptimized = isAmd ? 1u : (options.vfgPerfOptimized ? 1u : 0u);
+    header.vfgFlowResolution = options.vfgFlowResolution;
+    header.fgSmooth = options.fgSmooth ? 1u : 0u;
+    header.subtitleHold = options.subtitleHold ? 1u : 0u;
+    header.dynamicHud = options.dynamicHud ? 1u : 0u;
+    header.fgAntiFlicker = options.fgAntiFlicker ? 1u : 0u;
+    header.borderGuard = options.borderGuard ? 1u : 0u;
+    header.vfgBackoffMaxSec = options.vfgBackoffMaxSec;
     header.pacingMode = options.pacingMode;
     header.rifeFlowMode = options.rifeFlowMode;
     header.rifePrecision = options.rifePrecision;
@@ -509,17 +605,42 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     header.prioritySplitMode = options.prioritySplitMode;
     require(options.xessRuntimeDir.size() < ARRAYSIZE(header.xessRuntimeDir), "VFG runtime path too long");
     std::copy(options.xessRuntimeDir.begin(), options.xessRuntimeDir.end(), header.xessRuntimeDir);
+    const std::wstring dmlDir = !options.dmlRuntimeDir.empty()
+        ? options.dmlRuntimeDir
+        : (backend_uses_native_vfg(options.backend) ? find_dml_runtime_dir() : std::wstring{});
+    require(dmlDir.size() < ARRAYSIZE(header.dmlRuntimeDir), "VFG DML runtime path too long");
+    std::copy(dmlDir.begin(), dmlDir.end(), header.dmlRuntimeDir);
+    options_.vfgPerfOptimized = header.vfgPerfOptimized;
+    options_.dmlRuntimeDir = dmlDir;
     // Stamp the requested multiplier before admission so a 1x recovery header is
     // validated under its real mode rather than the zero-initialised default.
-    header.multiplier = std::clamp<uint32_t>(options.multiplier, 1, backend_multiplier_limit(options.backend));
+    header.multiplier = requestedMult;
     require(validate_session_header(header), "VFG invalid session header");
     const auto exe = resolve_presenter_exe();
     const auto log = detail::resolve_log_path();
     const auto exeDir = fs::path(exe).parent_path().wstring();
-    const bool nativeFg = backend_uses_native_vfg(options.backend) && options.multiplier > 1;
-    const auto runtime = nativeFg ? find_runtime_dir() : exeDir;
-    if (nativeFg && runtime.empty())
-        throw ipc::Error(ipc::Status::ProtocolError, ERROR_FILE_NOT_FOUND, "NVIDIA VFG runtime DLLs not found");
+    const bool nativeFg = backend_uses_native_vfg(options.backend) && requestedMult > 1;
+    const auto cudaDir = (nativeFg && !isAmd) ? find_runtime_dir() : std::wstring{};
+    const bool dmlUsable = nativeFg && !dmlDir.empty() && has_dml_vfg_dlls(dmlDir) &&
+        (isAmd || (header.vfgPerfOptimized != 0 && is_amd_supported_quality(options.quality)));
+    std::wstring runtime = exeDir;
+    uint32_t mult = requestedMult;
+    if (nativeFg) {
+        if (isAmd) {
+            if (dmlUsable) runtime = dmlDir;
+            else mult = 1u;
+        } else if (!cudaDir.empty()) {
+            runtime = cudaDir;
+        } else if (dmlUsable) {
+            runtime = dmlDir;
+        } else {
+            // No FG runtime DLLs exist: allow controller launch with exeDir for
+            // 1x HDR/AMD passthrough instead of failing startup.
+            mult = 1u;
+        }
+    }
+    options_.multiplier = mult;
+    header.multiplier = mult;
     Handle job{CreateJobObjectW(nullptr, nullptr)}, parent;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Session), nullptr)};
@@ -539,7 +660,6 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     HANDLE allowed[]{parent.value, mapping.value};
     require(UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allowed, sizeof(allowed), nullptr, nullptr), "VFG inheritance list");
     const auto num = [](HANDLE h) { return std::to_wstring(reinterpret_cast<uintptr_t>(h)); };
-    const auto mult = std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend));
     const auto modeStr = mult == 1 ? L"off" : (std::to_wstring(mult) + L"x");
     auto args = L"\"" + exe + L"\" " + num(parent.value) + L" " + num(mapping.value)
         + L" \"" + runtime + L"\" \"" + log + L"\" " + modeStr;
@@ -838,10 +958,22 @@ LiveSettings Controller::live_settings() const noexcept
     LiveSettings result{};
     auto* view = session_ && session_->view ? session_->view : nullptr;
     if (view) {
+        result.multiplier = view->multiplier;
+        result.quality = view->quality;
         result.dedupMode = static_cast<uint32_t>(InterlockedCompareExchange(&view->dedupMode, 0, 0));
         result.liveAnchor = static_cast<uint32_t>(InterlockedCompareExchange(&view->liveAnchor, 0, 0));
         result.xefgStabilityMask = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgStabilityMask, 0, 0));
         result.sharedNvofEnabled = static_cast<uint32_t>(InterlockedCompareExchange(&view->sharedNvofEnabled, 0, 0));
+        result.vfgPerfOptimized = view->vfgPerfOptimized;
+        result.vfgFlowResolution = view->vfgFlowResolution;
+        result.fgSmooth = view->fgSmooth;
+        result.subtitleHold = view->subtitleHold;
+        result.dynamicHud = view->dynamicHud;
+        result.fgAntiFlicker = view->fgAntiFlicker;
+        result.borderGuard = view->borderGuard;
+        result.vfgBackoffMaxSec = view->vfgBackoffMaxSec;
+        result.shapeFormat = view->shapeFormat;
+        result.shapeColorSpace = view->shapeColorSpace;
         result.xefgRequested = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequested, 0, 0));
         result.xefgConfigured = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgConfigured, 0, 0));
         result.xefgObserved = static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgObserved, 0, 0));
@@ -849,14 +981,26 @@ LiveSettings Controller::live_settings() const noexcept
             static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequestMultiplier, 0, 0));
         result.xefgRefusalCode = InterlockedCompareExchange(&view->xefgRefusalCode, 0, 0);
         std::copy_n(std::begin(view->xessRuntimeDir), ARRAYSIZE(result.xessRuntimeDir), result.xessRuntimeDir);
+        std::copy_n(std::begin(view->dmlRuntimeDir), ARRAYSIZE(result.dmlRuntimeDir), result.dmlRuntimeDir);
     } else {
+        result.multiplier = options_.multiplier;
+        result.quality = static_cast<uint32_t>(options_.quality);
         result.dedupMode = options_.dedupMode;
         result.liveAnchor = options_.liveAnchor;
         result.xefgStabilityMask = xefg_stability_mask_for(options_.backend, options_.xefgStabilityMask);
         result.sharedNvofEnabled = options_.sharedNvofEnabled;
+        result.vfgPerfOptimized = options_.vfgPerfOptimized;
+        result.vfgFlowResolution = options_.vfgFlowResolution;
+        result.fgSmooth = options_.fgSmooth;
+        result.subtitleHold = options_.subtitleHold;
+        result.dynamicHud = options_.dynamicHud;
+        result.fgAntiFlicker = options_.fgAntiFlicker;
+        result.borderGuard = options_.borderGuard;
+        result.vfgBackoffMaxSec = options_.vfgBackoffMaxSec;
         result.xefgRequestMultiplier = options_.backend == Backend::XeFg && !options_.xefgStockCount
             ? std::clamp<uint32_t>(options_.multiplier, 1u, backend_multiplier_limit(options_.backend)) : 0u;
         std::copy(options_.xessRuntimeDir.begin(), options_.xessRuntimeDir.end(), result.xessRuntimeDir);
+        std::copy(options_.dmlRuntimeDir.begin(), options_.dmlRuntimeDir.end(), result.dmlRuntimeDir);
     }
     return result;
 }
@@ -890,6 +1034,8 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     view->generation = offer.generation;
     view->width = shape.width;
     view->height = shape.height;
+    view->shapeFormat = static_cast<uint32_t>(shape.format);
+    view->shapeColorSpace = static_cast<uint32_t>(shape.colorSpace);
     view->splitCompare = shape.splitCompare ? 1u : 0u;
     view->multiplier = std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend));
     view->quality = static_cast<uint32_t>(options_.quality);

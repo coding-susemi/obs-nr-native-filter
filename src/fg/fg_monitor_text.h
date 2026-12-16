@@ -53,6 +53,7 @@ struct Defaults {
     uint32_t multiplier = multiplier_min;
     bool low_latency = true;
     bool shared_nvof = true;
+    bool vfg_perf_optimized = true;
 };
 inline constexpr Defaults defaults{};
 

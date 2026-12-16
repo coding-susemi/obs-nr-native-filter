@@ -10,6 +10,7 @@
 #include "sr_display.h"
 #include <obs-module.h>
 #include <graphics/vec4.h>
+#include <util/bmem.h>
 #include <d3d11_4.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -36,6 +37,68 @@ constexpr char liveAnchorKey[] = "vfg_live_anchor";
 constexpr char xefgMfgUnlockKey[] = "vfg_xefg_mfg_unlock";
 constexpr char xefgPacingKey[] = "vfg_xefg_pacing";
 constexpr char qualityWarningKey[] = "vfg_quality_warning";
+constexpr char perfOptimizedKey[] = "vfg_perf_optimized";
+constexpr char flowResolutionKey[] = "vfg_flow_resolution";
+constexpr char fgSmoothKey[] = "vfg_fg_smooth";
+constexpr char subtitleHoldKey[] = "vfg_subtitle_hold";
+constexpr char dynamicHudKey[] = "vfg_dynamic_hud";
+constexpr char fgAntiFlickerKey[] = "vfg_anti_flicker";
+constexpr char borderGuardKey[] = "vfg_border_guard";
+constexpr char backoffMaxSecKey[] = "vfg_backoff_max_sec";
+
+constexpr char hdrConvertEffect[] = R"effect(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float linear_scale;
+sampler_state point_clamp {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+VertData VSMain(VertData v) {
+    v.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    return v;
+}
+float3 pq_encode(float3 nitsNorm) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 p = pow(saturate(nitsNorm), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+float4 PSToPq(VertData v) : TARGET {
+    float4 s = image.Sample(point_clamp, v.uv);
+    float3 c = max(s.rgb, 0.0) * linear_scale;
+    float3 bt2020 = float3(
+        0.627403896 * c.r + 0.329283038 * c.g + 0.043313066 * c.b,
+        0.069097289 * c.r + 0.919540395 * c.g + 0.011362316 * c.b,
+        0.016391439 * c.r + 0.088013308 * c.g + 0.895595253 * c.b
+    );
+    return float4(pq_encode(bt2020), saturate(s.a));
+}
+float4 PSScaleScRgb(VertData v) : TARGET {
+    float4 s = image.Sample(point_clamp, v.uv);
+    return float4(s.rgb * linear_scale, s.a);
+}
+technique ToPq {
+    pass {
+        vertex_shader = VSMain(v);
+        pixel_shader = PSToPq(v);
+    }
+}
+technique ScaleScRgb {
+    pass {
+        vertex_shader = VSMain(v);
+        pixel_shader = PSScaleScRgb(v);
+    }
+}
+)effect";
 
 struct CaptureScope {
     gs_texrender_t* buffer;
@@ -68,12 +131,28 @@ struct Tap {
     split::Setting splitSetting;
     split::Canvas splitCanvas;
     gs_texrender_t* capture{};
+    gs_texrender_t* convertAfter{};
+    gs_texrender_t* convertBefore{};
+    gs_effect_t* hdrEffect{};
+    bool hdrEffectAttempted{};
+    gs_color_format activeCaptureFormat{GS_UNKNOWN};
+    gs_color_space activeSourceSpace{GS_CS_SRGB};
+    DXGI_FORMAT activeFormat{DXGI_FORMAT_UNKNOWN};
+    DXGI_COLOR_SPACE_TYPE activeColorSpace{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     obs_source_t* target{};
     uint32_t previousWidth{}, previousHeight{};
     uint32_t activeWidth{}, activeHeight{};
     bool activeSplit{};
     uint32_t multiplier{2};
     Quality quality{Quality::Medium};
+    uint32_t vfgPerfOptimized{1};
+    uint32_t vfgFlowResolution{default_vfg_flow_resolution};
+    uint32_t fgSmooth{};
+    uint32_t subtitleHold{};
+    uint32_t dynamicHud{};
+    uint32_t fgAntiFlicker{};
+    uint32_t borderGuard{};
+    uint32_t vfgBackoffMaxSec{default_vfg_backoff_max_sec};
     uint32_t dedupMode{static_cast<uint32_t>(DedupMode::Auto)};
     uint32_t liveAnchor{1};
     Backend backend{};
@@ -265,6 +344,9 @@ void disconnect(Tap& tap, const char* cause, bool userStop = false) noexcept
     }
     tap.activeWidth = 0;
     tap.activeHeight = 0;
+    tap.activeFormat = DXGI_FORMAT_UNKNOWN;
+    tap.activeColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    tap.activeSourceSpace = GS_CS_SRGB;
     tap.resizing = false;
     tap.rejectedSinceNs = 0;
     tap.srPathChoice = -1;
@@ -529,6 +611,113 @@ void draw_sdr(gs_texture_t* texture, Extent size, gs_blend_type destBlend)
     gs_set_linear_srgb(prevLinear);
 }
 
+void draw_linear(gs_texture_t* texture, Extent size, gs_blend_type destBlend)
+{
+    auto* effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    const auto prevSrgb = gs_framebuffer_srgb_enabled();
+    gs_enable_framebuffer_srgb(false);
+    gs_blend_state_push();
+    gs_blend_function(GS_BLEND_ONE, destBlend);
+    gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), texture);
+    while (gs_effect_loop(effect, "Draw"))
+        gs_draw_sprite(texture, 0, size.width, size.height);
+    gs_blend_state_pop();
+    gs_enable_framebuffer_srgb(prevSrgb);
+}
+
+bool is_supported_source_space(gs_color_space space) noexcept
+{
+    switch (space) {
+    case GS_CS_SRGB:
+    case GS_CS_SRGB_16F:
+    case GS_CS_709_EXTENDED:
+    case GS_CS_709_SCRGB:
+        return true;
+    }
+    return false;
+}
+
+float scrgb_scale_for_space(gs_color_space space) noexcept
+{
+    if (space == GS_CS_709_SCRGB) return 1.0f;
+    const float whiteNits = obs_get_video_sdr_white_level();
+    return (whiteNits > 0.0f ? whiteNits : 300.0f) / 80.0f;
+}
+
+ipc::Shape build_ipc_shape(const Tap& tap, gs_color_space sourceSpace, Extent output) noexcept
+{
+    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if (sourceSpace != GS_CS_SRGB) {
+        const bool usePq = (tap.backend == Backend::NativeVfg && tap.vfgPerfOptimized != 0);
+        if (usePq) {
+            format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        } else {
+            format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        }
+    }
+    return ipc::Shape{output.width, output.height, format, colorSpace};
+}
+
+struct HdrConvertParams {
+    gs_texture_t* source{};
+    Extent output{};
+    gs_color_format format{GS_UNKNOWN};
+    const char* technique{};
+    float linearScale{1.0f};
+};
+
+gs_texture_t* convert_hdr_texture(Tap& tap, gs_texrender_t*& target, const HdrConvertParams& params)
+{
+    if (!params.source || !params.output.width || !params.output.height) return nullptr;
+    if (!tap.hdrEffectAttempted) {
+        tap.hdrEffectAttempted = true;
+        char* errors = nullptr;
+        tap.hdrEffect = gs_effect_create(hdrConvertEffect, "obs-nr-hdr-convert.effect", &errors);
+        if (!tap.hdrEffect)
+            blog(LOG_WARNING, "[vfg] HDR convert effect unavailable: %s", errors ? errors : "");
+        bfree(errors);
+    }
+    if (!tap.hdrEffect) return nullptr;
+    if (target && gs_texrender_get_format(target) != params.format) {
+        gs_texrender_destroy(target);
+        target = nullptr;
+    }
+    if (!target) target = gs_texrender_create(params.format, GS_ZS_NONE);
+    if (!target) return nullptr;
+    gs_texrender_reset(target);
+    {
+        CaptureScope scope(target);
+        gs_enable_framebuffer_srgb(false);
+        gs_set_linear_srgb(false);
+        scope.begun = gs_texrender_begin(target, params.output.width, params.output.height);
+        if (!scope.begun) return nullptr;
+        gs_ortho(0, float(params.output.width), 0, float(params.output.height), -100, 100);
+        gs_enable_blending(false);
+        gs_effect_set_texture(gs_effect_get_param_by_name(tap.hdrEffect, "image"), params.source);
+        gs_effect_set_float(gs_effect_get_param_by_name(tap.hdrEffect, "linear_scale"), params.linearScale);
+        while (gs_effect_loop(tap.hdrEffect, params.technique))
+            gs_draw_sprite(params.source, 0, params.output.width, params.output.height);
+    }
+    return gs_texrender_get_texture(target);
+}
+
+void destroy_capture_targets(Tap& tap) noexcept
+{
+    gs_texrender_destroy(tap.capture);
+    tap.capture = nullptr;
+    tap.activeCaptureFormat = GS_UNKNOWN;
+    tap.activeFormat = DXGI_FORMAT_UNKNOWN;
+    tap.activeColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    tap.activeSourceSpace = GS_CS_SRGB;
+    gs_texrender_destroy(tap.convertAfter);
+    tap.convertAfter = nullptr;
+    gs_texrender_destroy(tap.convertBefore);
+    tap.convertBefore = nullptr;
+}
+
 void render_effects(void* data)
 {
     auto& tap = *static_cast<Tap*>(data);
@@ -592,19 +781,26 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
     const uint32_t guideWidth = tap.nrPresent ? tap.nrWidth : 0;
     const uint32_t guideHeight = tap.nrPresent ? tap.nrHeight : 0;
     auto* kind = obs_source_get_unversioned_id(parent);
-    const gs_color_space wanted[]{GS_CS_SRGB};
+    const gs_color_space wanted[]{
+        GS_CS_709_SCRGB, GS_CS_709_EXTENDED, GS_CS_SRGB_16F, GS_CS_SRGB
+    };
+    const gs_color_space sourceSpace = obs_source_get_color_space(target, ARRAYSIZE(wanted), wanted);
     const uint32_t w = output.width, h = output.height;
     if (!kind || strcmp(kind, "monitor_capture") == 0 ||
-        gs_get_device_type() != GS_DEVICE_DIRECT3D_11 || obs_source_get_color_space(target, 1, wanted) != GS_CS_SRGB ||
+        gs_get_device_type() != GS_DEVICE_DIRECT3D_11 || !is_supported_source_space(sourceSpace) ||
         !output.width || !output.height ||
         w < 320 || h < 180 || w > 7680 || h > 4320) {
         disconnect(tap, "source_or_size_changed_or_unsupported");
         return nullptr;
     }
     try {
+        ipc::Shape shape = build_ipc_shape(tap, sourceSpace, output);
+        shape.splitCompare = bool(compare);
+        shape.guides = {guideWidth, guideHeight};
         if (tap.producer && !tap.resizing &&
             (tap.activeWidth != w || tap.activeHeight != h || tap.activeSplit != bool(compare) ||
-                tap.activeGuidesWidth != guideWidth || tap.activeGuidesHeight != guideHeight)) {
+                tap.activeGuidesWidth != guideWidth || tap.activeGuidesHeight != guideHeight ||
+                tap.activeFormat != shape.format || tap.activeColorSpace != shape.colorSpace)) {
             if (!tap.controller->request_resize()) {
                 if (!tap.controller->alive() || tap.controller->is_fault_or_watchdog_exit())
                     try_recover_peer_exit(tap, "resize_request_peer_fault");
@@ -612,8 +808,10 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
                 return nullptr;
             }
             tap.resizing = true;
-            blog(LOG_INFO, "[vfg] resize requested old=%ux%u new=%ux%u generation=%llu",
-                tap.activeWidth, tap.activeHeight, w, h, nr::quality::id(tap.producer->generation()));
+            blog(LOG_INFO, "[vfg] resize requested old=%ux%u fmt=%u cs=%u new=%ux%u fmt=%u cs=%u generation=%llu",
+                tap.activeWidth, tap.activeHeight, static_cast<unsigned>(tap.activeFormat),
+                static_cast<unsigned>(tap.activeColorSpace), w, h, static_cast<unsigned>(shape.format),
+                static_cast<unsigned>(shape.colorSpace), nr::quality::id(tap.producer->generation()));
         }
         if (tap.resizing) {
             if (!tap.controller->resize_drained()) {
@@ -630,12 +828,10 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
                 return nullptr;
             }
             tap.producer.reset();
+            destroy_capture_targets(tap);
             tap.resizing = false;
             tap.breakPair = true;
         }
-        ipc::Shape shape{w, h, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
-        shape.splitCompare = bool(compare);
-        shape.guides = {guideWidth, guideHeight};
         if (!tap.producer) {
             auto* device = static_cast<ID3D11Device*>(gs_get_device_obj());
             ComPtr<IDXGIDevice> dxgi;
@@ -665,14 +861,18 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             tap.activeSplit = shape.splitCompare;
             tap.activeGuidesWidth = shape.guides.width;
             tap.activeGuidesHeight = shape.guides.height;
+            tap.activeFormat = shape.format;
+            tap.activeColorSpace = shape.colorSpace;
+            tap.activeSourceSpace = sourceSpace;
             if (!tap.controller->offer(offer, shape, desc.AdapterLuid)) {
                 if (!tap.controller->alive() || tap.controller->is_fault_or_watchdog_exit())
                     try_recover_peer_exit(tap, "offer_peer_fault");
                 else disconnect(tap, "offer_rejected");
                 return nullptr;
             }
-            blog(LOG_INFO, "[vfg] offered source_uuid=%s tap_uuid=%s size=%ux%u generation=%llu qpc_ns=%llu",
+            blog(LOG_INFO, "[vfg] offered source_uuid=%s tap_uuid=%s size=%ux%u fmt=%u cs=%u generation=%llu qpc_ns=%llu",
                 obs_source_get_uuid(parent), obs_source_get_uuid(tap.source), w, h,
+                static_cast<unsigned>(shape.format), static_cast<unsigned>(shape.colorSpace),
                 static_cast<unsigned long long>(offer.generation), static_cast<unsigned long long>(clock_ns()));
         }
         const auto status = tap.producer->status();
@@ -699,17 +899,26 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             tap.previousWidth = output.width;
             tap.previousHeight = output.height;
         }
-        if (!tap.capture)
-            tap.capture = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+        const gs_color_format captureFormat = gs_get_format_from_space(sourceSpace);
+        if (tap.capture && tap.activeCaptureFormat != captureFormat) {
+            gs_texrender_destroy(tap.capture);
+            tap.capture = nullptr;
+            tap.activeCaptureFormat = GS_UNKNOWN;
+        }
+        if (!tap.capture) {
+            tap.capture = gs_texrender_create(captureFormat, GS_ZS_NONE);
+            tap.activeCaptureFormat = tap.capture ? captureFormat : GS_UNKNOWN;
+        }
         if (!tap.capture) { disconnect(tap, "texture_allocation"); return nullptr; }
+        tap.activeSourceSpace = sourceSpace;
         const auto captureQpc = clock_ns();
         if (compare)
-            before = tap.splitCanvas.original(compare, output, GS_CS_SRGB, true);
+            before = tap.splitCanvas.original(compare, output, sourceSpace, true);
         gs_texrender_reset(tap.capture);
         {
             CaptureScope scope(tap.capture);
-            gs_enable_framebuffer_srgb(true);
-            scope.begun = gs_texrender_begin_with_color_space(tap.capture, output.width, output.height, GS_CS_SRGB);
+            gs_enable_framebuffer_srgb(sourceSpace == GS_CS_SRGB);
+            scope.begun = gs_texrender_begin_with_color_space(tap.capture, output.width, output.height, sourceSpace);
             if (!scope.begun) { disconnect(tap, "capture_begin"); return nullptr; }
             vec4 clear{};
             gs_clear(GS_CLEAR_COLOR, &clear, 0, 0);
@@ -726,6 +935,34 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
         if (compare && !before) {
             disconnect(tap, "split_original_capture");
             return texture;
+        }
+        gs_texture_t* publishTexture = texture;
+        gs_texture_t* publishBefore = before;
+        if (shape.format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+            shape.colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+            const float pqScale = scrgb_scale_for_space(sourceSpace) * (80.0f / 10000.0f);
+            publishTexture = convert_hdr_texture(tap, tap.convertAfter,
+                {texture, output, GS_R10G10B10A2, "ToPq", pqScale});
+            if (compare && before) {
+                publishBefore = convert_hdr_texture(tap, tap.convertBefore,
+                    {before, output, GS_R10G10B10A2, "ToPq", pqScale});
+            }
+            if (!publishTexture || (compare && !publishBefore)) {
+                disconnect(tap, "hdr_pq_convert");
+                return texture;
+            }
+        } else if (shape.format == DXGI_FORMAT_R16G16B16A16_FLOAT && sourceSpace != GS_CS_709_SCRGB) {
+            const float scRgbScale = scrgb_scale_for_space(sourceSpace);
+            publishTexture = convert_hdr_texture(tap, tap.convertAfter,
+                {texture, output, GS_RGBA16F, "ScaleScRgb", scRgbScale});
+            if (compare && before) {
+                publishBefore = convert_hdr_texture(tap, tap.convertBefore,
+                    {before, output, GS_RGBA16F, "ScaleScRgb", scRgbScale});
+            }
+            if (!publishTexture || (compare && !publishBefore)) {
+                disconnect(tap, "hdr_scrgb_scale");
+                return texture;
+            }
         }
         const auto arrival = clock_ns();
         // The SR renders inside this capture, so its snapshot is the authoritative
@@ -755,10 +992,11 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             blog(LOG_INFO, "[vfg-shared] owner=consumer_fallback provenance=unknown reason=no_upstream_nr output=%ux%u display_tick=%llu",
                 w, h, static_cast<unsigned long long>(display.displayTick));
         }
-        const auto result = tap.producer->publish(texture ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(texture)) : nullptr,
+        const auto result = tap.producer->publish(
+            publishTexture ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(publishTexture)) : nullptr,
             captureQpc, arrival, tap.breakPair, tick,
-            before ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(before)) : nullptr, compare.percent, compare.swap,
-            flow.bundle);
+            publishBefore ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(publishBefore)) : nullptr,
+            compare.percent, compare.swap, flow.bundle);
         if (flow.returnFence && flow.context) {
             // The producer copy is ordered on the immediate context before this
             // signal, so the broker can reuse the ring slot after GPU completion.
@@ -808,14 +1046,17 @@ void render(void* data, gs_effect_t*)
         draw_transparent(size);
         return;
     }
-    if (!texture || gs_get_color_space() != GS_CS_SRGB) {
+    if (!texture || gs_get_color_space() != tap.activeSourceSpace) {
         if (!compare || !tap.splitCanvas.render(compare, size, render_effects, &tap))
             render_effects(&tap);
         return;
     }
     if (compare && tap.splitCanvas.draw(before, texture, size, compare.percent, compare.swap))
         return;
-    draw_sdr(texture, size, GS_BLEND_INVSRCALPHA);
+    if (tap.activeSourceSpace == GS_CS_SRGB)
+        draw_sdr(texture, size, GS_BLEND_INVSRCALPHA);
+    else
+        draw_linear(texture, size, GS_BLEND_INVSRCALPHA);
 }
 
 Backend decode_backend(long long value);
@@ -847,6 +1088,15 @@ bool start(Tap& tap, bool off)
         // (configured/observed) and the sheet renders both.
         opts.multiplier = off ? 1u : (uiPolicy.keep_saved_request ? tap.multiplier : uiPolicy.effective_multiplier);
         opts.quality = tap.quality;
+        opts.vfgPerfOptimized = tap.vfgPerfOptimized;
+        opts.vfgFlowResolution = tap.vfgFlowResolution;
+        opts.fgSmooth = tap.fgSmooth;
+        opts.subtitleHold = tap.subtitleHold;
+        opts.dynamicHud = uiPolicy.hud_lock_enabled ? tap.dynamicHud : 0u;
+        opts.fgAntiFlicker = uiPolicy.hud_lock_enabled ? tap.fgAntiFlicker : 0u;
+        opts.borderGuard = uiPolicy.hud_lock_enabled ? tap.borderGuard : 0u;
+        opts.vfgBackoffMaxSec = tap.vfgBackoffMaxSec;
+        opts.dmlRuntimeDir = tap.backend == Backend::NativeVfg ? Controller::find_dml_runtime_dir() : std::wstring{};
         opts.dedupMode = tap.dedupMode;
         opts.liveAnchor = tap.liveAnchor;
         opts.transportIntervalNs = obs_get_frame_interval_ns();
@@ -1003,12 +1253,40 @@ void apply_settings(Tap& tap, obs_data_t* settings)
         }
         obs_data_unset_user_value(settings, legacyQualityKey);
     }
-    const auto quality = decode_quality(obs_data_get_int(settings, qualityKey));
+    const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
+    const auto qualityRaw = obs_data_get_int(settings, qualityKey);
+    Quality quality = decode_quality(qualityRaw);
+    if (qualityRaw < 0 || qualityRaw >= static_cast<long long>(vfg_quality_count)) {
+        obs_data_set_int(settings, qualityKey, static_cast<long long>(quality));
+    }
+    // AMD DirectML unlocks Quality 1/2/3 only; migrate 0.3.8 Low (0) and 4/5 to Medium (1).
+    if (isAmd && !is_amd_supported_quality(quality)) {
+        quality = Quality::Medium;
+        obs_data_set_int(settings, qualityKey, static_cast<long long>(quality));
+    }
+    const bool perfOptimized = isAmd ? true : obs_data_get_bool(settings, perfOptimizedKey);
+    if (isAmd && !obs_data_get_bool(settings, perfOptimizedKey))
+        obs_data_set_bool(settings, perfOptimizedKey, true);
+    auto flowRes = static_cast<uint32_t>(obs_data_get_int(settings, flowResolutionKey));
+    if (!is_valid_vfg_flow_resolution(flowRes) || flowRes == 0) {
+        flowRes = default_vfg_flow_resolution;
+        obs_data_set_int(settings, flowResolutionKey, static_cast<long long>(flowRes));
+    }
+    auto backoffMaxSec = static_cast<uint32_t>(obs_data_get_int(settings, backoffMaxSecKey));
+    if (!is_valid_vfg_backoff_max_sec(backoffMaxSec) || backoffMaxSec == 0) {
+        backoffMaxSec = default_vfg_backoff_max_sec;
+        obs_data_set_int(settings, backoffMaxSecKey, static_cast<long long>(backoffMaxSec));
+    }
     const auto dedupRaw = obs_data_get_int(settings, dedupModeKey);
     const bool dedupValid = is_valid_dedup_mode(static_cast<uint32_t>(dedupRaw));
     // An out-of-range saved value (for example 99) must never reach the session header.
     if (!dedupValid) obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::OffExact));
-    const auto dedup = dedupValid ? static_cast<uint32_t>(dedupRaw) : static_cast<uint32_t>(DedupMode::OffExact);
+    uint32_t dedup = dedupValid ? static_cast<uint32_t>(dedupRaw) : static_cast<uint32_t>(DedupMode::OffExact);
+    bool fgSmooth = obs_data_get_bool(settings, fgSmoothKey);
+    const uint32_t subtitleHold = obs_data_get_bool(settings, subtitleHoldKey) ? 1u : 0u;
+    const uint32_t dynamicHud = obs_data_get_bool(settings, dynamicHudKey) ? 1u : 0u;
+    const uint32_t fgAntiFlicker = obs_data_get_bool(settings, fgAntiFlickerKey) ? 1u : 0u;
+    const uint32_t borderGuard = obs_data_get_bool(settings, borderGuardKey) ? 1u : 0u;
     const uint32_t liveAnchor = obs_data_get_bool(settings, liveAnchorKey) ? 1u : 0u;
     const auto hud = static_cast<uint32_t>(std::clamp<long long>(obs_data_get_int(settings, "vfg_fps_overlay"), 0, 2));
     const uint32_t ll = obs_data_get_bool(settings, "vfg_low_latency") ? 1u : 0u;
@@ -1042,6 +1320,15 @@ void apply_settings(Tap& tap, obs_data_t* settings)
         tap.breakPair = true;
     const auto previousDedup = tap.dedupMode;
     const auto previousLiveAnchor = tap.liveAnchor;
+    if (fgSmooth && dedup != static_cast<uint32_t>(DedupMode::Adaptive60To30)) {
+        if (tap.fgSmooth == 0) {
+            dedup = static_cast<uint32_t>(DedupMode::Adaptive60To30);
+            obs_data_set_int(settings, dedupModeKey, static_cast<long long>(dedup));
+        } else {
+            fgSmooth = false;
+            obs_data_set_bool(settings, fgSmoothKey, false);
+        }
+    }
     tap.backend = backend;
     tap.lastRequestedMultiplier = mult >= ui::multiplier_min ? mult : uiPolicy.effective_multiplier;
     tap.multiplier = uiPolicy.keep_saved_request && mult >= ui::multiplier_min && mult <= ui::multiplier_max_xefg
@@ -1049,6 +1336,14 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     tap.xefgMfgUnlock = xefgUnlock;
     tap.xefgPacing = xefgPacing;
     tap.quality = quality;
+    tap.vfgPerfOptimized = perfOptimized ? 1u : 0u;
+    tap.vfgFlowResolution = flowRes;
+    tap.fgSmooth = fgSmooth ? 1u : 0u;
+    tap.subtitleHold = uiPolicy.hud_lock_enabled ? subtitleHold : 0u;
+    tap.dynamicHud = uiPolicy.hud_lock_enabled ? dynamicHud : 0u;
+    tap.fgAntiFlicker = uiPolicy.hud_lock_enabled ? fgAntiFlicker : 0u;
+    tap.borderGuard = uiPolicy.hud_lock_enabled ? borderGuard : 0u;
+    tap.vfgBackoffMaxSec = backoffMaxSec;
     tap.dedupMode = dedup;
     tap.liveAnchor = liveAnchor;
     tap.fpsOverlay = hud;
@@ -1183,7 +1478,8 @@ void qa_update(void* opaque, obs_data_t* settings)
 // backend even reads session.quality, and the warning only adds the Fast mode.
 bool quality_warning_visible(const ui::Policy& policy, obs_data_t* settings)
 {
-    return policy.quality_visible && settings && obs_data_get_int(settings, qualityKey) == 0;
+    const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
+    return !isAmd && policy.quality_visible && settings && obs_data_get_int(settings, qualityKey) == 0;
 }
 
 bool refresh_quality_warning(obs_properties_t* properties, obs_property_t*, obs_data_t* settings)
@@ -1192,6 +1488,42 @@ bool refresh_quality_warning(obs_properties_t* properties, obs_property_t*, obs_
     obs_property_set_visible(obs_properties_get(properties, qualityWarningKey),
         quality_warning_visible(policy, settings));
     return true;
+}
+
+bool refresh_fg_smooth(obs_properties_t*, obs_property_t*, obs_data_t* settings)
+{
+    if (!settings) return false;
+    if (obs_data_get_bool(settings, fgSmoothKey))
+        obs_data_set_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Adaptive60To30));
+    return true;
+}
+
+bool refresh_dedup_mode(obs_properties_t*, obs_property_t*, obs_data_t* settings)
+{
+    if (!settings) return false;
+    if (obs_data_get_int(settings, dedupModeKey) != static_cast<long long>(DedupMode::Adaptive60To30))
+        obs_data_set_bool(settings, fgSmoothKey, false);
+    return true;
+}
+
+void populate_quality_list(obs_property_t* qual, bool isAmd, bool allowMixed)
+{
+    if (!qual) return;
+    obs_property_list_clear(qual);
+    if (!isAmd)
+        obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Fast"), static_cast<long long>(Quality::Low));
+    obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Balanced"), static_cast<long long>(Quality::Medium));
+    obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Best"), static_cast<long long>(Quality::High));
+    if (allowMixed) {
+        obs_property_list_add_int(qual, obs_module_text("VFG.Quality.MixedHighMed"),
+            static_cast<long long>(Quality::MixedHighMed));
+        if (!isAmd) {
+            obs_property_list_add_int(qual, obs_module_text("VFG.Quality.MixedHighLow"),
+                static_cast<long long>(Quality::MixedHighLow));
+            obs_property_list_add_int(qual, obs_module_text("VFG.Quality.MixedMedLow"),
+                static_cast<long long>(Quality::MixedMedLow));
+        }
+    }
 }
 
 struct UiLive {
@@ -1278,8 +1610,25 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     // NR feed. GPU cut detection and the FPS overlay stay visible everywhere:
     // the shared compare feeds every backend's cut reset and record_present_copy
     // also draws the HUD, XeFG's proxy backbuffer included.
+    const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
     set_visible(properties, qualityKey, policy.quality_visible);
+    if (auto* qual = obs_properties_get(properties, qualityKey)) {
+        populate_quality_list(qual, isAmd, policy.effective_multiplier >= 3);
+        const auto currentQuality = decode_quality(obs_data_get_int(settings, qualityKey));
+        if (isAmd && !is_amd_supported_quality(currentQuality))
+            obs_data_set_int(settings, qualityKey, static_cast<long long>(Quality::Medium));
+    }
     set_visible(properties, qualityWarningKey, quality_warning_visible(policy, settings));
+    set_visible(properties, perfOptimizedKey, policy.quality_visible);
+    if (auto* perf = obs_properties_get(properties, perfOptimizedKey)) {
+        obs_property_set_enabled(perf, !isAmd);
+        obs_property_set_long_description(perf, obs_module_text(
+            isAmd ? "VFG.Hint.PerfOptimizedAmd" : "VFG.Hint.PerfOptimized"));
+        if (isAmd) obs_data_set_bool(settings, perfOptimizedKey, true);
+    }
+    set_visible(properties, flowResolutionKey, policy.quality_visible);
+    set_visible(properties, fgSmoothKey, policy.quality_visible);
+    set_visible(properties, backoffMaxSecKey, policy.quality_visible);
     set_visible(properties, "vfg_shared_nvof", policy.shared_nvof_visible);
     set_visible(properties, "vfg_xess_runtime_info", policy.xess_runtime_visible);
 
@@ -1335,6 +1684,10 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     }
 
     set_visible(properties, "vfg_hud_lock", policy.hud_lock_enabled);
+    set_visible(properties, subtitleHoldKey, policy.hud_lock_enabled);
+    set_visible(properties, dynamicHudKey, policy.hud_lock_enabled);
+    set_visible(properties, fgAntiFlickerKey, policy.hud_lock_enabled);
+    set_visible(properties, borderGuardKey, policy.hud_lock_enabled);
     if (auto* notice = obs_properties_get(properties, "vfg_hud_lock_notice")) {
         obs_property_set_visible(notice, !policy.hud_lock_enabled);
         obs_property_set_description(notice, obs_module_text(
@@ -1359,8 +1712,11 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
         statusKey = xessReady ? "VFG.Status.XeFg.Ready" : "VFG.Status.XeFg.RuntimeMissing";
     else if (backend == Backend::RifeTrt)
         statusKey = "VFG.Status.RifeTrt.Ready";
-    else
-        statusKey = Controller::find_runtime_dir().empty() ? "VFG.Status.MissingRuntime" : "VFG.Status.Ready";
+    else {
+        const bool hasDml = !Controller::find_dml_runtime_dir().empty();
+        const bool hasCuda = !Controller::find_runtime_dir().empty();
+        statusKey = (isAmd ? hasDml : (hasCuda || hasDml)) ? "VFG.Status.Ready" : "VFG.Status.MissingRuntime";
+    }
     if (auto* status = obs_properties_get(properties, "vfg_status")) {
         std::string text;
         if (!live.refusal.empty() && !live.preview_open) {
@@ -1466,11 +1822,10 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_enabled(multiplierNotice, false);
     obs_property_set_visible(multiplierNotice, false);
 
+    const bool isAmd = Controller::primary_adapter_vendor_id() == amd_vendor_id;
     auto* qual = obs_properties_add_list(coreGrp, qualityKey, obs_module_text("VFG.Quality"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Fast"), static_cast<long long>(Quality::Low));
-    obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Balanced"), static_cast<long long>(Quality::Medium));
-    obs_property_list_add_int(qual, obs_module_text("VFG.Quality.Best"), static_cast<long long>(Quality::High));
+    populate_quality_list(qual, isAmd, false);
     obs_property_set_long_description(qual, obs_module_text("VFG.Hint.Reopen"));
     auto* qualityWarning = obs_properties_add_text(coreGrp, qualityWarningKey,
         obs_module_text("VFG.QualityWarning"), OBS_TEXT_INFO);
@@ -1479,10 +1834,27 @@ obs_properties_t* properties(void* opaque)
     if (opaque) {
         auto* tap = static_cast<Tap*>(opaque);
         std::lock_guard lock(tap->command);
-        fastQuality = tap->quality == Quality::Low;
+        fastQuality = !isAmd && tap->quality == Quality::Low;
     }
     obs_property_set_visible(qualityWarning, fastQuality);
     obs_property_set_modified_callback(qual, refresh_quality_warning);
+
+    auto* perfOpt = obs_properties_add_bool(coreGrp, perfOptimizedKey, obs_module_text("VFG.PerfOptimized"));
+    obs_property_set_long_description(perfOpt, obs_module_text(
+        isAmd ? "VFG.Hint.PerfOptimizedAmd" : "VFG.Hint.PerfOptimized"));
+    obs_property_set_enabled(perfOpt, !isAmd);
+
+    auto* flowRes = obs_properties_add_list(coreGrp, flowResolutionKey, obs_module_text("VFG.FlowResolution"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.540"), 540);
+    obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.720"), 720);
+    obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.864"), 864);
+    obs_property_list_add_int(flowRes, obs_module_text("VFG.FlowResolution.1080"), 1080);
+    obs_property_set_long_description(flowRes, obs_module_text("VFG.Hint.FlowResolution"));
+
+    auto* fgSmooth = obs_properties_add_bool(coreGrp, fgSmoothKey, obs_module_text("VFG.FgSmooth"));
+    obs_property_set_long_description(fgSmooth, obs_module_text("VFG.Hint.FgSmooth"));
+    obs_property_set_modified_callback(fgSmooth, refresh_fg_smooth);
 
     auto* dedup = obs_properties_add_list(coreGrp, dedupModeKey, obs_module_text("VFG.DedupMode"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1493,6 +1865,7 @@ obs_properties_t* properties(void* opaque)
     obs_property_list_add_int(dedup, obs_module_text("VFG.DedupMode.Fixed"),
         static_cast<long long>(DedupMode::Fixed60To30));
     obs_property_set_long_description(dedup, obs_module_text("VFG.Hint.DedupMode"));
+    obs_property_set_modified_callback(dedup, refresh_dedup_mode);
 
     auto* liveAnchor = obs_properties_add_bool(coreGrp, liveAnchorKey, obs_module_text("VFG.LiveAnchor"));
     obs_property_set_long_description(liveAnchor, obs_module_text("VFG.Hint.LiveAnchor"));
@@ -1534,6 +1907,20 @@ obs_properties_t* properties(void* opaque)
         obs_module_text("VFG.Status.HudLockXeFg"), OBS_TEXT_INFO);
     obs_property_set_enabled(hudLockNotice, false);
     obs_property_set_visible(hudLockNotice, false);
+    auto* subtitleHold = obs_properties_add_bool(abGrp, subtitleHoldKey, obs_module_text("VFG.SubtitleHold"));
+    obs_property_set_long_description(subtitleHold, obs_module_text("VFG.Hint.SubtitleHold"));
+    auto* dynamicHud = obs_properties_add_bool(abGrp, dynamicHudKey, obs_module_text("VFG.DynamicHud"));
+    obs_property_set_long_description(dynamicHud, obs_module_text("VFG.Hint.DynamicHud"));
+    auto* antiFlicker = obs_properties_add_bool(abGrp, fgAntiFlickerKey, obs_module_text("VFG.AntiFlicker"));
+    obs_property_set_long_description(antiFlicker, obs_module_text("VFG.Hint.AntiFlicker"));
+    auto* borderGuard = obs_properties_add_bool(abGrp, borderGuardKey, obs_module_text("VFG.BorderGuard"));
+    obs_property_set_long_description(borderGuard, obs_module_text("VFG.Hint.BorderGuard"));
+    auto* backoffMax = obs_properties_add_list(abGrp, backoffMaxSecKey, obs_module_text("VFG.BackoffMaxSec"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(backoffMax, obs_module_text("VFG.BackoffMaxSec.60"), 60);
+    obs_property_list_add_int(backoffMax, obs_module_text("VFG.BackoffMaxSec.64"), 64);
+    obs_property_list_add_int(backoffMax, obs_module_text("VFG.BackoffMaxSec.120"), 120);
+    obs_property_set_long_description(backoffMax, obs_module_text("VFG.Hint.BackoffMaxSec"));
     auto* shot = obs_properties_add_bool(abGrp, "vfg_gpu_shot_change", obs_module_text("VFG.GpuShotChange"));
     obs_property_set_long_description(shot, obs_module_text("VFG.Hint.GpuShotChange"));
     obs_properties_add_bool(abGrp, "vfg_pacing_repair", obs_module_text("VFG.PacingRepair"));
@@ -1613,6 +2000,14 @@ extern "C" void nr_register_vfg_tap()
     info.get_defaults = [](obs_data_t* settings) {
         obs_data_set_default_int(settings, "vfg_multiplier", ui::defaults.multiplier);
         obs_data_set_default_int(settings, qualityKey, static_cast<long long>(Quality::Medium));
+        obs_data_set_default_bool(settings, perfOptimizedKey, ui::defaults.vfg_perf_optimized);
+        obs_data_set_default_int(settings, flowResolutionKey, default_vfg_flow_resolution);
+        obs_data_set_default_bool(settings, fgSmoothKey, false);
+        obs_data_set_default_bool(settings, subtitleHoldKey, false);
+        obs_data_set_default_bool(settings, dynamicHudKey, false);
+        obs_data_set_default_bool(settings, fgAntiFlickerKey, false);
+        obs_data_set_default_bool(settings, borderGuardKey, false);
+        obs_data_set_default_int(settings, backoffMaxSecKey, default_vfg_backoff_max_sec);
         obs_data_set_default_int(settings, dedupModeKey, static_cast<long long>(DedupMode::Auto));
         obs_data_set_default_bool(settings, liveAnchorKey, true);
         obs_data_set_default_string(settings, "vfg_monitor", "");
@@ -1671,7 +2066,9 @@ extern "C" void nr_register_vfg_tap()
         auto* tap = static_cast<Tap*>(data);
         obs_enter_graphics();
         if (tap->controller) disconnect(*tap, "filter_destroyed", true);
-        gs_texrender_destroy(tap->capture);
+        destroy_capture_targets(*tap);
+        if (tap->hdrEffect) gs_effect_destroy(tap->hdrEffect);
+        tap->hdrEffect = nullptr;
         tap->splitCanvas.clear();
         obs_leave_graphics();
         obs_upscale::destroy(tap->upscale);

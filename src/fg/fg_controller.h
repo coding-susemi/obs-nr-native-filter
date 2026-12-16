@@ -31,19 +31,36 @@ struct LaunchOptions {
     uint32_t smoothMotionDrs = 0;
     uint32_t cudaGraphEnabled = 0;
     uint32_t prioritySplitMode = 0;
+    std::wstring dmlRuntimeDir;
+    uint32_t vfgPerfOptimized = 1;
+    uint32_t vfgFlowResolution = default_vfg_flow_resolution;
+    uint32_t fgSmooth = 0;
+    uint32_t subtitleHold = 0;
+    uint32_t dynamicHud = 0;
+    uint32_t fgAntiFlicker = 0;
+    uint32_t borderGuard = 0;
+    uint32_t vfgBackoffMaxSec = default_vfg_backoff_max_sec;
+    uint32_t adapterVendorId = 0; // 0 = auto-query primary DXGI hardware adapter
     // Stock-2x recovery child: keeps the XeFG runtime, initializes with one
     // interpolation and publishes no live count request, so a provider whose
     // count setter already failed is never asked again.
     bool xefgStockCount{};
 };
 struct LiveSettings {
+    uint32_t multiplier{};
+    uint32_t quality{};
     uint32_t dedupMode{};
     uint32_t liveAnchor{};
     uint32_t xefgStabilityMask{}, sharedNvofEnabled{};
+    uint32_t vfgPerfOptimized{}, vfgFlowResolution{};
+    uint32_t fgSmooth{}, subtitleHold{}, dynamicHud{}, fgAntiFlicker{}, borderGuard{};
+    uint32_t vfgBackoffMaxSec{};
+    uint32_t shapeFormat{}, shapeColorSpace{};
     // XeFG telemetry copied from the session; 0 = no sample yet.
     uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
     LONG xefgRefusalCode{};
     wchar_t xessRuntimeDir[520]{};
+    wchar_t dmlRuntimeDir[260]{};
 };
 enum class RelaunchState { Idle, InFlight, Ready, Failed };
 class Controller final {
@@ -97,6 +114,10 @@ public:
     void set_multiplier(uint32_t mult) noexcept;
     LiveSettings live_settings() const noexcept;
     static std::wstring find_runtime_dir();
+    static std::wstring find_dml_runtime_dir();
+    static bool has_cuda_runtime_dlls(const std::wstring& dir) noexcept;
+    static bool has_dml_runtime_dlls(const std::wstring& dir) noexcept;
+    static uint32_t primary_adapter_vendor_id() noexcept;
 };
 namespace detail {
 struct WriteEventStatus {
