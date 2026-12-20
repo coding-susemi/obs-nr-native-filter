@@ -275,7 +275,7 @@ StatusSnapshot status(Status state,Reason reason)
     }
     return result;
 }
-static bool matches_nr_preset(obs_data_t* data,long long preset)
+static bool matches_nr_preset(obs_data_t* data,long long preset,bool modelBAvailable)
 {
     if(!data || preset<1 || preset>4)return false;
     auto close=[](double a,double b){return std::abs(a-b)<1e-6;};
@@ -284,7 +284,8 @@ static bool matches_nr_preset(obs_data_t* data,long long preset)
        !obs_data_get_bool(data,"nr_auto_mask") || !close(obs_data_get_double(data,"nr_temporal_stability"),defaultTemporalStability) ||
        obs_data_get_int(data,"nr_temporal_tier")!=static_cast<long long>(NrTemporalTier::LowFrequency) ||
        obs_data_get_int(data,"nr_motion_mode")!=1 ||
-       obs_data_get_bool(data,"nr_hold_enabled") || obs_data_get_bool(data,"nr_perf_model")!=(preset==1) ||
+       obs_data_get_bool(data,"nr_hold_enabled") || obs_data_get_bool(data,"nr_perf_model")!=(preset==1 && modelBAvailable) ||
+       obs_data_get_int(data,"nr_reuse_mode")!=static_cast<long long>(NrReuseMode::Off) ||
        !obs_data_get_bool(data,"nr_dedup_reuse"))
         return false;
     if(preset==1)return obs_data_get_int(data,"nr_passes")==1 && obs_data_get_int(data,"nr_work_scale")==100 &&
@@ -313,6 +314,8 @@ void sync_visibility(obs_properties_t* props,obs_data_t* data)
     const bool holdOn=obs_data_get_bool(data,"nr_hold_enabled");
     const bool fineOn=obs_data_get_bool(data,"nr_fine_enabled");
     if(auto* p=obs_properties_get(props,"nr_reuse_mode"))obs_property_set_visible(p,showAdvanced);
+    if(auto* p=obs_properties_get(props,"nr_dedup_reuse"))
+        obs_property_set_enabled(p,obs_data_get_int(data,"nr_reuse_mode")==static_cast<long long>(NrReuseMode::Off));
     if(auto* g=obs_properties_get(props,"nr_grp_pass1"))obs_property_set_visible(g,showAdvanced);
     if(auto* g=obs_properties_get(props,"nr_grp_pass2"))obs_property_set_visible(g,showAdvanced && twoPass);
     for(const auto* k:{"nr_pass2_preset","nr_pass2_style","nr_pass2_intensity","nr_pass2_local_structure",
@@ -338,6 +341,8 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
 {
     if(!props || !data)return false;
     const char* pname=prop?obs_property_name(prop):nullptr;
+    auto* perf=obs_properties_get(props,"nr_perf_model");
+    const bool modelBAvailable=perf && obs_property_enabled(perf);
     if(pname && std::string(pname)=="nr_quick_preset") {
         const auto preset=obs_data_get_int(data,"nr_quick_preset");
         if(preset>=1 && preset<=4) {
@@ -352,7 +357,8 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
             obs_data_set_bool(data,"nr_hold_enabled",false);
             obs_data_set_double(data,"nr_hold_strength",defaultHoldStrength);
             obs_data_set_double(data,"nr_hold_tolerance",defaultHoldTolerance);
-            obs_data_set_bool(data,"nr_perf_model",preset==1);
+            obs_data_set_bool(data,"nr_perf_model",preset==1 && modelBAvailable);
+            obs_data_set_int(data,"nr_reuse_mode",static_cast<long long>(NrReuseMode::Off));
             obs_data_set_bool(data,"nr_dedup_reuse",true);
             if(preset==1) {
                 obs_data_set_int(data,"nr_passes",1);
@@ -393,7 +399,7 @@ static bool on_nr_preset_or_layout_changed(obs_properties_t* props,obs_property_
         }
     } else if(pname && std::string(pname)!="nr_show_advanced") {
         const auto preset=obs_data_get_int(data,"nr_quick_preset");
-        if(preset>=1 && preset<=4 && !matches_nr_preset(data,preset))
+        if(preset>=1 && preset<=4 && !matches_nr_preset(data,preset,modelBAvailable))
             obs_data_set_int(data,"nr_quick_preset",0);
     }
     sync_visibility(props,data);
@@ -549,6 +555,12 @@ obs_properties_t* controls(const StatusSnapshot& snapshot,const Labels& labels)
         obs_property_set_enabled(passes,false);
     }
     obs_properties_add_group(props,"nr_grp_status",labels.groupStatus,OBS_GROUP_NORMAL,grpStatus);
+    for(const auto* key:{"nr_strength","nr_work_scale","nr_perf_model","nr_dedup_reuse","nr_reuse_mode",
+            "nr_preset","nr_style","nr_intensity","nr_local_structure","nr_local_tone","nr_skin_structure",
+            "nr_auto_mask","nr_pass2_preset","nr_pass2_style","nr_pass2_intensity","nr_pass2_local_structure",
+            "nr_pass2_local_tone","nr_pass2_skin_structure","nr_pass2_auto_mask","nr_temporal_tier",
+            "nr_temporal_stability","nr_motion_mode"})
+        obs_property_set_modified_callback(obs_properties_get(props,key),on_nr_preset_or_layout_changed);
     return props;
 }
 }

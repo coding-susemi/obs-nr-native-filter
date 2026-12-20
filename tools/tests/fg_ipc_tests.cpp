@@ -269,6 +269,7 @@ void flow_contract(){
  for(uint64_t serial=1;serial<=2;++serial){
   gpu.fill(serial);
   FlowSample flow{FlowOwner::NrOwned,FlowProvenance::Valid,4.0f/3.0f,1.0f,40+serial,41+serial,false,false,true};
+  if(serial==1)flow.provenance=FlowProvenance::DedupReused;
   flow.prevColor=serial==1?key_for(40):key_for(serial-1);
   flow.currColor=key_for(serial);
   const FlowBundle bundle{gpu.motion.Get(),key_for(serial),flow};
@@ -286,6 +287,8 @@ void flow_contract(){
  const auto first=consumer.copy_next(after1.Get(),before1.Get(),nullptr);
  expect(first.status==Status::Ok&&first.current&&!first.previous&&!first.hasValidSharedMv,"first flow frame is an unpaired original");
  expect(first.current->frame.key==key_for(1),"first displayed colour key survives the wire");
+ expect(first.current->frame.flow.provenance==FlowProvenance::DedupReused&&first.current->frame.flow.carries_guide(),
+  "a verified repeat preserves both the cadence hint and the guide");
  expect(consumer.arm_return(*first.current,done.value)==Status::Ok,"first flow return subscription");
  await(done.value,consumer.producer_process());
  const auto second=consumer.copy_next(after2.Get(),before2.Get(),motionReadback.Get());

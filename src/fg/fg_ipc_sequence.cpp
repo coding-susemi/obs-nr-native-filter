@@ -23,12 +23,12 @@ CopyStep CopySequence::record(const CopyTicket& ticket,Status result){
    x.format==y.format&&x.colorSpace==y.colorSpace&&x.sourceMonitor==y.sourceMonitor&&x.displayCapture==y.displayCapture&&
    x.splitCompare==y.splitCompare&&x.guides==y.guides){
    step.previous=previous_;
-   // Both colour identities must agree on the same NrOwned+Valid analysis pair,
+   // Both colour identities must agree on the same NR analysis pair,
    // and each guide endpoint must be keyed to the matching colour slot: a
    // self-consistent guide pair for other displayed frames is still withheld.
-   const bool currentMv=b.flow.hasSharedMv&&b.flow.owner==FlowOwner::NrOwned&&b.flow.provenance==FlowProvenance::Valid&&
+   const bool currentMv=b.flow.carries_guide()&&
     b.flow.pairCurrTick&&b.flow.pairPrevTick;
-   const bool previousMv=a.flow.hasSharedMv&&a.flow.owner==FlowOwner::NrOwned&&a.flow.provenance==FlowProvenance::Valid&&
+   const bool previousMv=a.flow.carries_guide()&&
     a.flow.pairCurrTick&&a.flow.pairPrevTick;
    const bool keyed=b.key!=a.key&&b.flow.currColor==b.key&&a.flow.currColor==a.key&&
     b.flow.prevColor==a.key;

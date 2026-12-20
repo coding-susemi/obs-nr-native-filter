@@ -506,9 +506,20 @@ void *create(obs_data_t *settings, obs_source_t *source)
             if(!f->deterministicQa) {
                 if(HMODULE gdi=GetModuleHandleW(L"gdi32.dll")) {
                     using SetPrioFn=LONG(NTAPI*)(HANDLE,int);
-                    if(auto setFn=reinterpret_cast<SetPrioFn>(GetProcAddress(gdi,"D3DKMTSetProcessSchedulingPriorityClass"))) {
-                        const LONG st=setFn(GetCurrentProcess(),4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */);
-                        blog(LOG_INFO,"[obs-nr-filter] D3DKMT GPU priority HIGH(4) ntstatus=0x%08lX",static_cast<unsigned long>(st));
+                    using GetPrioFn=LONG(NTAPI*)(HANDLE,int*);
+                    auto setFn=reinterpret_cast<SetPrioFn>(GetProcAddress(gdi,"D3DKMTSetProcessSchedulingPriorityClass"));
+                    auto getFn=reinterpret_cast<GetPrioFn>(GetProcAddress(gdi,"D3DKMTGetProcessSchedulingPriorityClass"));
+                    if(setFn) {
+                        int requested=5 /* D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME */;
+                        LONG st=setFn(GetCurrentProcess(),requested);
+                        if(st!=0) {
+                            requested=4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */;
+                            st=setFn(GetCurrentProcess(),requested);
+                        }
+                        int actual=-1;
+                        if(getFn) (void)getFn(GetCurrentProcess(),&actual);
+                        blog(LOG_INFO,"[obs-nr-filter] D3DKMT GPU priority requested=%d actual=%d ntstatus=0x%08lX",
+                            requested,actual,static_cast<unsigned long>(st));
                     }
                 }
             }

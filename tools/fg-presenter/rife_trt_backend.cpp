@@ -757,7 +757,7 @@ RifeTrtBackend::RifeTrtBackend(Gpu& gpu, const Session& session, const fs::path&
         p_->faulted = true;
         return;
     }
-    const int wantedPrio = (session.prioritySplitMode == 1 || session.prioritySplitMode == 3) ? -1 : 0;
+    const int wantedPrio = (session.prioritySplitMode == 1 || session.prioritySplitMode == 3 || session.prioritySplitMode == 4) ? -1 : 0;
     if (p_->api.cudaStreamCreateWithPriority(&p_->stream, cudaStreamNonBlocking, wantedPrio) != cudaSuccess) {
         error_ = "RIFE cudaStreamCreateWithPriority failed";
         p_->faulted = true;

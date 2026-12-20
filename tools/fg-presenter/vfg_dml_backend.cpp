@@ -1161,7 +1161,7 @@ std::optional<FgPairTicket> VfgDmlBackend::submit_pair(const FgPairDesc& pair, u
         times[i] = t;
         if (pair.plan.count && (!i || std::abs(t - .5f) <= std::abs(times[primary] - .5f) + 1e-7f)) primary = i;
     }
-    const bool mixed = p.config.quality == 3 || (pair.mixedForBudget && count > 1);
+    const bool mixed = p.config.quality == 3 || (pair.mixedForBudget && count >= 1);
     if (mixed && (!p.high || !p.med)) return {};
     const auto index = pair.reservedBank ? pair.reservedBank : try_reserve_bank();
     if (!index || *index >= batch_capacity || !p.banks[*index].reserved) return {};
@@ -1177,7 +1177,7 @@ std::optional<FgPairTicket> VfgDmlBackend::submit_pair(const FgPairDesc& pair, u
     bool highBackboneValid = false, medBackboneValid = false;
     p.stats = {};
     for (uint32_t i = 0; i < count; ++i) {
-        const bool useHigh = mixed ? i == primary : p.config.quality == 2;
+        const bool useHigh = mixed ? (count > 1 && i == primary) : p.config.quality == 2;
         auto& model = useHigh ? *p.high : *p.med;
         auto& valid = useHigh ? highBackboneValid : medBackboneValid;
         if (!valid) {

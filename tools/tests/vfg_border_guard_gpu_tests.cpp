@@ -441,7 +441,7 @@ void test_backend_and_nr_flow_policy(GpuFixture& fx)
 
     require(VfgBorderGuard::supports_backend(Backend::CudaVfg), "CudaVfg supported");
     require(VfgBorderGuard::supports_backend(Backend::Rife), "Rife supported");
-    require(!VfgBorderGuard::supports_backend(Backend::DmlVfg), "DmlVfg must auto-bypass");
+    require(VfgBorderGuard::supports_backend(Backend::DmlVfg), "DmlVfg supported");
     require(!VfgBorderGuard::supports_backend(Backend::XeFg), "XeFg must auto-bypass");
 
     auto dummyTex = fx.make_tex(64, 64, DXGI_FORMAT_R16G16_FLOAT);
@@ -459,14 +459,15 @@ void test_backend_and_nr_flow_policy(GpuFixture& fx)
     ImportedFlow fallback{};
     fallback.owner = FlowOwner::ConsumerFallback;
 
-    require(VfgBorderGuard::decide_flow(Backend::DmlVfg, nrValid, true) == Decision::Bypass, "DmlVfg bypass");
+    require(VfgBorderGuard::decide_flow(Backend::DmlVfg, nrValid, true) == Decision::UseSharedFlow, "DML NR shared");
+    require(VfgBorderGuard::decide_flow(Backend::DmlVfg, nrHeld, false) == Decision::Bypass, "DML NR unavailable");
     require(VfgBorderGuard::decide_flow(Backend::XeFg, nrValid, true) == Decision::Bypass, "XeFg bypass");
     require(VfgBorderGuard::decide_flow(Backend::CudaVfg, nrValid, true) == Decision::UseSharedFlow, "NR shared");
     require(VfgBorderGuard::decide_flow(Backend::CudaVfg, nrHeld, true) == Decision::Bypass, "NR unavailable bypass");
     require(VfgBorderGuard::decide_flow(Backend::Rife, nrHeld, false) == Decision::Bypass, "Rife NR unavailable no FastFlow");
     require(VfgBorderGuard::decide_flow(Backend::CudaVfg, fallback, false) == Decision::UseFastFlow, "fallback FastFlow");
 
-    // Verify DmlVfg and XeFg return false from initialize() and leave guard inactive.
+    // DML resolves into the presenter UAV; XeFG owns its own sink.
     VfgBorderGuard guard;
     VfgBorderGuard::Config cfg{};
     cfg.format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -475,8 +476,8 @@ void test_backend_and_nr_flow_policy(GpuFixture& fx)
     cfg.generatedCount = 2;
     cfg.useOwnFastFlow = true;
     cfg.backend = Backend::DmlVfg;
-    require(!guard.initialize(fx.device.Get(), cfg), "DmlVfg initialize must bypass");
-    require(!guard.active(), "DmlVfg inactive");
+    require(guard.initialize(fx.device.Get(), cfg), "DmlVfg initialize");
+    require(guard.active(), "DmlVfg active");
 
     cfg.backend = Backend::XeFg;
     require(!guard.initialize(fx.device.Get(), cfg), "XeFg initialize must bypass");
@@ -763,7 +764,7 @@ void test_shared_flow_color_mode(GpuFixture& fx, VfgBorderGuard::OutputMode mode
         static_cast<unsigned long long>(metrics.centerByteDiffs));
 }
 
-void test_fast_flow_rife(GpuFixture& fx)
+void test_fast_flow(GpuFixture& fx, VfgBorderGuard::Backend backend, const char* tag)
 {
     constexpr uint32_t W = 256, H = 256;
     constexpr uint32_t rowBytes = W * 4u;
@@ -776,9 +777,9 @@ void test_fast_flow_rife(GpuFixture& fx)
     cfg.height = H;
     cfg.outputMode = VfgBorderGuard::OutputMode::Sdr;
     cfg.generatedCount = 2;
-    cfg.backend = VfgBorderGuard::Backend::Rife;
+    cfg.backend = backend;
     cfg.useOwnFastFlow = true;
-    require(guard.initialize(fx.device.Get(), cfg), "FastFlow Rife init");
+    require(guard.initialize(fx.device.Get(), cfg), "FastFlow init");
     require(guard.uses_own_fast_flow(), "uses_own_fast_flow true");
 
     auto real0 = fx.make_tex(W, H, cfg.format);
@@ -826,8 +827,8 @@ void test_fast_flow_rife(GpuFixture& fx)
     require(metrics.lrOnErr < metrics.lrOffErr * 0.65, "FastFlow left/right border repair error drop insufficient");
     require(metrics.tbOnErr < metrics.tbOffErr * 0.65, "FastFlow top/bottom border repair error drop insufficient");
 
-    fx.assert_zero_debug_errors("fast_flow_rife");
-    std::printf("PASS border-guard fast-flow-rife lrOff=%.4f lrOn=%.4f tbOff=%.4f tbOn=%.4f centerDiffs=%llu\n",
+    fx.assert_zero_debug_errors(tag);
+    std::printf("PASS border-guard fast-flow-%s lrOff=%.4f lrOn=%.4f tbOff=%.4f tbOn=%.4f centerDiffs=%llu\n", tag,
         metrics.lrOffErr, metrics.lrOnErr, metrics.tbOffErr, metrics.tbOnErr,
         static_cast<unsigned long long>(metrics.centerByteDiffs));
 }
@@ -842,7 +843,8 @@ int main()
         test_shared_flow_color_mode(fx, VfgBorderGuard::OutputMode::Sdr, DXGI_FORMAT_R8G8B8A8_UNORM, "sRGB");
         test_shared_flow_color_mode(fx, VfgBorderGuard::OutputMode::ScRgb, DXGI_FORMAT_R16G16B16A16_FLOAT, "scRGB");
         test_shared_flow_color_mode(fx, VfgBorderGuard::OutputMode::Hdr10Pq, DXGI_FORMAT_R10G10B10A2_UNORM, "PQ");
-        test_fast_flow_rife(fx);
+        test_fast_flow(fx, VfgBorderGuard::Backend::Rife, "rife");
+        test_fast_flow(fx, VfgBorderGuard::Backend::DmlVfg, "dml");
         std::printf("ALL vfg_border_guard_gpu_tests PASSED\n");
         return 0;
     } catch (const std::exception& e) {

@@ -6,7 +6,8 @@
     "NativeVfg",
     "VfgDml",
     "XeFg",
-    "RifeTrt"
+    "RifeTrt",
+    "DlssG"
   ],
   "rifePolicy": "1080p-only-when-fp8-nogo",
   "requiredPayload": [
@@ -73,6 +74,7 @@
     "nvvfxvideoframegeneration.dll",
     "nvngx_vsr.dll",
     "nvngx_dlss.dll",
+    "nvngx_dlssg.dll",
     "directml.dll",
     "onnxruntime.dll",
     "onnxruntime_providers_shared.dll"

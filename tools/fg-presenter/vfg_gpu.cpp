@@ -57,7 +57,7 @@ void DescriptorStager::write_uav(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_
     device_->CopyDescriptorsSimple(1, dest, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
-Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapchain)
+Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapchain, bool native_hdr16f)
     : window_(window)
 {
     ComPtr<IDXGIFactory5> factory5;
@@ -180,12 +180,30 @@ Gpu::Gpu(const Session& s, HWND window, uint32_t multiplier, bool create_swapcha
     if (s.gpuShotChange) shotChange_ = std::make_unique<VfgShotChange>(device_.Get());
     if (multiplier <= 1) return;
     auto syntheticDesc = desc_;
-    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) syntheticDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    const bool usePqHdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT && !native_hdr16f;
+    if (usePqHdr) syntheticDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
     syntheticDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (auto& t : syntheticTex)
         check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &syntheticDesc,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)), "synthetic texture");
-    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) hdr_ = std::make_unique<Hdr>(*this);
+    if (usePqHdr) hdr_ = std::make_unique<Hdr>(*this);
+    init_compare();
+}
+
+void Gpu::enable_hdr_pq()
+{
+    if (hdr_ || desc_.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return;
+    const auto heap = gpu_heap();
+    auto syntheticDesc = desc_;
+    syntheticDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    syntheticDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    for (auto& t : syntheticTex) {
+        t.Reset();
+        check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &syntheticDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t)), "synthetic PQ texture");
+    }
+    hdr_ = std::make_unique<Hdr>(*this);
+    compareViews_.Reset();
     init_compare();
 }
 
@@ -606,7 +624,7 @@ ID3D12Resource* Gpu::record_synthetic_display(ID3D12GraphicsCommandList* cmd, co
         const float phase = bank.steps.count ? bank.steps.timesteps.at(frame.subframe) :
             float(frame.subframe + 1) / float(bank.multiplier);
         newer = phase > .5f;
-        if (border_) bank.border.compose(cmd, {0, display, 1, phase});
+        if (border_ready(frame.slotParity)) bank.border.compose(cmd, {0, display, 1, phase});
         if (flicker_) bank.flicker.compose(cmd, {0, display, 1, phase});
         display = protection_->compose(cmd, bank.ticket, {display, phase, newer, frame.hudLock});
     } else if (frame.hudLock) {

@@ -86,7 +86,7 @@ std::optional<FgPairTicket> NativeVfg::submit_pair(const FgPairDesc& pair, unsig
             bool bound[2]{};
             p.modeRuns = {};
             for (uint32_t sub = 1; sub <= subCount; ++sub) {
-                const unsigned i = mixed && sub != primary ? 1u : 0u;
+                const unsigned i = mixed && (subCount == 1 || sub != primary) ? 1u : 0u;
                 auto* effect = p.effects[i];
                 if (!bound[i]) {
                     p.cv_check(p.setImage(effect, "SrcImage0", bank.mapped[0].image), "SetImage SrcImage0");

@@ -4,6 +4,10 @@ void nr_hotfix_properties(const std::string& runtime)
     auto* data=obs_data_create();defaults(data);
     auto* props=controls({"ready","none"});
     auto* quick=obs_properties_get(props,"nr_quick_preset");
+    auto* warp=obs_properties_get(props,"nr_reuse_mode");
+    auto* dedup=obs_properties_get(props,"nr_dedup_reuse");
+    obs_data_set_int(data,"nr_reuse_mode",static_cast<long long>(nr::NrReuseMode::Half));
+    expect(obs_property_modified(warp,data) && !obs_property_enabled(dedup),"warp excludes exact reuse");
     for(int preset=1;preset<=4;++preset) {
         obs_data_set_int(data,"nr_quick_preset",preset);
         expect(obs_property_modified(quick,data),"quick preset callback");
@@ -16,6 +20,7 @@ void nr_hotfix_properties(const std::string& runtime)
             "built-in preset composition and anti-flicker");
         expect(values.perfModel==(preset==1) && values.dedupReuse,
             "only the Veyra recommendation uses Model B; all presets reuse exact duplicates");
+        expect(values.reuse==nr::NrReuseMode::Off && obs_property_enabled(dedup),"preset restores exact reuse");
         expect(values.tuning.intensity==(preset==3?0.85f:1.0f),"built-in preset vendor intensity");
         if(preset==2)expect(values.pass2Tuning && values.pass2Tuning->intensity==1.0f,"combo pass2 intensity");
     }

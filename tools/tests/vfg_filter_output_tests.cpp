@@ -515,7 +515,19 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
         for (const auto choice : choices)
             expect(obs_property_list_item_int(property, index++) == choice, obs_property_name(property));
     };
-    list(backend, {0, 3, 5});
+    list(backend, {0, 3, 5, 6});
+    {
+        auto dlssgSaved = settings();
+        obs_data_set_int(dlssgSaved.get(), "vfg_backend", 6);
+        auto dlssgSrc = source(filterId, dlssgSaved.get());
+        const std::unique_ptr<obs_data_t, decltype(&obs_data_release)> stored(
+            obs_source_get_settings(dlssgSrc.get()), obs_data_release);
+        const auto dlssgProps = properties(dlssgSrc.get());
+        expect(obs_data_get_int(stored.get(), "vfg_backend") == 6 &&
+            obs_property_visible(obs_properties_get(dlssgProps.get(), "vfg_dlssg_dll_path")) &&
+            !obs_property_visible(obs_properties_get(dlssgProps.get(), "vfg_quality_mode")),
+            "DlssG keeps value 6, reveals BYO DLL path, hides NativeVfg quality");
+    }
     list(target, {0, 60, 120, 144, 165, 240});
     auto* dedup = get("vfg_dedup_mode");
     list(dedup, {0, 1, 5, 6});
@@ -655,6 +667,10 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
 
         obs_data_set_int(qpData.get(), "vfg_quick_preset", 1);
         expect(obs_property_modified(qp, qpData.get()), "apply Game60 preset");
+        expect(obs_data_get_bool(qpData.get(), "vfg_border_guard") &&
+            obs_data_get_bool(qpData.get(), "vfg_gpu_shot_change") &&
+            obs_data_get_bool(qpData.get(), "vfg_pacing_repair") &&
+            obs_data_get_int(qpData.get(), "vfg_flow_resolution") == 540, "Game60 restores recommended guards");
         expect(obs_data_get_int(qpData.get(), "vfg_backend") == 0 &&
             obs_data_get_int(qpData.get(), "vfg_multiplier") == 2 &&
             obs_data_get_bool(qpData.get(), "vfg_perf_optimized") &&
@@ -684,6 +700,7 @@ void properties_contract(const fs::path& data, const fs::path& scratch, const fs
 
         obs_data_set_int(qpData.get(), "vfg_quick_preset", 2);
         expect(obs_property_modified(qp, qpData.get()), "apply Console30 preset");
+        expect(obs_data_get_bool(qpData.get(), "vfg_border_guard"), "Console30 restores edge repair");
         expect(obs_data_get_int(qpData.get(), "vfg_backend") == 0 &&
             obs_data_get_int(qpData.get(), "vfg_multiplier") == 3 &&
             obs_data_get_int(qpData.get(), "vfg_dedup_mode") == 5 &&

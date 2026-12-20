@@ -116,6 +116,8 @@ struct NativeVfg::Impl {
     CUresult (__stdcall* cuCtxPushCurrent)(CUcontext){};
     CUresult (__stdcall* cuCtxPopCurrent)(CUcontext*){};
     CUresult (__stdcall* cuStreamCreate)(CUstream*, unsigned int){};
+    CUresult (__stdcall* cuStreamCreateWithPriority)(CUstream*, unsigned int, int){};
+    CUresult (__stdcall* cuCtxGetStreamPriorityRange)(int*, int*){};
     CUresult (__stdcall* cuStreamDestroy)(CUstream){};
     CUresult (__stdcall* cuSignalExternalSemaphoresAsync)(const CUexternalSemaphore*,
         const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS*, unsigned, CUstream){};
@@ -208,7 +210,7 @@ struct NativeVfg::Impl {
     }
 
     Impl(Gpu& owner, uint32_t limit, Quality quality)
-        : gpu(owner), layout{quality, limit > 2}, ceiling(limit), activeMultiplier{limit, limit} {}
+        : gpu(owner), layout{quality, limit >= 2}, ceiling(limit), activeMultiplier{limit, limit} {}
 
     void cu_check(CUresult r, const char* op) const
     {

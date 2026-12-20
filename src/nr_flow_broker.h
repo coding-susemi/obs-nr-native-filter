@@ -14,7 +14,7 @@ namespace nr {
 // on the v3 wire, so the FG bridge forwards them without remapping.
 enum class FlowOwnerPolicy : uint32_t { Unavailable = 0, NrOwned = 1, ConsumerFallback = 2 };
 // Whether this displayed frame's vectors are the exact analysed pair. Values match
-// nr::fg::ipc::FlowProvenance. Only NrOwned + Valid is motion a consumer may use.
+// nr::fg::ipc::FlowProvenance. A repeated colour may independently own a fresh FG pair.
 enum class FlowProvenance : uint32_t {
     Unknown = 0, Valid = 1, DedupReused = 2, HeldPrevious = 3, Reset = 4, Discontinuity = 5
 };
@@ -129,6 +129,11 @@ public:
     // Display provenance, written by the graphics owner for the displayed tick.
     std::optional<FramePairKey> pair_for_job(uint64_t generation, uint64_t displayTick,
         uint64_t submissionSerial) const;
+    struct DisplayContext {
+        uint64_t generation;
+        bool enabled, heldPrevious, dedupReused;
+    };
+    void record_selection(const Selection&, DisplayContext);
     void record_display(uint64_t generation, uint64_t displayTick, const DisplayedFlow&);
     std::optional<DisplayedFlow> displayed(uint64_t generation, uint64_t displayTick) const;
 

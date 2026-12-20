@@ -438,6 +438,7 @@ int main()
         sample.hasSharedMv=true;
         counts.observe(sample);
         expect(counts.eligible==0 && counts.hits==0 && counts.reused==2,"reused ticks are not motion trials");
+        expect(counts.reusedShared==1 && counts.reusedResets==0,"repeat guides tracked outside eligible hit rate");
         sample.provenance=ipc::FlowProvenance::Valid;
         counts.observe(sample);
         sample.hasSharedMv=false;

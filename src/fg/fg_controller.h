@@ -32,6 +32,7 @@ struct LaunchOptions {
     uint32_t cudaGraphEnabled = 0;
     uint32_t prioritySplitMode = 0;
     std::wstring dmlRuntimeDir;
+    std::wstring dlssgDllPath;
     uint32_t vfgPerfOptimized = 1;
     uint32_t vfgFlowResolution = default_vfg_flow_resolution;
     uint32_t fgSmooth = 0;
@@ -59,8 +60,10 @@ struct LiveSettings {
     // XeFG telemetry copied from the session; 0 = no sample yet.
     uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
     LONG xefgRefusalCode{};
+    uint32_t dlssgState{}, dlssgMaxMultiplier{};
     wchar_t xessRuntimeDir[520]{};
     wchar_t dmlRuntimeDir[260]{};
+    wchar_t dlssgDllPath[520]{};
 };
 enum class RelaunchState { Idle, InFlight, Ready, Failed };
 class Controller final {
@@ -115,6 +118,8 @@ public:
     LiveSettings live_settings() const noexcept;
     static std::wstring find_runtime_dir();
     static std::wstring find_dml_runtime_dir();
+    static std::wstring find_dlssg_dll_path(std::wstring_view customPath = {});
+    static bool validate_dlssg_dll(std::wstring_view path, std::string& reason) noexcept;
     static bool has_cuda_runtime_dlls(const std::wstring& dir) noexcept;
     static bool has_dml_runtime_dlls(const std::wstring& dir) noexcept;
     static uint32_t primary_adapter_vendor_id() noexcept;

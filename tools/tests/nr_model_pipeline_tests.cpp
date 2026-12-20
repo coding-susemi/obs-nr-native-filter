@@ -85,11 +85,13 @@ struct Pipeline {
     uint64_t tick=100,seq=0;
     std::vector<std::shared_ptr<model::Job>> jobs;
     Pipeline(const model::Config& config,const fs::path& assets,bool reuse,bool stabilize=false,
-        uint32_t workScale=100,bool perfModel=false,UINT width=w,UINT height=h)
+        uint32_t workScale=100,bool perfModel=false,UINT width=w,UINT height=h,int motionModeOverride=-1)
         :instance(next_instance()),bufferW(width),bufferH(height),patternPixels(static_cast<size_t>(width)*height),
          desc{{bufferW,bufferH},{0,0,bufferW,bufferH},PixelFormat::Bgra8,ColorSpace::Rec709Srgb,AlphaMode::Opaque,80},
          settings{{1},true,config.runtime.canonicalPath.generic_string(),{1},core_default_tuning(),1,workScale,{},
-            stabilize?StabilizeSettings{0.25f,0.10f,0.02f,0}:StabilizeSettings{},perfModel,reuse},
+            stabilize?StabilizeSettings{0.25f,0.10f,0.02f,motionModeOverride>=0?static_cast<uint32_t>(motionModeOverride):0u}
+                     :StabilizeSettings{0.0f,0.0f,0.02f,motionModeOverride>=0?static_cast<uint32_t>(motionModeOverride):1u},
+            perfModel,reuse},
          output(instance,config,shader(assets/"nr_interop_vertex.cso"),shader(assets/"nr_interop_pixel.cso"),shader(assets/"nr_obs_analysis.cso")) {
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&graphics));
@@ -462,6 +464,7 @@ double percentile(std::vector<double> values,double q) {
 struct PerfCase {
     uint32_t scale=100;
     bool stabilize=false,modelB=true,enforce=false,loaded=false;
+    uint32_t motionMode=1;
 };
 // Real 1440p NR+Model B lane with an explicit duplicate burst. The gate drives one
 // complete frame per interval (work latency only); the loaded audit keeps one job
@@ -482,7 +485,7 @@ void perf_lane(const model::Config& c,const fs::path& assets,const PerfCase& kas
     UINT width=2560,UINT height=1440) {
     constexpr int frames=48,trials=3;
     constexpr int duplicateFirst=20,duplicateLast=23;
-    Pipeline p(c,assets,true,kase.stabilize,kase.scale,kase.modelB,width,height);
+    Pipeline p(c,assets,true,kase.stabilize,kase.scale,kase.modelB,width,height,static_cast<int>(kase.motionMode));
     prime(p);
     // One discarded full-length trial so clocks, driver caches and the slab pool are
     // steady before the three measured trials; the plan gates the median of those 3.
@@ -559,12 +562,12 @@ void perf_lane(const model::Config& c,const fs::path& assets,const PerfCase& kas
         r.ofaBoot=stageN?ofaBoot/stageN:-1.0;r.ofaRefine=stageN?ofaRefine/stageN:-1.0;
         r.guides=stageN?guidesMs/stageN:-1.0;r.ngx=stageN?ngxMs/stageN:-1.0;
         r.colorPrep=stageN?prepMs/stageN:-1.0;r.stab=stageN?stabMs/stageN:-1.0;
-        std::printf("NR_PERF_TRIAL {\"source\":\"%ux%u\",\"scale\":%u,\"stabilize\":%s,\"model\":\"%s\",\"trial\":%d,"
+        std::printf("NR_PERF_TRIAL {\"source\":\"%ux%u\",\"scale\":%u,\"stabilize\":%s,\"motionMode\":%u,\"model\":\"%s\",\"trial\":%d,"
             "\"admitP50Ms\":%.3f,\"admitP95Ms\":%.3f,\"admitP99Ms\":%.3f,\"admitMaxMs\":%.3f,"
             "\"workerP95Ms\":%.3f,\"queueP95Ms\":%.3f,\"settleP95Ms\":%.3f,\"dedupSamples\":%zu,\"dedupP95Ms\":%.3f,\"dedupMaxMs\":%.3f,"
             "\"deadlineMiss\":%zu,\"code0xe002\":%zu,\"evaluated\":%zu,\"reused\":%zu,"
             "\"eligible\":%zu,\"published\":%zu,\"applied\":%.4f}\n",
-            width,height,kase.scale,kase.stabilize?"true":"false",kase.modelB?"B":"A",trial,
+            width,height,kase.scale,kase.stabilize?"true":"false",kase.motionMode,kase.modelB?"B":"A",trial,
             r.p50,r.p95,r.p99,r.max,r.workerP95,r.queueP95,r.settleP95,r.samples,r.dedupP95,r.dedupMax,
             r.misses,r.code2,r.evaluated,r.reused,r.eligible,r.published,r.applied);
         measured.clear();selections.clear();p.jobs.clear();
@@ -582,7 +585,7 @@ void perf_lane(const model::Config& c,const fs::path& assets,const PerfCase& kas
         minEval=std::min(minEval,t.evaluated);maxReuse=std::max(maxReuse,t.reused);
         minSamples=std::min(minSamples,t.samples);maxCode2=std::max(maxCode2,t.code2);
     }
-    std::printf("NR_PERF_LANE {\"source\":\"%ux%u\",\"scale\":%u,\"stabilize\":%s,\"model\":\"%s\",\"runtime\":\"%s\","
+    std::printf("NR_PERF_LANE {\"source\":\"%ux%u\",\"scale\":%u,\"stabilize\":%s,\"motionMode\":%u,\"model\":\"%s\",\"runtime\":\"%s\","
         "\"trials\":%d,\"frames\":%d,\"considered\":%zu,\"moving\":%d,"
         "\"admitP50Ms\":%.3f,\"admitP95Ms\":%.3f,\"admitP99Ms\":%.3f,"
         "\"workerP95Ms\":%.3f,\"queueP95Ms\":%.3f,"
@@ -592,7 +595,7 @@ void perf_lane(const model::Config& c,const fs::path& assets,const PerfCase& kas
         "\"evaluated\":%zu,\"reused\":%zu,\"applied\":%.4f,\"gpuMeanMs\":%.3f,"
         "\"ofaBootstrapMs\":%.3f,\"ofaRefineMs\":%.3f,\"guidesShaderMs\":%.3f,\"ngxPassMs\":%.3f,"
         "\"colorPrepMs\":%.3f,\"stabilizeMs\":%.3f}\n",
-        width,height,kase.scale,kase.stabilize?"true":"false",kase.modelB?"B":"A",runtime,trials,frames,
+        width,height,kase.scale,kase.stabilize?"true":"false",kase.motionMode,kase.modelB?"B":"A",runtime,trials,frames,
         results[0].considered,moving,p50,p95,p99,worker,med([](const PerfTrial& t){return t.queueP95;}),
         results[0].p95,results[1].p95,results[2].p95,
         results[0].misses,results[1].misses,results[2].misses,
@@ -675,15 +678,24 @@ int main(int argc,char** argv) try {
         return 0;
     }
     const bool mode1080pPerf=mode=="--1080p-perf";
-    if(mode1080pPerf) {
+    const bool mode1080pPerfAb=mode=="--1080p-perf-ab";
+    if(mode1080pPerf || mode1080pPerfAb) {
         // Direct 1080p-source NR lane: the same 3-trial median perf lane as --1440p,
         // with both the OBS video frame and the NR source at 1920x1080. SR then
         // upscales to 1440p in the display arms; this row measures NR admission itself.
         Host host(videoW,videoH,60);
         const auto c=config(host,assets,frame60Ns);
         if(!runtime::supports_model_b(c.runtime.sha256)) throw std::runtime_error("installed NR runtime cannot select Model B");
+        if(mode1080pPerfAb) {
+            for(const uint32_t mm:{0u,1u}) {
+                perf_lane(c,assets,PerfCase{100u,false,true,true,false,mm},videoW,videoH);
+                perf_lane(c,assets,PerfCase{100u,true,true,false,false,mm},videoW,videoH);
+            }
+            std::puts("PASS nr_model_pipeline 1080p perf A/B (motionMode 0 vs 1)");
+            return 0;
+        }
         for(const auto scale:{100u,75u})
-            perf_lane(c,assets,PerfCase{scale,false,true,true,false},videoW,videoH);
+            perf_lane(c,assets,PerfCase{scale,false,true,true,false,1u},videoW,videoH);
         std::puts("PASS nr_model_pipeline 1080p perf lane");
         return 0;
     }

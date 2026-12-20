@@ -240,6 +240,67 @@ void scRgb(Device& d)
     require(d.transfer(s.lock.input(ticket,1)) == hdr && s.display(ticket,0.5f) == hdr,"scRGB clipped");
     s.release(ticket);
 }
+void hudProtectCenterCrosshair(Device& d)
+{
+    // HudProtect fast-lock: crisp center reticle (including 1px center dot) locks within 3 frames
+    // over a moving background (vs 7-12 frames previously) and immediately releases when gone.
+    Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,{true,false,false});
+    const Image generated(w*h,gray(96));
+    d.transfer(s.g.get(),generated);
+    const UINT cx = w / 2, cy = h / 2;
+    auto makeFrame = [&](UINT bg, bool showReticle) {
+        Image frame(w*h,gray(bg));
+        if (showReticle) frame[cy*w+cx] = gray(255); // isolated 1px center reticle dot
+        return frame;
+    };
+    d.transfer(s.a.get(),makeFrame(30,true));
+    for (UINT i = 0; i <= 2; ++i) {
+        const UINT bg = (i % 2) ? 30u : 110u;
+        d.transfer(s.b.get(),makeFrame(bg,true));
+        const auto ticket = s.prepare(i % 2, i == 0);
+        if (i == 2) {
+            // By frame 2 after reset (3rd pair), center reticle is locked: inpainted in fgInput & preserved on compose.
+            const auto fgIn = d.transfer(s.lock.input(ticket,1));
+            const auto out = s.display(ticket,0.5f);
+            require(fgIn[cy*w+cx] != gray(255),"HudProtect center reticle not inpainted out of FG input");
+            require(out[cy*w+cx] == gray(255),"HudProtect center reticle not preserved on generated frame");
+            require(out[20*w+20] == gray(96),"HudProtect touched moving background outside reticle");
+        }
+        s.release(ticket);
+        std::swap(s.a,s.b);
+    }
+    // Disappear on next frame: must release immediately with zero ghosting.
+    d.transfer(s.b.get(),makeFrame(110,false));
+    const auto gone = s.prepare(1,false);
+    require(s.display(gone,0.5f)[cy*w+cx] == gray(96),"HudProtect reticle ghosted after disappearing");
+    s.release(gone);
+}
+void dynamicHudToggle(Device& d)
+{
+    // Verify dynamicHud=false skips dynamic rail locking, while hud=false + dynamicHud=true still locks dynamic rails.
+    // Use a 20px-tall rail (y=80..100, center y=90) so static enclosed-interior dilation does not touch y=90.
+    const Image generated(w*h,gray(90));
+    auto runRail = [&](VfgHudLock::Options opts) {
+        Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,opts);
+        d.transfer(s.g.get(),generated);
+        UINT outMid = 0;
+        for (UINT i = 0; i <= 13; ++i) {
+            const auto bg = i % 2 ? 72u : 32u;
+            Image frame(w*h,gray(bg));
+            for (UINT x = 40; x < 120; ++x)
+                for (UINT y = 80; y <= 100; ++y)
+                    frame[y*w+x] = gray(y == 80 || y == 100 || (i == 13 && y == 90) ? 255 : 20);
+            d.transfer(s.b.get(),frame);
+            const auto ticket = s.prepare(i % 2);
+            if (i == 13) outMid = s.display(ticket,0.75f)[90*w+70];
+            s.release(ticket);
+            std::swap(s.a,s.b);
+        }
+        return outMid;
+    };
+    require(runRail({true,false,false}) == gray(90),"dynamicHud=false still overwrote dynamic rail");
+    require(runRail({false,false,true}) == gray(255),"hud=false + dynamicHud=true failed to protect dynamic rail");
+}
 }
 int main()
 {
@@ -250,8 +311,10 @@ int main()
         subtitles(d);
         promotion(d);
         scRgb(d);
+        hudProtectCenterCrosshair(d);
+        dynamicHudToggle(d);
         d.verify();
-        std::puts("PASS debugErrors=0 HUD/bar residual=0 multi-line ghost=0 snap=.5001 PQ overmask=0 promotePrev isolated scRGB exact");
+        std::puts("PASS debugErrors=0 HUD/bar residual=0 multi-line ghost=0 snap=.5001 PQ overmask=0 promotePrev isolated scRGB exact hudProtectCenter=fast dynamicHudToggle=ok");
     } catch (const std::exception& e) {
         std::fprintf(stderr,"FAIL: %s\n",e.what());
         return 1;

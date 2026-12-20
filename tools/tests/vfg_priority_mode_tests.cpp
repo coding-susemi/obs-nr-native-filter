@@ -89,8 +89,30 @@ int main(int argc, char** argv)
                 mode, rb.d3dkmtActual, rb.d3dkmtState, rb.d3dQueueActual, rb.d3dState,
                 rb.cudaStreamActual, rb.cudaState);
         }
+        // Veyra Realtime mode (4): requests D3DKMT REALTIME(5) with fallback 4->3,
+        // D3D12 HIGH queue, and CUDA high-priority stream (-1), plus OverloadGuard demote 5->4.
+        {
+            Session realtimeSession{};
+            realtimeSession.prioritySplitMode = 4;
+            expect(d3d_queue_priority_for_mode(4u, true) == D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+                "mode 4 D3D12 queue HIGH required");
+            expect(cuda_stream_priority_for_mode(4u) == -1, "mode 4 CUDA stream -1 required");
+            auto rb = set_gpu_process_priority_mode(4u, true, stdout);
+            expect(rb.d3dkmtRequested == 5, "mode 4 D3DKMT requested == 5");
+            expect(rb.d3dkmtActual >= 3 || std::string_view(rb.d3dkmtState) == "PRIORITY_UNSUPPORTED",
+                "mode 4 D3DKMT actual >= 3 or unsupported");
+            if (rb.d3dkmtActual == 5) {
+                const auto demoted = set_d3dkmt_process_priority(4, stdout);
+                expect(demoted.status == 0 && demoted.actual == 4, "OverloadGuard demote 5->4 failed");
+                const auto restored = set_d3dkmt_process_priority(5, stdout);
+                expect(restored.status == 0 && restored.actual == 5, "OverloadGuard restore 4->5 failed");
+            }
+            (void)set_d3dkmt_process_priority(2, nullptr);
+            std::printf("mode=4 d3dkmt_req=%d d3dkmt_actual=%d(%s)\n",
+                rb.d3dkmtRequested, rb.d3dkmtActual, rb.d3dkmtState);
+        }
         if (cudart) FreeLibrary(cudart);
-        std::printf("PASS vfg_priority_mode 0..3 expectation matrix verified\n");
+        std::printf("PASS vfg_priority_mode 0..4 expectation matrix + realtime demote verified\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

@@ -5,6 +5,7 @@
 # added here through the four split modules and the single fan-out helper below.
 include("${CMAKE_CURRENT_LIST_DIR}/VeyraPacing.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/VeyraDml.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/VeyraDlssg.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/VeyraGuards.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/VeyraNrSr.cmake")
 
@@ -27,6 +28,7 @@ set(VEYRA_PORT_TARGETS
   xefg_mv_scale_oracle_tests
   cuda_graph_runner_tests
   vfg_priority_mode_tests
+  vfg_dlssg_backend_tests
   model_subscription_tests)
 
 function(veyra_port_fanout)

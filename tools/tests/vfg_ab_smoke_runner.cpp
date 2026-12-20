@@ -706,8 +706,12 @@ bool parse_u32_token(const wchar_t* text, uint32_t& out)
 
 bool valid_cell(const SessionCell& cell, std::string& why)
 {
-    static_assert(session_version == 5 || session_version == 6 || session_version == 7, "session ABI version");
-    if (cell.abi != L"v5" && cell.abi != L"v6" && cell.abi != L"v7") { why = "session ABI"; return false; }
+    static_assert(session_version == 5 || session_version == 6 || session_version == 7 || session_version == 8,
+        "session ABI version");
+    if (cell.abi != L"v5" && cell.abi != L"v6" && cell.abi != L"v7" && cell.abi != L"v8") {
+        why = "session ABI";
+        return false;
+    }
     const std::wstring expectedAbi = L"v" + std::to_wstring(session_version);
     if (cell.abi != expectedAbi) {
         why = "runner binary and --session-abi disagree";
@@ -1021,21 +1025,23 @@ bool session_abi_selftest()
     }
     expect(cells == 36, "36 evaluated cells");
     std::string why;
-    for (const wchar_t* legacy : {L"v5", L"v6"}) {
+    for (const wchar_t* legacy : {L"v5", L"v6", L"v7"}) {
         if (abi != legacy) {
             SessionCell badAbi{legacy, L"native", 35, 1080, 144, 64};
             expect(!valid_cell(badAbi, why), "legacy ABI is rejected");
         }
     }
     Session s{};
-    expect(s.sessionVersion == 7 && validate_session_header(s), "v7 session header valid");
+    expect(s.sessionVersion == 8 && validate_session_header(s), "v8 session header valid");
+    s.sessionVersion = 7;
+    expect(!validate_session_header(s), "v7 session header rejected");
     s.sessionVersion = 6;
     expect(!validate_session_header(s), "v6 session header rejected");
     s.sessionVersion = 5;
     expect(!validate_session_header(s), "v5 session header rejected");
-    s.sessionVersion = 7;
+    s.sessionVersion = 8;
     s.reservedProviderTail[0] = 1;
-    expect(!validate_session_header(s), "corrupt v7 reservedProviderTail rejected");
+    expect(!validate_session_header(s), "corrupt v8 reservedProviderTail rejected");
     s.reservedProviderTail[0] = 0;
     SessionCell bad{abi, L"native", 60, 1080, 144, 64};
     expect(!valid_cell(bad, why), "fps 60 rejected");

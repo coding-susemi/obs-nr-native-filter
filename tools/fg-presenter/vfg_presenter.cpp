@@ -18,6 +18,8 @@
 #ifdef OBS_NR_HAS_RIFE_TRT
 #include "rife_trt_backend.h"
 #endif
+#include "fg_dlssg_admission.h"
+#include "vfg_dlssg_backend.h"
 #include "vfg_adaptive_fg.h"
 #include "vfg_cadence.h"
 #include "vfg_generation_scope.h"
@@ -324,7 +326,7 @@ struct HalfRate {
                 inversePair = inverted ? std::optional{serial} : std::nullopt;
             }
             if (!same) lastNew = serial;
-            // Trusted repeats carry no usable NR flow even on the old pass slot.
+            // A trusted repeat is not a new picture, even when it carries motion.
             return second || nrDedupReused;
         }
         if (!same) lastNew = serial;
@@ -368,14 +370,19 @@ void frames(Feed& f)
     check(adapter->GetDesc1(&adapterDesc), "offered adapter description");
     const auto vendor = adapterDesc.VendorId;
     const bool sdr = sdr_rgba8(f.view);
+    const bool wantDlssg = f.view.backend == Backend::DlssG && mult > 1 && VfgDlssgBackend::supports_vendor(vendor);
+    const bool dlssgAdmitted = wantDlssg && f.view.dlssgDllPath[0] != L'\0' &&
+        dlssg::validate_dlssg_dll(f.view.dlssgDllPath).accepted;
+    const bool nativeHdr16f = dlssgAdmitted && f.view.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
     bool preferDml = false;
 #ifdef OBS_NR_HAS_VFG_DML
     VfgDmlBackend::configure_dred(vendor);
     preferDml = VfgDmlBackend::supports_vendor(vendor) && (hdr_dml_candidate(f.view) ||
-        (sdr && f.view.backend == Backend::NativeVfg && (vendor == amd_vendor_id || f.view.vfgPerfOptimized) &&
+        (sdr && (f.view.backend == Backend::NativeVfg || f.view.backend == Backend::DlssG) &&
+            (vendor == amd_vendor_id || f.view.vfgPerfOptimized) &&
             is_amd_supported_quality(decode_quality(f.view.quality)) && f.view.dmlRuntimeDir[0]));
 #endif
-    if (!sdr && !preferDml) {
+    if (!sdr && !preferDml && !dlssgAdmitted) {
         mult = 1;
         fprintf(f.log, "event=local_typed_fallback_1x format=%u\n", f.view.shapeFormat);
     }
@@ -411,7 +418,7 @@ void frames(Feed& f)
     // resources are released. Keep NVAPI initialized through their teardown.
     std::optional<ReflexContext> reflexOwner;
     const auto ceiling = mult > 1 ? std::max(mult, pair_ceiling(f.view)) : 1u;
-    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, ceiling, !xeFgOwnsPresent);
+    auto gpuOwner = std::make_unique<Gpu>(f.view, f.window, ceiling, !xeFgOwnsPresent, nativeHdr16f);
     Gpu& gpu = *gpuOwner;
     auto blitOwner = std::make_unique<PresentBlit>(gpu);
     auto& blit = *blitOwner;
@@ -426,7 +433,8 @@ void frames(Feed& f)
                 static_cast<unsigned>(descriptor.Scaling), descriptor.BufferCount, descriptor.Flags);
         }
     }
-    const bool useReflex = f.view.backend == Backend::NativeVfg || f.view.backend == Backend::RifeTrt;
+    const bool useReflex = f.view.backend == Backend::NativeVfg || f.view.backend == Backend::RifeTrt ||
+        f.view.backend == Backend::DlssG;
     auto& reflex = reflexOwner.emplace(useReflex ? gpu.d3d_device() : nullptr,
         useReflex ? gpu.drawQueue.Get() : nullptr, f.log);
     struct ReflexDetach {
@@ -518,7 +526,7 @@ void frames(Feed& f)
                 const std::filesystem::path root(f.view.dmlRuntimeDir);
                 const VfgDmlBackend::Config config{root, find_dml_model(root),
                     f.view.width, f.view.height, gpu.input.front()->GetDesc().Format, f.view.quality,
-                    f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult > 2};
+                    f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult >= 2};
                 std::string reason;
                 backend = VfgDmlBackend::try_create(gpu.drawQueue.Get(), config, nullptr, reason);
                 if (!backend) fprintf(f.log, "event=dml_unavailable reason=%s\n", reason.c_str());
@@ -571,6 +579,73 @@ void frames(Feed& f)
             break;
         }
 #endif
+        case Backend::DlssG: {
+            std::string dlssgReason;
+            if (VfgDlssgBackend::supports_vendor(vendor) && f.view.dlssgDllPath[0] != L'\0') {
+                const VfgDlssgBackend::Config cfg{gpu.d3d_device(), gpu.drawQueue.Get(), &gpu, f.log,
+                    {f.view.width, f.view.height}, gpu.input.front()->GetDesc().Format, f.view.generation,
+                    guide_interval_ns(f.view.transportIntervalNs), f.view.dlssgDllPath};
+                if (auto dlssg = VfgDlssgBackend::try_create(cfg, dlssgReason)) {
+                    const auto cap = dlssg->multiplier_limit();
+                    if (mult > cap) {
+                        fprintf(f.log, "event=dlssg_multiplier_clamped requested=%u max=%u\n", mult, cap);
+                        mult = cap;
+                    }
+                    InterlockedExchange(&f.view.dlssgState, static_cast<LONG>(DlssgState::Active));
+                    InterlockedExchange(&f.view.dlssgMaxMultiplier, static_cast<LONG>(cap));
+                    fprintf(f.log, "event=dlssg_initialized max_multiplier=%u active_multiplier=%u format=%u\n",
+                        cap, mult, static_cast<unsigned>(cfg.format));
+                    backend = std::move(dlssg);
+                    vfg = backend.get();
+                }
+            } else {
+                dlssgReason = !VfgDlssgBackend::supports_vendor(vendor) ? "non_nvidia_adapter" : "dll_path_empty";
+            }
+            if (!backend) {
+                fprintf(f.log, "event=dlssg_unavailable_fallback reason=%s\n", dlssgReason.c_str());
+                if (nativeHdr16f && preferDml) gpu.enable_hdr_pq();
+                DlssgState fbState = DlssgState::Fallback1x;
+#ifdef OBS_NR_HAS_VFG_DML
+                if (preferDml && f.view.dmlRuntimeDir[0]) {
+                    const std::filesystem::path root(f.view.dmlRuntimeDir);
+                    const VfgDmlBackend::Config config{root, find_dml_model(root),
+                        f.view.width, f.view.height, gpu.input.front()->GetDesc().Format, f.view.quality,
+                        f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult >= 2};
+                    std::string dmlReason;
+                    backend = VfgDmlBackend::try_create(gpu.drawQueue.Get(), config, nullptr, dmlReason);
+                    if (backend) fbState = DlssgState::FallbackDml;
+                    else fprintf(f.log, "event=dlssg_fallback_dml_unavailable reason=%s\n", dmlReason.c_str());
+                    f.beat();
+                }
+#endif
+                if (!backend && sdr && vendor == 0x10de &&
+                    std::filesystem::is_regular_file(std::filesystem::path(f.runtime) / L"NVVideoEffects.dll")) {
+                    backend = std::make_unique<NativeVfg>(f.runtime, gpu, f.view, f.view.gpuShotChange != 0, [&f] { f.beat(); });
+                    fbState = DlssgState::FallbackCuda;
+                }
+#ifdef OBS_NR_HAS_VFG_DML
+                if (!backend && f.view.dmlRuntimeDir[0] && VfgDmlBackend::supports_vendor(vendor) &&
+                    is_amd_supported_quality(decode_quality(f.view.quality))) {
+                    if (nativeHdr16f) gpu.enable_hdr_pq();
+                    const std::filesystem::path root(f.view.dmlRuntimeDir);
+                    const VfgDmlBackend::Config config{root, find_dml_model(root),
+                        f.view.width, f.view.height, gpu.input.front()->GetDesc().Format, f.view.quality,
+                        f.view.vfgFlowResolution ? f.view.vfgFlowResolution : default_vfg_flow_resolution, mult >= 2};
+                    std::string dmlReason;
+                    backend = VfgDmlBackend::try_create(gpu.drawQueue.Get(), config, nullptr, dmlReason);
+                    if (backend) fbState = DlssgState::FallbackDml;
+                    f.beat();
+                }
+#endif
+                if (!backend) {
+                    mult = 1;
+                    fprintf(f.log, "event=dlssg_fallback_1x hdr=%d vendor=%x\n", !sdr, vendor);
+                }
+                InterlockedExchange(&f.view.dlssgState, static_cast<LONG>(fbState));
+                vfg = backend.get();
+            }
+            break;
+        }
         }
     }
     // A 4x pair's three subframes share one 60 Hz period, leaving ~4.2 ms per
@@ -667,7 +742,11 @@ void frames(Feed& f)
     GpuOverloadGuard overload;
     FullTierBackoff backoff(int64_t{f.view.vfgBackoffMaxSec} * 10'000'000);
     auto* native = dynamic_cast<NativeVfg*>(vfg);
-    if (vfg && !vfg->owns_presentation()) gpu.configure_guards(f.view, preferDml && !native);
+    bool activeDml = false;
+#ifdef OBS_NR_HAS_VFG_DML
+    activeDml = dynamic_cast<VfgDmlBackend*>(vfg) != nullptr;
+#endif
+    if (vfg && !vfg->owns_presentation()) gpu.configure_guards(f.view, activeDml);
     if (native) trace(f, "event=cuda_slice_guard low_100ns=%lld high_100ns=%lld\n",
         CudaSliceGuard::lo100ns, CudaSliceGuard::hi100ns);
     const auto delayReady = fixture_ms(f.view, L"OBS_NR_TEST_DELAY_READY_MS");
@@ -709,6 +788,7 @@ void frames(Feed& f)
     uint64_t dedupSamples = 0, repeats = 0, decimated = 0;
     struct FrameSummary {
         uint64_t originals{}, repeats{}, decimated{}, subOk{}, subLate{}, subBusy{}, dropOrigLate{}, dropFlow{}, resets{}, tailEnqueues{};
+        uint64_t borderPresented{};
     } summary;
     const bool summarizeFrames = vfg && !vfg->owns_presentation();
     uint64_t summaryStart = clock_ns();
@@ -832,7 +912,8 @@ void frames(Feed& f)
         const auto& b = next.current->frame;
         ImportedFlow flow{};
         flow.owner = b.flow.owner;
-        flow.provenance = b.flow.provenance;
+        // Route the verified guide independently of the colour cadence hint.
+        flow.provenance = b.flow.carries_guide() ? ipc::FlowProvenance::Valid : b.flow.provenance;
         flow.shotCut = b.flow.shotCut;
         flow.reset = b.flow.reset;
         if (motion) {
@@ -977,8 +1058,11 @@ void frames(Feed& f)
         if (now < due) { wake = std::min(wake, due); return false; }
         if (native) {
             const auto hold = CudaSliceGuard::holdUntil(native->cuda_run_start_100ns(), to_100ns(now));
+            const auto holdLimit = generated
+                ? std::min(p.plan.target(p.nextSub + 1), p.plan.synthetic_cutoff(p.nextSub) + p.extraNs)
+                : p.deadlineNs;
             if (hold && (!decision || hold + DisplayLockedPacing::kUnpreparedFlip100ns <= decision->latest) &&
-                from_100ns(hold) < (generated ? p.plan.target(p.nextSub + 1) : p.deadlineNs)) {
+                from_100ns(hold) + 500'000 < holdLimit) {
                 trace(f, "event=cuda_slice_hold b=%llu hold_until=%lld\n", b.serial, hold);
                 wake = std::min(wake, from_100ns(hold));
                 return false;
@@ -1046,6 +1130,7 @@ void frames(Feed& f)
                 }
                 if (id) {
                     ++summary.subOk;
+                    if (gpu.border_ready(ticket.slotParity)) ++summary.borderPresented;
                     reportFlip(*id);
                     if (now >= usual) record(f, "expiry_salvage", b, &a, *id, p.telemetry);
                 } else ++summary.subBusy;
@@ -1166,8 +1251,8 @@ void frames(Feed& f)
         const auto status = consumer.copy_status(incoming->copy);
         if (status == ipc::Status::Pending) return false;
         if (status != ipc::Status::Ok) check(E_FAIL, "IPC copy completion");
-        const bool nrDedupReused = imported[index].owner == ipc::FlowOwner::NrOwned &&
-            imported[index].provenance == ipc::FlowProvenance::DedupReused;
+        const bool nrDedupReused = b.flow.owner == ipc::FlowOwner::NrOwned &&
+            b.flow.provenance == ipc::FlowProvenance::DedupReused;
         const bool rawValidFlow = flow_routing(imported[index]) == FlowRouting::Shared;
         const auto tick = b.obsTick ? b.obsTick : b.timestampNs;
         const auto interval = f.view.transportIntervalNs ? f.view.transportIntervalNs :
@@ -1379,7 +1464,7 @@ void frames(Feed& f)
             if (contentFps > 0 && !halfRate.first)
                 period = static_cast<uint64_t>(std::clamp(1e9 / contentFps, 7'500'000.0, 50'000'000.0) + 0.5);
         }
-        const bool localVfg = interpolate && f.view.backend == Backend::NativeVfg;
+        const bool localVfg = interpolate && (native != nullptr || activeDml);
         const auto gap = anchor && b.timestampNs > anchor->frame.timestampNs ? b.timestampNs - anchor->frame.timestampNs : 0;
         const bool stretched = captureTiming && continuous && transport60 && mode == DedupMode::Adaptive60To30 &&
             !same && !flowCut && gap > period_30hz * 5 / 4 && gap <= period_30hz * 7 / 4;
@@ -1465,9 +1550,16 @@ void frames(Feed& f)
                 const auto grid = scanout.refreshGrid();
                 const auto changed = overload.update({at, nominal, budget.limited(), -1, continuous,
                     scanoutP95, grid.period100ns / 10000.0});
-                if (changed) trace(f, "event=gpu_overload engaged=%d\n", overload.engaged());
+                if (changed) {
+                    if (prioReadback.d3dkmtActual >= 5) {
+                        const auto dyn = set_d3dkmt_process_priority(changed > 0 ? 4 : 5, f.log);
+                        trace(f, "event=gpu_overload engaged=%d d3dkmt_actual=%d\n", overload.engaged(), dyn.actual);
+                    } else {
+                        trace(f, "event=gpu_overload engaged=%d\n", overload.engaged());
+                    }
+                }
                 stepDown = overload.engaged() || backoff.cooling(at) ||
-                    !budget.admit({at, to_100ns(plan.target(activeMult - 1)), 0, presentCost}) ||
+                    !budget.admit({at, to_100ns(plan.synthetic_cutoff(activeMult - 1)), 0, presentCost}) ||
                     !budget.sustainableForInterval({at, to_100ns(period), presentCost});
                 if (stepDown) {
                     budget.noteStepDown(at);
@@ -1486,7 +1578,7 @@ void frames(Feed& f)
                 {}, overlap};
             pair.plan = steps;
             pair.cutSlot = shotParity;
-            const PairLayout layout{decode_quality(f.view.quality), mult > 2};
+            const PairLayout layout{decode_quality(f.view.quality), mult >= 2};
             pair.mixedForBudget = stepDown && layout.mixed_for_budget(activeMult);
             if (f.trace.enabled) {
                 pair.onEnqueued = [&f, b, a, telemetry, native](uint64_t workNs, uint64_t endNs) {
@@ -1497,7 +1589,12 @@ void frames(Feed& f)
                     }
                 };
             }
-            const bool skipPair = pairLate || (stepDown && !pair.mixedForBudget);
+            // Under budget pressure, skip pairs only when a lighter tier exists (High mixes with
+            // Medium). Medium is the lightest tier both backends admit (Veyra's Performance
+            // Edition DirectML graph), so dropping the whole pair there would turn overload into
+            // zero generated frames instead of slightly late ones.
+            const bool floorQuality = layout.quality == Quality::Medium;
+            const bool skipPair = pairLate || (stepDown && !pair.mixedForBudget && !floorQuality);
             if (!skipPair && continuous) pair.reservedBank = vfg->try_reserve_bank();
             const bool staged = pair.reservedBank && gpu.prepare_pair(pair,
                 {anchor->index, index, hudReset, telemetry.hudLock, resetHistory});
@@ -1591,10 +1688,11 @@ void frames(Feed& f)
         }
         if (summarizeFrames && now - summaryStart >= 5000 * ms) {
             fprintf(f.log, "event=vfg_frame_summary window_ms=%llu backend=%s originals=%llu repeats=%llu decimated=%llu "
-                "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f tail_enqueues=%llu\n",
+                "sub_ok=%llu sub_late=%llu sub_busy=%llu drop_orig_late=%llu drop_flow=%llu resets=%llu content_fps=%.3f tail_enqueues=%llu "
+                "border_guard=%u border_presented=%llu\n",
                 (now - summaryStart) / ms, vfg->name(), summary.originals, summary.repeats, summary.decimated,
                 summary.subOk, summary.subLate, summary.subBusy, summary.dropOrigLate, summary.dropFlow, summary.resets, contentFps,
-                summary.tailEnqueues);
+                summary.tailEnqueues, f.view.borderGuard, summary.borderPresented);
             summary = {};
             summaryStart = now;
         }

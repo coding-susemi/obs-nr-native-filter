@@ -475,6 +475,16 @@ void test_live_timing_half_rate_and_flash_suppression()
         expect(decims == 0 && origs > 130 && reps > 130,
             "Adaptive60To30 with NR DedupReused must not decimate unique 30fps frames on phase slips");
 
+        adapt.reset();
+        adaptDedup.reset();
+        origs = reps = decims = 0;
+        for (uint64_t i = 0; i < 120; ++i) {
+            const bool repeated = i % 5 != 0 && i % 5 != 2;
+            stepTick(i + 1, repeated, repeated);
+        }
+        expect(origs == 48 && reps == 72 && decims == 0,
+            "24fps 2-3 pulldown must keep all unique frames including subtitle changes");
+
         // Unbroken 60fps must cleanly lock 2:1 after confirmation run (kAdaptiveUniqueRun=4).
         adapt.reset();
         adaptDedup.reset();

@@ -48,22 +48,27 @@ void VfgHudLock::compose(Command cmd, unsigned generated, unsigned held)
         {&generated_.at(generated), &inputs_.at(held), &state_, &state_}, {&scratch_}});
 }
 
-VfgHudLock::VfgHudLock(ID3D12Device* device, D3D12_RESOURCE_DESC desc, Options options) : ctx_(device, desc)
+VfgHudLock::VfgHudLock(ID3D12Device* device, D3D12_RESOURCE_DESC desc, Options options) : ctx_(device, desc),
+    dynamicHud_(options.dynamicHud)
 {
     if (options.subtitles) subtitles_ = std::make_unique<VfgSubtitleHold>(ctx_);
-    if (!options.hud) return;
+    if (!options.hud && !options.dynamicHud) return;
     update_ = ctx_.pipeline({HudLockUpdate, sizeof HudLockUpdate});
     compose_ = ctx_.pipeline({HudLockCompose, sizeof HudLockCompose});
-    mask_ = ctx_.pipeline({HudLockMask, sizeof HudLockMask});
-    inpaint_ = ctx_.pipeline({HudLockInpaint, sizeof HudLockInpaint});
-    dynamic_ = ctx_.pipeline({HudLockDynamic, sizeof HudLockDynamic});
-    fill_ = ctx_.pipeline({HudLockFill, sizeof HudLockFill});
     state_ = ctx_.make(ctx_.size, counts);
-    history_ = ctx_.make(ctx_.size, maskFormat);
-    core_ = ctx_.make(ctx_.size, maskFormat);
-    cell_ = std::clamp((ctx_.size.h + 269) / 270, 2u, 8u);
-    cells_ = groups(ctx_.size, cell_);
-    rails_ = ctx_.make(cells_, maskFormat);
+    if (options.hud) {
+        mask_ = ctx_.pipeline({HudLockMask, sizeof HudLockMask});
+        inpaint_ = ctx_.pipeline({HudLockInpaint, sizeof HudLockInpaint});
+        history_ = ctx_.make(ctx_.size, maskFormat);
+        core_ = ctx_.make(ctx_.size, maskFormat);
+    }
+    if (options.dynamicHud) {
+        dynamic_ = ctx_.pipeline({HudLockDynamic, sizeof HudLockDynamic});
+        fill_ = ctx_.pipeline({HudLockFill, sizeof HudLockFill});
+        cell_ = std::clamp((ctx_.size.h + 269) / 270, 2u, 8u);
+        cells_ = groups(ctx_.size, cell_);
+        rails_ = ctx_.make(cells_, maskFormat);
+    }
 }
 
 void VfgHudLock::validate(ID3D12Resource* image) const
@@ -93,6 +98,8 @@ VfgHudLock::Ticket VfgHudLock::prepare(Command cmd, Admission a)
         for (auto& fg : p.fgInput) fg = ctx_.make(ctx_.size, ctx_.format);
         if (mask_) {
             for (auto& m : p.hudMask) m = ctx_.make(ctx_.size, maskFormat);
+        }
+        if (dynamicHud_) {
             p.hudDynamic = ctx_.make(cells_, maskFormat);
         }
         if (subtitles_) subtitles_->allocate(p);
@@ -102,13 +109,13 @@ VfgHudLock::Ticket VfgHudLock::prepare(Command cmd, Admission a)
     Context::copy(cmd, p.raw[1].get(), a.newer);
     for (unsigned i : {0u,1u}) Context::copy(cmd, p.fgInput[i].get(), p.raw[i].get());
     const bool resetHistory = a.reset || !serial_;
-    if (mask_ && a.hud) protect(cmd, p, resetHistory || a.hudReset);
+    if ((mask_ && a.hud) || dynamicHud_) protect(cmd, p, resetHistory || a.hudReset, mask_ && a.hud);
     if (subtitles_) subtitles_->prepare(cmd, p, resetHistory);
     p.serial = ++serial_;
     return {a.bank, p.serial};
 }
 
-void VfgHudLock::protect(Command cmd, Pair& p, bool reset)
+void VfgHudLock::protect(Command cmd, Pair& p, bool reset, bool runStatic)
 {
     const auto [w,h] = ctx_.size;
     const auto grid = groups(ctx_.size);
@@ -116,17 +123,21 @@ void VfgHudLock::protect(Command cmd, Pair& p, bool reset)
     auto& a = p.raw[0];
     auto& b = p.raw[1];
     ctx_.run(cmd, {update_, grid, {w,h,reset,mode}, {&b,&a}, {&state_}});
-    ctx_.run(cmd, {mask_, grid, {w,h,0,mode,reset,1}, {&state_,&history_}, {&core_}});
-    ctx_.run(cmd, {mask_, grid, {w,h,1,mode,reset,1}, {&state_,&core_}, {&p.hudMask[1]}});
-    Context::copy(cmd, p.hudMask[0].get(), reset ? p.hudMask[1].get() : history_.get());
-    Context::copy(cmd, history_.get(), p.hudMask[1].get());
-    if (!reset)
-        for (unsigned i : {0u,1u})
-            ctx_.run(cmd, {inpaint_, grid, {w,h,h >= 1800 ? 40u : 20u},
-                {&p.raw[i],&p.hudMask[i]}, {&p.fgInput[i]}});
-    const auto [x,y] = cells_;
-    ctx_.run(cmd, {dynamic_, groups(cells_,8), {w,h,reset,mode,cell_,x,y}, {&b,&state_,&a}, {&rails_}});
-    ctx_.run(cmd, {fill_, groups(cells_,8), {x,y,reset}, {&rails_}, {&p.hudDynamic}});
+    if (runStatic) {
+        ctx_.run(cmd, {mask_, grid, {w,h,0,mode,reset,1}, {&state_,&history_}, {&core_}});
+        ctx_.run(cmd, {mask_, grid, {w,h,1,mode,reset,1}, {&state_,&core_}, {&p.hudMask[1]}});
+        Context::copy(cmd, p.hudMask[0].get(), reset ? p.hudMask[1].get() : history_.get());
+        Context::copy(cmd, history_.get(), p.hudMask[1].get());
+        if (!reset)
+            for (unsigned i : {0u,1u})
+                ctx_.run(cmd, {inpaint_, grid, {w,h,h >= 1800 ? 40u : 20u},
+                    {&p.raw[i],&p.hudMask[i]}, {&p.fgInput[i]}});
+    }
+    if (dynamicHud_) {
+        const auto [x,y] = cells_;
+        ctx_.run(cmd, {dynamic_, groups(cells_,8), {w,h,reset,mode,cell_,x,y}, {&b,&state_,&a}, {&rails_}});
+        ctx_.run(cmd, {fill_, groups(cells_,8), {x,y,reset}, {&rails_}, {&p.hudDynamic}});
+    }
 }
 
 const Pair& VfgHudLock::active(Ticket ticket) const
@@ -149,10 +160,16 @@ ID3D12Resource* VfgHudLock::compose(Command cmd, Ticket ticket, Generated frame)
     validate(frame.texture);
     Context::copy(cmd, p.output.get(), frame.texture);
     const auto [w,h] = ctx_.size;
-    if (mask_ && frame.hud)
-        ctx_.run(cmd, {compose_, groups(ctx_.size), {w,h,ctx_.mode,1,cell_,frame.newerHud,5,std::bit_cast<UINT>(frame.phase)},
-            {&p.raw[0],&p.raw[1],&p.hudMask[0],&p.hudMask[1],&p.fgInput[0],&p.fgInput[1],&p.hudDynamic},
+    const bool runStatic = mask_ && frame.hud;
+    if (runStatic || dynamicHud_) {
+        const auto* m0 = runStatic ? &p.hudMask[0] : &p.hudDynamic;
+        const auto* m1 = runStatic ? &p.hudMask[1] : &p.hudDynamic;
+        const auto* dyn = dynamicHud_ ? &p.hudDynamic : &p.hudMask[0];
+        ctx_.run(cmd, {compose_, groups(ctx_.size),
+            {w,h,ctx_.mode,runStatic ? 1u : 0u,dynamicHud_ ? cell_ : 0u,frame.newerHud,5,std::bit_cast<UINT>(frame.phase)},
+            {&p.raw[0],&p.raw[1],m0,m1,&p.fgInput[0],&p.fgInput[1],dyn},
             {&p.output}});
+    }
     if (subtitles_) subtitles_->compose(cmd, p, frame.phase);
     return p.output.get();
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "fg_controller.h"
+#include "fg_dlssg_admission.h"
 #include "fg_dml_model.h"
 #include <wrl/client.h>
 #include <algorithm>
@@ -74,23 +75,17 @@ constexpr bool backend_uses_native_vfg(Backend backend) noexcept
 }
 constexpr bool backend_supports_auto_fallback(Backend backend) noexcept
 {
-    return backend == Backend::XeFg || backend == Backend::RifeTrt;
+    return backend == Backend::XeFg || backend == Backend::RifeTrt || backend == Backend::DlssG;
 }
-// Preview multiplier ceiling per backend. max_multiplier stays the local limit;
-// only the opt-in XeFG session may ask its provider for five generated frames
-// (6x), and only when the measured count (not this clamp) allows it.
 constexpr uint32_t backend_multiplier_limit(Backend backend) noexcept
 {
     return backend == Backend::XeFg ? 6u : max_multiplier;
 }
-// xefg_swapchain_result_t::XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT. src/fg
-// does not include the vendored SDK; the value is fixed by the published ABI.
 constexpr LONG xefg_invalid_argument = -4;
-// A degraded 1x session must not carry the failed XeGF runtime selection into
-// the recovery child: multiplier 1 is accepted with that field cleared.
 void clear_backend_fields(LaunchOptions& options) noexcept
 {
     if (options.backend == Backend::XeFg) options.xessRuntimeDir.clear();
+    if (options.backend == Backend::DlssG) options.dlssgDllPath.clear();
 }
 std::wstring env_path(const wchar_t* key)
 {
@@ -566,6 +561,18 @@ std::wstring Controller::find_dml_runtime_dir()
     return {};
 }
 
+std::wstring Controller::find_dlssg_dll_path(std::wstring_view customPath)
+{
+    return dlssg::find_dlssg_dll_path(customPath);
+}
+
+bool Controller::validate_dlssg_dll(std::wstring_view path, std::string& reason) noexcept
+{
+    const auto res = dlssg::validate_dlssg_dll(path);
+    reason = res.reason;
+    return res.accepted;
+}
+
 Controller::Controller(const LaunchOptions& options) : Controller(options, false) {}
 
 Controller::Controller(const LaunchOptions& options, bool fallback) : options_(options)
@@ -606,24 +613,30 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
     header.prioritySplitMode = options.prioritySplitMode;
     require(options.xessRuntimeDir.size() < ARRAYSIZE(header.xessRuntimeDir), "VFG runtime path too long");
     std::copy(options.xessRuntimeDir.begin(), options.xessRuntimeDir.end(), header.xessRuntimeDir);
+    const bool wantsDlssg = options.backend == Backend::DlssG;
+    const std::wstring dlssgPath = wantsDlssg
+        ? (!options.dlssgDllPath.empty() ? options.dlssgDllPath : find_dlssg_dll_path())
+        : std::wstring{};
+    require(dlssgPath.size() < ARRAYSIZE(header.dlssgDllPath), "VFG DLSS-G DLL path too long");
+    std::copy(dlssgPath.begin(), dlssgPath.end(), header.dlssgDllPath);
     const std::wstring dmlDir = !options.dmlRuntimeDir.empty()
         ? options.dmlRuntimeDir
-        : (backend_uses_native_vfg(options.backend) ? find_dml_runtime_dir() : std::wstring{});
+        : ((backend_uses_native_vfg(options.backend) || wantsDlssg) ? find_dml_runtime_dir() : std::wstring{});
     require(dmlDir.size() < ARRAYSIZE(header.dmlRuntimeDir), "VFG DML runtime path too long");
     std::copy(dmlDir.begin(), dmlDir.end(), header.dmlRuntimeDir);
     options_.vfgPerfOptimized = header.vfgPerfOptimized;
     options_.dmlRuntimeDir = dmlDir;
-    // Stamp the requested multiplier before admission so a 1x recovery header is
-    // validated under its real mode rather than the zero-initialised default.
+    options_.dlssgDllPath = dlssgPath;
     header.multiplier = requestedMult;
     require(validate_session_header(header), "VFG invalid session header");
     const auto exe = resolve_presenter_exe();
     const auto log = detail::resolve_log_path();
     const auto exeDir = fs::path(exe).parent_path().wstring();
     const bool nativeFg = backend_uses_native_vfg(options.backend) && requestedMult > 1;
-    const auto cudaDir = (nativeFg && !isAmd) ? find_runtime_dir() : std::wstring{};
-    const bool dmlUsable = nativeFg && !dmlDir.empty() && has_dml_vfg_dlls(dmlDir) &&
-        (isAmd || (header.vfgPerfOptimized != 0 && is_amd_supported_quality(options.quality)));
+    const bool dlssgFg = wantsDlssg && requestedMult > 1;
+    const auto cudaDir = ((nativeFg || dlssgFg) && !isAmd) ? find_runtime_dir() : std::wstring{};
+    const bool dmlUsable = (nativeFg || dlssgFg) && !dmlDir.empty() && has_dml_vfg_dlls(dmlDir) &&
+        (isAmd || ((header.vfgPerfOptimized != 0 || dlssgFg) && is_amd_supported_quality(options.quality)));
     std::wstring runtime = exeDir;
     uint32_t mult = requestedMult;
     if (nativeFg) {
@@ -635,10 +648,11 @@ Controller::Controller(const LaunchOptions& options, bool fallback) : options_(o
         } else if (dmlUsable) {
             runtime = dmlDir;
         } else {
-            // No FG runtime DLLs exist: allow controller launch with exeDir for
-            // 1x HDR/AMD passthrough instead of failing startup.
             mult = 1u;
         }
+    } else if (dlssgFg) {
+        if (!cudaDir.empty()) runtime = cudaDir;
+        else if (dmlUsable) runtime = dmlDir;
     }
     options_.multiplier = mult;
     header.multiplier = mult;
@@ -982,8 +996,11 @@ LiveSettings Controller::live_settings() const noexcept
         result.xefgRequestMultiplier =
             static_cast<uint32_t>(InterlockedCompareExchange(&view->xefgRequestMultiplier, 0, 0));
         result.xefgRefusalCode = InterlockedCompareExchange(&view->xefgRefusalCode, 0, 0);
+        result.dlssgState = static_cast<uint32_t>(InterlockedCompareExchange(&view->dlssgState, 0, 0));
+        result.dlssgMaxMultiplier = static_cast<uint32_t>(InterlockedCompareExchange(&view->dlssgMaxMultiplier, 0, 0));
         std::copy_n(std::begin(view->xessRuntimeDir), ARRAYSIZE(result.xessRuntimeDir), result.xessRuntimeDir);
         std::copy_n(std::begin(view->dmlRuntimeDir), ARRAYSIZE(result.dmlRuntimeDir), result.dmlRuntimeDir);
+        std::copy_n(std::begin(view->dlssgDllPath), ARRAYSIZE(result.dlssgDllPath), result.dlssgDllPath);
     } else {
         result.multiplier = options_.multiplier;
         result.quality = static_cast<uint32_t>(options_.quality);
@@ -1003,6 +1020,7 @@ LiveSettings Controller::live_settings() const noexcept
             ? std::clamp<uint32_t>(options_.multiplier, 1u, backend_multiplier_limit(options_.backend)) : 0u;
         std::copy(options_.xessRuntimeDir.begin(), options_.xessRuntimeDir.end(), result.xessRuntimeDir);
         std::copy(options_.dmlRuntimeDir.begin(), options_.dmlRuntimeDir.end(), result.dmlRuntimeDir);
+        std::copy(options_.dlssgDllPath.begin(), options_.dlssgDllPath.end(), result.dlssgDllPath);
     }
     return result;
 }
@@ -1040,7 +1058,7 @@ bool Controller::offer(const ipc::Offer& offer, const ipc::Shape& shape, LUID ad
     view->shapeColorSpace = static_cast<uint32_t>(shape.colorSpace);
     view->splitCompare = shape.splitCompare ? 1u : 0u;
     view->quality = static_cast<uint32_t>(options_.quality);
-    view->multiplier = sdr_rgba8(*view) || hdr_dml_candidate(*view)
+    view->multiplier = sdr_rgba8(*view) || hdr_dml_candidate(*view) || hdr_dlssg_candidate(*view)
         ? std::clamp<uint32_t>(options_.multiplier, 1, backend_multiplier_limit(options_.backend)) : 1u;
     view->adapter = adapter;
     InterlockedExchange(&view->fpsOverlay, static_cast<LONG>(std::min<uint32_t>(options_.fpsOverlay, 2)));

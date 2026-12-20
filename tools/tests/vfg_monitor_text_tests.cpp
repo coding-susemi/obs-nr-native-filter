@@ -120,6 +120,12 @@ int main(int argc, char** argv)
     if (xefgNonXefg.multiplier_limit != 4 || xefgNonXefg.effective_multiplier != 4 ||
         xefgNonXefg.xefg_toggles_visible || xefgNonXefg.proven_multiplier != 4)
         return fail("XeFG switches must not change another backend");
+    const auto dlssg = policy(Selection{backend_dlssg, 4, false, true, false, false});
+    if (!dlssg.dlssg_options_visible || dlssg.quality_visible || !dlssg.low_latency_visible ||
+        !dlssg.hud_lock_enabled || !dlssg.split_compare_enabled || dlssg.xess_runtime_visible ||
+        std::string_view(backend_key(backend_dlssg)) != "VFG.Backend.DlssG" ||
+        std::string_view(dlssg.multiplier_hint_key) != "VFG.Hint.MultiplierDlssg")
+        return fail("DLSS-G policy must expose BYO path, keep HUD/Reflex/split, and hide NativeVfg quality");
     const auto proven4 = policy(Selection{backend_xefg, 4, true, true, true, true, Telemetry{4, 4, 4, 0}});
     if (proven4.multiplier_limit != 6 || proven4.proven_multiplier != 4 || proven4.effective_multiplier != 4)
         return fail("a 4x run leaves 6x offered but unproven");

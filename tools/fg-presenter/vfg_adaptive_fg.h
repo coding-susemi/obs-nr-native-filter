@@ -11,15 +11,14 @@
 #include <windows.h>
 
 namespace nr::fg::vfg {
-enum class AdaptiveBackend : uint8_t { NativeVfg = 0, XeFg = 3 };
+enum class AdaptiveBackend : uint8_t { NativeVfg = 0, XeFg = 3, DlssG = 6 };
 
 [[nodiscard]] constexpr bool selectable_multiplier(AdaptiveBackend backend, uint32_t multiplier) noexcept
 {
     switch (backend) {
     case AdaptiveBackend::NativeVfg:
+    case AdaptiveBackend::DlssG:
         return multiplier >= 2 && multiplier <= 4;
-    // This selector models stock XeFG; the presenter uses its measured
-    // provider count directly when extended pacing is enabled.
     case AdaptiveBackend::XeFg:
         return multiplier == 2;
     }

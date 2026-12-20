@@ -112,10 +112,10 @@ struct Labels {
     const char* holdStrength="Static stabilizer strength (0.1-1)";
     const char* holdTolerance="Static change tolerance (0.005-0.10)";
     const char* motionMode="NR motion tracking mode";
-    const char* motionRefined="Refined optical flow (Veyra NvofDensify)";
-    const char* motionBilinear="Standard optical flow (bilinear) [Recommended]";
+    const char* motionRefined="Veyra block vectors (NvofDensify)";
+    const char* motionBilinear="Veyra refined optical flow (Refine+Fill+Subpixel) [Recommended]";
     const char* motionZero="Zero motion (disable motion warp)";
-    const char* hintMotion="Cost-gated 3x3 refined optical flow stops 4x4 block wobble around moving edges and static UI.";
+    const char* hintMotion="Recommended runs the Veyra 2.2.5 chain: FlowRefine 3x3 luma matching, FlowFill hole repair, FlowSubpixel Lucas-Kanade and static HUD/subtitle motion protection. Block vectors is the fast cost-checked densify path.";
     const char* fpsOverlay="Pre/Post FPS overlay";
     const char* fpsOverlayOff="Off (clean output)";
     const char* fpsOverlayTopLeft="Top-Left";

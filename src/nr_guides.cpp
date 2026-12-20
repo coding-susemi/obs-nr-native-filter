@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "nr_guides.h"
+#include "nr_motion_median.h"
+#include "nr_nvof_densify.h"
+#include "nr_flow_refine.h"
+#include "nr_flow_fill.h"
+#include "nr_flow_subpixel.h"
+#include "nr_flow_adapt.h"
+#include "nr_hud_detect.h"
+#include "nr_hud_compose.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -88,6 +98,24 @@ NV_OF_EXECUTE_INPUT_PARAMS_D3D12 flow_execute_input(NvOFGPUBufferHandle c,NvOFGP
 }
 namespace {
 using Microsoft::WRL::ComPtr;
+// Veyra 2.2.5 guide-chain tuning constants (parity kernels in nr_guides_veyra.hlsl).
+constexpr uint32_t kNvofCostThreshold=128u;   // NvofDensify: cost >= threshold -> zero flow/conf
+constexpr float kRefinePenalty=0.010f;        // FlowRefine: neighbour/median candidate penalty (mean luma SAD units)
+constexpr float kFillCostMax=0.050f;          // FlowFill: cost above this is a hole repaired from neighbours
+constexpr float kFillRadiusScale=1.0f;        // FlowFill: radius cost = radius * radiusScale (pixels)
+constexpr uint32_t kSubpixelIterations=2u;    // FlowSubpixel: LK iterations
+constexpr float kSubpixelMaxDelta=0.75f;      // FlowSubpixel: per-axis clamp around the input flow
+constexpr float kSubpixelMinEigen=1.0e-4f;    // FlowSubpixel: minimum structure-tensor eigenvalue
+constexpr float kHudStaticMax=0.012f;         // HudProtect: zero-motion luma tolerance
+constexpr float kHudRefuteMargin=0.025f;      // HudProtect: motion-compensated error must exceed zero-motion by this
+inline uint32_t float_bits(float v) { uint32_t u=0; std::memcpy(&u,&v,4); return u; }
+// Shader-visible descriptor table slots (each table is contiguous: 5 SRVs / 3 UAVs).
+constexpr UINT kSrvMain=0,kUavMain=5,kSrvGlobal=8,kUavPredictor=13,kSrvRaw=16,kUavRaw=21,
+    kSrvMedian=24,kUavMedian=29,
+    kSrvDensify=32,kUavDensify=37,kSrvRefine=40,kUavRefine=45,kSrvFill=48,kUavFill=53,
+    kSrvSubpixel=56,kUavSubpixel=61,kSrvHudDetRef=64,kUavHudDet=69,kSrvHudCmpRef=72,kUavHudCmpRef=77,
+    kSrvHudDetDen=80,kUavHudDetDen=85,kSrvHudCmpDen=88,kUavHudCmpDen=93;
+constexpr UINT kGuideHeapDescriptors=96;
 void checked(HRESULT h,const char* message) { if(FAILED(h)) throw std::runtime_error(message); }
 void of_checked(NV_OF_STATUS s,const char* message) {
     if(s!=NV_OF_SUCCESS) throw std::runtime_error(std::string(message)+" status="+std::to_string(static_cast<unsigned>(s)));
@@ -193,10 +221,12 @@ struct D3D12Guides::Impl {
     ComPtr<ID3D12CommandAllocator> allocator,predictorAllocator,inputAllocator;
     ComPtr<ID3D12GraphicsCommandList> list,predictorList,inputList;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12PipelineState> pipeline,medianPipeline;
+    ComPtr<ID3D12PipelineState> densifyPipeline,refinePipeline,fillPipeline,subpixelPipeline,adaptPipeline,hudDetectPipeline,hudComposePipeline;
     ComPtr<ID3D12DescriptorHeap> heap;
-    ComPtr<ID3D12Resource> hardware,cost,motion,depth,current,previous,bootstrap,bootstrapCost,global,hints;
+    ComPtr<ID3D12Resource> hardware,cost,motionRaw,motion,depth,current,previous,bootstrap,bootstrapCost,global,hints;
     ComPtr<ID3D12Resource> bootstrapCurrent,bootstrapPrevious;
+    ComPtr<ID3D12Resource> flowDense,confDense,flowState,flowFilled,flowRefined,hudMask;
     std::array<NvOFGPUBufferHandle,10> registered{};
     NvOFHandle session=nullptr,refinement=nullptr;
     const Extent size;
@@ -286,8 +316,15 @@ struct D3D12Guides::Impl {
         hints=texture(device.Get(),{(size.width+hintGrid-1)/hintGrid,(size.height+hintGrid-1)/hintGrid},DXGI_FORMAT_R16G16_SINT,true);
         bootstrapCurrent=texture(device.Get(),size,DXGI_FORMAT_B8G8R8A8_UNORM,false);
         bootstrapPrevious=texture(device.Get(),size,DXGI_FORMAT_B8G8R8A8_UNORM,false);
+        motionRaw=texture(device.Get(),size,DXGI_FORMAT_R16G16_FLOAT,true);
         motion=texture(device.Get(),size,DXGI_FORMAT_R16G16_FLOAT,true);
         depth=texture(device.Get(),size,DXGI_FORMAT_R32_FLOAT,true);
+        flowDense=texture(device.Get(),size,DXGI_FORMAT_R32G32_FLOAT,true);
+        confDense=texture(device.Get(),size,DXGI_FORMAT_R32_FLOAT,true);
+        flowState=texture(device.Get(),size,DXGI_FORMAT_R32G32B32A32_FLOAT,true);
+        flowFilled=texture(device.Get(),size,DXGI_FORMAT_R32G32_FLOAT,true);
+        flowRefined=texture(device.Get(),size,DXGI_FORMAT_R32G32_FLOAT,true);
+        hudMask=texture(device.Get(),size,DXGI_FORMAT_R32_FLOAT,true);
         checked(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&ofFence)),"OFA private fence");
         checked(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&workerFence)),"guide worker fence");
         checked(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)),"guide allocator");
@@ -312,38 +349,103 @@ struct D3D12Guides::Impl {
 };
 void D3D12Guides::Impl::create_pipeline(std::span<const std::byte> shader) {
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
-    ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors=4;
+    ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors=5;
     ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[1].NumDescriptors=3;
     D3D12_ROOT_PARAMETER parameters[3]{};
     parameters[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants.Num32BitValues=8;
+    parameters[0].Constants.Num32BitValues=32;
     for(UINT i=0;i<2;++i) {
         parameters[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[i+1].DescriptorTable.NumDescriptorRanges=1;
         parameters[i+1].DescriptorTable.pDescriptorRanges=&ranges[i];
     }
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD=D3D12_FLOAT32_MAX; sampler.MaxAnisotropy=1;
+    sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
     D3D12_ROOT_SIGNATURE_DESC signature{}; signature.NumParameters=3; signature.pParameters=parameters;
+    signature.NumStaticSamplers=1; signature.pStaticSamplers=&sampler;
     ComPtr<ID3DBlob> blob,error;
     checked(D3D12SerializeRootSignature(&signature,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&error),"guide root serialize");
     checked(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)),"guide root");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{}; pso.pRootSignature=root.Get(); pso.CS={shader.data(),shader.size()};
-    checked(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&pipeline)),"guide PSO");
+    const auto makePso=[&](const void* code,size_t bytes,ComPtr<ID3D12PipelineState>& out,const char* what) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{}; d.pRootSignature=root.Get(); d.CS={code,bytes};
+        checked(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&out)),what);
+    };
+    makePso(shader.data(),shader.size(),pipeline,"guide PSO");
+    makePso(nr_motion_median_shader,sizeof nr_motion_median_shader,medianPipeline,"guide median PSO");
+    makePso(nr_nvof_densify_shader,sizeof nr_nvof_densify_shader,densifyPipeline,"guide densify PSO");
+    makePso(nr_flow_refine_shader,sizeof nr_flow_refine_shader,refinePipeline,"guide refine PSO");
+    makePso(nr_flow_fill_shader,sizeof nr_flow_fill_shader,fillPipeline,"guide fill PSO");
+    makePso(nr_flow_subpixel_shader,sizeof nr_flow_subpixel_shader,subpixelPipeline,"guide subpixel PSO");
+    makePso(nr_flow_adapt_shader,sizeof nr_flow_adapt_shader,adaptPipeline,"guide adapt PSO");
+    makePso(nr_hud_detect_shader,sizeof nr_hud_detect_shader,hudDetectPipeline,"guide hud detect PSO");
+    makePso(nr_hud_compose_shader,sizeof nr_hud_compose_shader,hudComposePipeline,"guide hud compose PSO");
     D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors=8; hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.NumDescriptors=kGuideHeapDescriptors; hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     checked(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)),"guide descriptor heap");
     const auto stride=device->GetDescriptorHandleIncrementSize(hd.Type);
-    auto cpu=heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{}; srv.Format=DXGI_FORMAT_R16G16_SINT;
-    srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels=1; device->CreateShaderResourceView(hardware.Get(),&srv,cpu);
-    cpu.ptr+=stride; srv.Format=costFormat; device->CreateShaderResourceView(cost.Get(),&srv,cpu);
-    cpu.ptr+=stride; srv.Format=DXGI_FORMAT_B8G8R8A8_UNORM; device->CreateShaderResourceView(bootstrapCurrent.Get(),&srv,cpu);
-    cpu.ptr+=stride; srv.Format=DXGI_FORMAT_B8G8R8A8_UNORM; device->CreateShaderResourceView(bootstrapPrevious.Get(),&srv,cpu);
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{}; uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
-    cpu.ptr+=stride; uav.Format=DXGI_FORMAT_R16G16_FLOAT; device->CreateUnorderedAccessView(motion.Get(),nullptr,&uav,cpu);
-    cpu.ptr+=stride; uav.Format=DXGI_FORMAT_R32_FLOAT; device->CreateUnorderedAccessView(depth.Get(),nullptr,&uav,cpu);
-    cpu.ptr+=stride; uav.Format=DXGI_FORMAT_R16G16_SINT; device->CreateUnorderedAccessView(hints.Get(),nullptr,&uav,cpu);
-    cpu.ptr+=stride; srv.Format=DXGI_FORMAT_R16G16_SINT; device->CreateShaderResourceView(global.Get(),&srv,cpu);
+    const auto cpuAt=[&](UINT slot) {
+        auto h=heap->GetCPUDescriptorHandleForHeapStart(); h.ptr+=static_cast<UINT64>(slot)*stride; return h;
+    };
+    const auto srvAt=[&](UINT slot,ID3D12Resource* res,DXGI_FORMAT format) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC s{}; s.Format=format; s.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; s.Texture2D.MipLevels=1;
+        device->CreateShaderResourceView(res,&s,cpuAt(slot));
+    };
+    const auto uavAt=[&](UINT slot,ID3D12Resource* res,DXGI_FORMAT format) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{}; u.Format=format; u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(res,nullptr,&u,cpuAt(slot));
+    };
+    constexpr DXGI_FORMAT kSint=DXGI_FORMAT_R16G16_SINT,kBgra=DXGI_FORMAT_B8G8R8A8_UNORM,
+        kF16=DXGI_FORMAT_R16G16_FLOAT,kF32=DXGI_FORMAT_R32_FLOAT,
+        kF32x2=DXGI_FORMAT_R32G32_FLOAT,kF32x4=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    // Legacy main / predictor / median tables (first four SRVs are the main entry's t0..t3).
+    srvAt(kSrvMain+0,hardware.Get(),kSint); srvAt(kSrvMain+1,cost.Get(),costFormat);
+    srvAt(kSrvMain+2,bootstrapCurrent.Get(),kBgra); srvAt(kSrvMain+3,bootstrapPrevious.Get(),kBgra);
+    srvAt(kSrvMain+4,cost.Get(),costFormat);
+    uavAt(kUavMain+0,motion.Get(),kF16); uavAt(kUavMain+1,depth.Get(),kF32); uavAt(kUavMain+2,hints.Get(),kSint);
+    srvAt(kSrvGlobal+0,global.Get(),kSint); srvAt(kSrvGlobal+1,hardware.Get(),kSint); srvAt(kSrvGlobal+2,cost.Get(),costFormat);
+    srvAt(kSrvGlobal+3,hardware.Get(),kSint); srvAt(kSrvGlobal+4,cost.Get(),costFormat);
+    uavAt(kUavPredictor+0,motion.Get(),kF16); uavAt(kUavPredictor+1,depth.Get(),kF32); uavAt(kUavPredictor+2,hints.Get(),kSint);
+    srvAt(kSrvRaw+0,motionRaw.Get(),kF16); srvAt(kSrvRaw+1,hardware.Get(),kSint); srvAt(kSrvRaw+2,cost.Get(),costFormat);
+    srvAt(kSrvRaw+3,hardware.Get(),kSint); srvAt(kSrvRaw+4,cost.Get(),costFormat);
+    uavAt(kUavRaw+0,motionRaw.Get(),kF16); uavAt(kUavRaw+1,depth.Get(),kF32); uavAt(kUavRaw+2,hints.Get(),kSint);
+    srvAt(kSrvMedian+0,motionRaw.Get(),kF16); srvAt(kSrvMedian+1,hardware.Get(),kSint); srvAt(kSrvMedian+2,cost.Get(),costFormat);
+    srvAt(kSrvMedian+3,hardware.Get(),kSint); srvAt(kSrvMedian+4,cost.Get(),costFormat);
+    uavAt(kUavMedian+0,motion.Get(),kF16); uavAt(kUavMedian+1,depth.Get(),kF32); uavAt(kUavMedian+2,hints.Get(),kSint);
+    // NvofDensify: t0 raw, t1 cost, t2 previous (target), t3 current, t4 active pad; u0 flowDense, u1 confDense, u2 depth.
+    srvAt(kSrvDensify+0,hardware.Get(),kSint); srvAt(kSrvDensify+1,cost.Get(),costFormat);
+    srvAt(kSrvDensify+2,bootstrapPrevious.Get(),kBgra); srvAt(kSrvDensify+3,bootstrapCurrent.Get(),kBgra);
+    srvAt(kSrvDensify+4,cost.Get(),costFormat);
+    uavAt(kUavDensify+0,flowDense.Get(),kF32x2); uavAt(kUavDensify+1,confDense.Get(),kF32); uavAt(kUavDensify+2,depth.Get(),kF32);
+    // FlowRefine: t0 raw, t1 previous (target), t2 current, t3 opposite pad, t4 active pad; u0 flowState.
+    srvAt(kSrvRefine+0,hardware.Get(),kSint); srvAt(kSrvRefine+1,bootstrapPrevious.Get(),kBgra);
+    srvAt(kSrvRefine+2,bootstrapCurrent.Get(),kBgra); srvAt(kSrvRefine+3,hardware.Get(),kSint);
+    srvAt(kSrvRefine+4,cost.Get(),costFormat);
+    uavAt(kUavRefine+0,flowState.Get(),kF32x4); uavAt(kUavRefine+1,depth.Get(),kF32); uavAt(kUavRefine+2,hints.Get(),kSint);
+    // FlowFill: t0 flowState, t1 current colour, t2 extra validity (depth R32F placeholder, unused when useExtra=0); u0 flowFilled.
+    srvAt(kSrvFill+0,flowState.Get(),kF32x4); srvAt(kSrvFill+1,bootstrapCurrent.Get(),kBgra);
+    srvAt(kSrvFill+2,depth.Get(),kF32); srvAt(kSrvFill+3,hardware.Get(),kSint); srvAt(kSrvFill+4,cost.Get(),costFormat);
+    uavAt(kUavFill+0,flowFilled.Get(),kF32x2); uavAt(kUavFill+1,depth.Get(),kF32); uavAt(kUavFill+2,hints.Get(),kSint);
+    // FlowSubpixel: t0 flowFilled, t1 previous (target), t2 current; u0 flowRefined.
+    srvAt(kSrvSubpixel+0,flowFilled.Get(),kF32x2); srvAt(kSrvSubpixel+1,bootstrapPrevious.Get(),kBgra);
+    srvAt(kSrvSubpixel+2,bootstrapCurrent.Get(),kBgra); srvAt(kSrvSubpixel+3,hardware.Get(),kSint); srvAt(kSrvSubpixel+4,cost.Get(),costFormat);
+    uavAt(kUavSubpixel+0,flowRefined.Get(),kF32x2); uavAt(kUavSubpixel+1,depth.Get(),kF32); uavAt(kUavSubpixel+2,hints.Get(),kSint);
+    // HudProtect detect/compose, refined and densified variants.
+    srvAt(kSrvHudDetRef+0,bootstrapCurrent.Get(),kBgra); srvAt(kSrvHudDetRef+1,bootstrapPrevious.Get(),kBgra);
+    srvAt(kSrvHudDetRef+2,flowRefined.Get(),kF32x2); srvAt(kSrvHudDetRef+3,hardware.Get(),kSint); srvAt(kSrvHudDetRef+4,cost.Get(),costFormat);
+    uavAt(kUavHudDet+0,hudMask.Get(),kF32); uavAt(kUavHudDet+1,depth.Get(),kF32); uavAt(kUavHudDet+2,hints.Get(),kSint);
+    srvAt(kSrvHudCmpRef+0,flowRefined.Get(),kF32x2); srvAt(kSrvHudCmpRef+1,hudMask.Get(),kF32);
+    srvAt(kSrvHudCmpRef+2,hardware.Get(),kSint); srvAt(kSrvHudCmpRef+3,cost.Get(),costFormat); srvAt(kSrvHudCmpRef+4,hardware.Get(),kSint);
+    uavAt(kUavHudCmpRef+0,motionRaw.Get(),kF16); uavAt(kUavHudCmpRef+1,depth.Get(),kF32); uavAt(kUavHudCmpRef+2,hints.Get(),kSint);
+    srvAt(kSrvHudDetDen+0,bootstrapCurrent.Get(),kBgra); srvAt(kSrvHudDetDen+1,bootstrapPrevious.Get(),kBgra);
+    srvAt(kSrvHudDetDen+2,flowDense.Get(),kF32x2); srvAt(kSrvHudDetDen+3,hardware.Get(),kSint); srvAt(kSrvHudDetDen+4,cost.Get(),costFormat);
+    uavAt(kUavHudDetDen+0,hudMask.Get(),kF32); uavAt(kUavHudDetDen+1,depth.Get(),kF32); uavAt(kUavHudDetDen+2,hints.Get(),kSint);
+    srvAt(kSrvHudCmpDen+0,flowDense.Get(),kF32x2); srvAt(kSrvHudCmpDen+1,hudMask.Get(),kF32);
+    srvAt(kSrvHudCmpDen+2,hardware.Get(),kSint); srvAt(kSrvHudCmpDen+3,cost.Get(),costFormat); srvAt(kSrvHudCmpDen+4,hardware.Get(),kSint);
+    uavAt(kUavHudCmpDen+0,motionRaw.Get(),kF16); uavAt(kUavHudCmpDen+1,depth.Get(),kF32); uavAt(kUavHudCmpDen+2,hints.Get(),kSint);
 }
 bool D3D12Guides::Impl::image_valid(const FlowImage& image) const {
     if(!image.analysis || !image.ready.fence || !image.ready.value || image.ready.value==UINT64_MAX) return false;
@@ -388,6 +490,7 @@ bool D3D12Guides::Impl::close() {
     lastAnalysis.Reset();lastProducer.Reset();
     hardware.Reset(); cost.Reset(); bootstrap.Reset(); bootstrapCost.Reset(); global.Reset(); hints.Reset();
     bootstrapCurrent.Reset(); bootstrapPrevious.Reset();
+    flowDense.Reset(); confDense.Reset(); flowState.Reset(); flowFilled.Reset(); flowRefined.Reset(); hudMask.Reset();
     for(auto* owner:{&refinement,&session}) if(*owner) {
         if(driver.api.nvOFDestroy(*owner)!=NV_OF_SUCCESS) { uncertain=true; return false; }
         *owner=nullptr;
@@ -457,12 +560,12 @@ FlowProblem D3D12Guides::Impl::submit(const FlowInput& in) {
             ID3D12DescriptorHeap* predictorHeaps[]{heap.Get()}; predictorList->SetDescriptorHeaps(1,predictorHeaps);
             predictorList->SetComputeRootSignature(root.Get());
             const uint32_t hintWidth=(size.width+hintGrid-1)/hintGrid,hintHeight=(size.height+hintGrid-1)/hintGrid;
-            const std::array<uint32_t,8> predictorParams{hintWidth,hintHeight,hintGrid,2,0,0,0,0};
-            predictorList->SetComputeRoot32BitConstants(0,8,predictorParams.data(),0);
+            const std::array<uint32_t,32> predictorParams{hintWidth,hintHeight,hintGrid,2,0,0,0,0};
+            predictorList->SetComputeRoot32BitConstants(0,32,predictorParams.data(),0);
             const auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            auto predictorGpu=heap->GetGPUDescriptorHandleForHeapStart(); predictorGpu.ptr+=7ull*stride;
+            auto predictorGpu=heap->GetGPUDescriptorHandleForHeapStart(); predictorGpu.ptr+=static_cast<UINT64>(kSrvGlobal)*stride;
             predictorList->SetComputeRootDescriptorTable(1,predictorGpu);
-            predictorGpu=heap->GetGPUDescriptorHandleForHeapStart(); predictorGpu.ptr+=4ull*stride;
+            predictorGpu=heap->GetGPUDescriptorHandleForHeapStart(); predictorGpu.ptr+=static_cast<UINT64>(kUavPredictor)*stride;
             predictorList->SetComputeRootDescriptorTable(2,predictorGpu);
             predictorList->Dispatch((hintWidth+7)/8,(hintHeight+7)/8,1);
             barrier(predictorList.Get(),global.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
@@ -485,30 +588,127 @@ FlowProblem D3D12Guides::Impl::submit(const FlowInput& in) {
             }
             checked(queue->Wait(finished.fence,finished.value),"guide OFA conversion dependency");
         }
-        checked(allocator->Reset(),"guide allocator reset"); checked(list->Reset(allocator.Get(),pipeline.Get()),"guide list reset");
-        barrier(list.Get(),hardware.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barrier(list.Get(),cost.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barrier(list.Get(),bootstrapCurrent.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barrier(list.Get(),bootstrapPrevious.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barrier(list.Get(),motion.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        barrier(list.Get(),depth.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool zeroMotion=in.motionMode==2u;
+        const bool legacy=in.reset||zeroMotion||in.legacyPipeline;
+        checked(allocator->Reset(),"guide allocator reset");
+        checked(list->Reset(allocator.Get(),legacy?pipeline.Get():nullptr),"guide list reset");
         ID3D12DescriptorHeap* heaps[]{heap.Get()}; list->SetDescriptorHeaps(1,heaps);
         list->SetComputeRootSignature(root.Get());
-        const uint32_t shaderMode=in.reset?1u:(in.motionMode==1u?3u:(in.motionMode==2u?4u:0u));
-        const std::array<uint32_t,8> params{size.width,size.height,grid,shaderMode,
-            in.active.x,in.active.y,in.active.width,in.active.height};
-        list->SetComputeRoot32BitConstants(0,8,params.data(),0);
         const auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        auto gpu=heap->GetGPUDescriptorHandleForHeapStart(); list->SetComputeRootDescriptorTable(1,gpu);
-        gpu.ptr+=4ull*stride;
-        list->SetComputeRootDescriptorTable(2,gpu);
-        list->Dispatch((size.width+7)/8,(size.height+7)/8,1);
-        barrier(list.Get(),hardware.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        barrier(list.Get(),cost.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        barrier(list.Get(),bootstrapCurrent.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        barrier(list.Get(),bootstrapPrevious.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        barrier(list.Get(),motion.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
-        barrier(list.Get(),depth.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        const auto table=[&](UINT slot) {
+            auto h=heap->GetGPUDescriptorHandleForHeapStart(); h.ptr+=static_cast<UINT64>(slot)*stride; return h;
+        };
+        std::array<uint32_t,32> params{};
+        const auto setParams=[&](std::initializer_list<uint32_t> values) {
+            params={}; UINT i=0; for(const auto v:values) params[i++]=v;
+            list->SetComputeRoot32BitConstants(0,32,params.data(),0);
+        };
+        const auto setTables=[&](UINT srv,UINT uav) {
+            list->SetComputeRootDescriptorTable(1,table(srv));
+            list->SetComputeRootDescriptorTable(2,table(uav));
+        };
+        const auto common_to_srv=[&](ID3D12Resource* r){ barrier(list.Get(),r,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); };
+        const auto common_to_uav=[&](ID3D12Resource* r){ barrier(list.Get(),r,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS); };
+        const auto uav_to_srv=[&](ID3D12Resource* r){ barrier(list.Get(),r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); };
+        const auto srv_to_common=[&](ID3D12Resource* r){ barrier(list.Get(),r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON); };
+        const auto uav_to_common=[&](ID3D12Resource* r){ barrier(list.Get(),r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON); };
+        common_to_srv(hardware.Get()); common_to_srv(cost.Get());
+        common_to_srv(bootstrapCurrent.Get()); common_to_srv(bootstrapPrevious.Get());
+        const uint32_t gridW=(size.width+grid-1)/grid, gridH=(size.height+grid-1)/grid;
+        if(legacy) {
+            // Cold reset / zero motion / A-B legacy parity: the original nr_guides.cso `main` entry.
+            const uint32_t shaderMode=in.reset?1u:(zeroMotion?4u:(in.motionMode==1u?3u:0u));
+            const bool useMedian=!in.reset && !zeroMotion;
+            common_to_uav(useMedian?motionRaw.Get():motion.Get());
+            common_to_uav(depth.Get());
+            setParams({size.width,size.height,grid,shaderMode,in.active.x,in.active.y,in.active.width,in.active.height});
+            setTables(kSrvMain,useMedian?kUavRaw:kUavMain);
+            list->Dispatch((size.width+7)/8,(size.height+7)/8,1);
+            if(useMedian) {
+                uav_to_srv(motionRaw.Get());
+                common_to_uav(motion.Get());
+                list->SetPipelineState(medianPipeline.Get());
+                setParams({size.width,size.height,in.active.x,in.active.y,in.active.width,in.active.height,grid,0u});
+                setTables(kSrvMedian,kUavMedian);
+                list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+                srv_to_common(motionRaw.Get());
+                uav_to_common(motion.Get());
+            } else {
+                uav_to_common(useMedian?motionRaw.Get():motion.Get());
+            }
+            uav_to_common(depth.Get());
+        } else if(in.motionMode==0u) {
+            // Veyra 2.2.5 densified block vectors: NvofDensify -> HudProtect detect/compose -> NrMotionMedian.
+            common_to_uav(flowDense.Get()); common_to_uav(confDense.Get());
+            list->SetPipelineState(densifyPipeline.Get());
+            setParams({gridW,gridH,size.width,size.height,grid,0u,kNvofCostThreshold,3u});
+            setTables(kSrvDensify,kUavDensify);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(flowDense.Get());
+            common_to_uav(hudMask.Get());
+            list->SetPipelineState(hudDetectPipeline.Get());
+            setParams({size.width,size.height,float_bits(kHudStaticMax),float_bits(kHudRefuteMargin),0u});
+            setTables(kSrvHudDetDen,kUavHudDetDen);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(hudMask.Get());
+            common_to_uav(motionRaw.Get()); common_to_uav(depth.Get());
+            list->SetPipelineState(hudComposePipeline.Get());
+            setParams({size.width,size.height});
+            setTables(kSrvHudCmpDen,kUavHudCmpDen);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(motionRaw.Get());
+            common_to_uav(motion.Get());
+            list->SetPipelineState(medianPipeline.Get());
+            setParams({size.width,size.height,in.active.x,in.active.y,in.active.width,in.active.height,grid,0u});
+            setTables(kSrvMedian,kUavMedian);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            srv_to_common(flowDense.Get()); srv_to_common(hudMask.Get()); srv_to_common(motionRaw.Get());
+            uav_to_common(confDense.Get()); uav_to_common(motion.Get()); uav_to_common(depth.Get());
+        } else {
+            // Veyra 2.2.5 refined NVOF: FlowRefine -> FlowFill -> FlowSubpixel -> HudProtect -> NrMotionMedian.
+            common_to_uav(flowState.Get());
+            list->SetPipelineState(refinePipeline.Get());
+            setParams({gridW,gridH,size.width,size.height,grid,float_bits(kRefinePenalty),0u,0u});
+            setTables(kSrvRefine,kUavRefine);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(flowState.Get());
+            common_to_srv(depth.Get());
+            common_to_uav(flowFilled.Get());
+            list->SetPipelineState(fillPipeline.Get());
+            setParams({size.width,size.height,float_bits(kFillCostMax),float_bits(kFillRadiusScale),0u,0u,0u,0u});
+            setTables(kSrvFill,kUavFill);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(flowFilled.Get());
+            common_to_uav(flowRefined.Get());
+            list->SetPipelineState(subpixelPipeline.Get());
+            setParams({size.width,size.height,kSubpixelIterations,float_bits(kSubpixelMaxDelta),float_bits(kSubpixelMinEigen),0u,0u,0u});
+            setTables(kSrvSubpixel,kUavSubpixel);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(flowRefined.Get());
+            common_to_uav(hudMask.Get());
+            list->SetPipelineState(hudDetectPipeline.Get());
+            setParams({size.width,size.height,float_bits(kHudStaticMax),float_bits(kHudRefuteMargin),0u});
+            setTables(kSrvHudDetRef,kUavHudDet);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(hudMask.Get());
+            barrier(list.Get(),depth.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            common_to_uav(motionRaw.Get());
+            list->SetPipelineState(hudComposePipeline.Get());
+            setParams({size.width,size.height});
+            setTables(kSrvHudCmpRef,kUavHudCmpRef);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            uav_to_srv(motionRaw.Get());
+            common_to_uav(motion.Get());
+            list->SetPipelineState(medianPipeline.Get());
+            setParams({size.width,size.height,in.active.x,in.active.y,in.active.width,in.active.height,grid,0u});
+            setTables(kSrvMedian,kUavMedian);
+            list->Dispatch((size.width+15)/16,(size.height+15)/16,1);
+            srv_to_common(flowState.Get()); srv_to_common(flowFilled.Get()); srv_to_common(flowRefined.Get());
+            srv_to_common(hudMask.Get()); srv_to_common(motionRaw.Get());
+            uav_to_common(motion.Get()); uav_to_common(depth.Get());
+        }
+        srv_to_common(hardware.Get()); srv_to_common(cost.Get());
+        srv_to_common(bootstrapCurrent.Get()); srv_to_common(bootstrapPrevious.Get());
         checked(list->Close(),"guide submit list close");
         ID3D12CommandList* lists[]{list.Get()}; queue->ExecuteCommandLists(1,lists);
         checked(queue->Signal(workerFence.Get(),++workerValue),"guide conversion completion signal");

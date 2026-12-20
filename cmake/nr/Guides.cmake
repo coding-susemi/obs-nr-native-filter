@@ -13,6 +13,24 @@ add_custom_command(OUTPUT "${NR_FLOW_EXPORT_HEADER}"
  COMMAND "${NR_GUIDES_FXC}" /nologo /WX /Ges /Gis /T cs_5_0 /E sanitize /Fh "${NR_FLOW_EXPORT_HEADER}" /Vn nr_flow_export_shader "${NR_GUIDES_ROOT}/src/shaders/nr_guides.hlsl"
  DEPENDS "${NR_GUIDES_ROOT}/src/shaders/nr_guides.hlsl" VERBATIM)
 add_custom_target(nr_flow_export_shader DEPENDS "${NR_FLOW_EXPORT_HEADER}")
+set(NR_MOTION_MEDIAN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/nr_motion_median.h")
+add_custom_command(OUTPUT "${NR_MOTION_MEDIAN_HEADER}"
+ COMMAND "${NR_GUIDES_FXC}" /nologo /WX /Ges /Gis /T cs_5_0 /E median /Fh "${NR_MOTION_MEDIAN_HEADER}" /Vn nr_motion_median_shader "${NR_GUIDES_ROOT}/src/shaders/nr_guides.hlsl"
+ DEPENDS "${NR_GUIDES_ROOT}/src/shaders/nr_guides.hlsl" VERBATIM)
+add_custom_target(nr_motion_median_shader DEPENDS "${NR_MOTION_MEDIAN_HEADER}")
+# Veyra 2.2.5 guide-chain parity kernels (NvofDensify, FlowRefine, FlowFill,
+# FlowSubpixel, FlowAdapt, pre-FG HudProtect detect/compose), embedded like median.
+set(NR_VEYRA_GUIDES_HEADERS "")
+foreach(NR_VEYRA_ENTRY IN ITEMS nvof_densify flow_refine flow_fill flow_subpixel flow_adapt hud_detect hud_compose)
+  set(NR_VEYRA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/nr_${NR_VEYRA_ENTRY}.h")
+  string(TOUPPER "${NR_VEYRA_ENTRY}" NR_VEYRA_UPPER)
+  add_custom_command(OUTPUT "${NR_VEYRA_HEADER}"
+    COMMAND "${NR_GUIDES_FXC}" /nologo /WX /Ges /Gis /T cs_5_0 /E ${NR_VEYRA_ENTRY} /Fh "${NR_VEYRA_HEADER}" /Vn nr_${NR_VEYRA_ENTRY}_shader
+      "${NR_GUIDES_ROOT}/src/shaders/nr_guides_veyra.hlsl"
+    DEPENDS "${NR_GUIDES_ROOT}/src/shaders/nr_guides_veyra.hlsl" VERBATIM)
+  list(APPEND NR_VEYRA_GUIDES_HEADERS "${NR_VEYRA_HEADER}")
+endforeach()
+add_custom_target(nr_veyra_guides_shaders DEPENDS ${NR_VEYRA_GUIDES_HEADERS})
 # Two instances of the same leaf: the product library, and a test transport that
 # alone compiles the teardown checkpoint (pause between close() and collection)
 # and the lifetime-pin counter. No QA hook exists in the shipped objects.
@@ -24,7 +42,7 @@ foreach(NR_GUIDES_TARGET IN ITEMS nr_guides nr_guides_test_transport)
   target_compile_definitions(${NR_GUIDES_TARGET} PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(${NR_GUIDES_TARGET} PRIVATE /W4 /WX /permissive-)
   target_link_libraries(${NR_GUIDES_TARGET} PUBLIC d3d12 dxgi bcrypt crypt32 wintrust)
-  add_dependencies(${NR_GUIDES_TARGET} nr_guides_shaders nr_flow_export_shader)
+  add_dependencies(${NR_GUIDES_TARGET} nr_guides_shaders nr_flow_export_shader nr_motion_median_shader nr_veyra_guides_shaders)
 endforeach()
 target_compile_definitions(nr_guides_test_transport PUBLIC NR_FLOW_BROKER_TEST_PROBE)
 add_library(nr_flow_scenario STATIC "${NR_GUIDES_ROOT}/tools/host/nr_flow_scenario.cpp")
@@ -36,7 +54,9 @@ if(TARGET OBS::libobs)
   target_link_libraries(nr_flow_scenario PRIVATE OBS::libobs nr_interop)
 endif()
 add_executable(flow_contract_tests "${NR_GUIDES_ROOT}/tools/tests/flow_contract_tests.cpp")
+target_include_directories(flow_contract_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(flow_contract_tests PRIVATE nr_guides_test_transport nr_flow_scenario)
+add_dependencies(flow_contract_tests nr_motion_median_shader nr_veyra_guides_shaders)
 target_compile_options(flow_contract_tests PRIVATE /W4 /WX /permissive-)
 add_test(NAME flow_contract COMMAND flow_contract_tests)
 # Opt-in device lane over the same host: the shared ring, its NT handles and the
@@ -45,3 +65,11 @@ add_test(NAME flow_contract COMMAND flow_contract_tests)
 add_test(NAME flow_contract_gpu COMMAND flow_contract_tests --gpu)
 set_tests_properties(flow_contract_gpu PROPERTIES TIMEOUT 300
   ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:OBS::libobs>")
+# Manual before/after guide-chain benchmark (real NVOF + real guide kernels, synthetic 1080p sequences).
+add_executable(veyra_guide_bench "${NR_GUIDES_ROOT}/tools/tests/veyra_guide_bench.cpp")
+target_include_directories(veyra_guide_bench PRIVATE "${NR_GUIDES_ROOT}/src" "${NR_GUIDES_ROOT}/deps/nvofa")
+target_compile_features(veyra_guide_bench PRIVATE cxx_std_20)
+target_compile_definitions(veyra_guide_bench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(veyra_guide_bench PRIVATE /W4 /WX /permissive-)
+target_link_libraries(veyra_guide_bench PRIVATE nr_guides d3d12 dxgi bcrypt crypt32 wintrust)
+add_dependencies(veyra_guide_bench nr_guides_shaders)

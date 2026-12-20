@@ -16,9 +16,8 @@ namespace nr::fg::vfg {
 // scRGB (FP16), and HDR10 (ST.2084 PQ).
 //
 // Backend & flow policy:
-//   - Active ONLY for CudaVfg and Rife.
-//   - Automatically bypasses on DmlVfg (handled natively by DML rim-inset warp)
-//     and present-sink XeFg.
+//   - CudaVfg, DmlVfg and Rife resolve to presenter-owned UAVs.
+//   - XeFg owns the present sink and cannot use this post-pass.
 //   - When NR-owned optical flow is unavailable (FlowRouting::NrUnavailable),
 //     strictly bypasses without launching local OFA or FastFlow.
 class VfgBorderGuard final {
@@ -35,8 +34,8 @@ public:
         switch (backend) {
         case Backend::CudaVfg:
         case Backend::Rife:
-            return true;
         case Backend::DmlVfg:
+            return true;
         case Backend::XeFg:
             return false;
         }
@@ -72,7 +71,7 @@ public:
 
     struct Resources {
         ID3D12Resource* baseFlow{};
-        ID3D12Resource* confidence{};
+        ID3D12Resource* confidence{}; // optional for a sanitized NR motion texture
         std::array<ID3D12Resource*, 2> real{};
         std::span<ID3D12Resource* const> generated{};
         std::array<ID3D12Resource*, 2> disableFlags{};
@@ -102,7 +101,7 @@ public:
     VfgBorderGuard(const VfgBorderGuard&) = delete;
     VfgBorderGuard& operator=(const VfgBorderGuard&) = delete;
 
-    // Returns false and stays cleanly bypassed on DmlVfg, XeFg, missing typed
+    // Returns false and stays cleanly bypassed on XeFg, missing typed
     // UAV load support, or invalid dimensions.
     bool initialize(ID3D12Device* device, const Config& config);
     bool bind_resources(ID3D12Device* device, const Resources& resources);

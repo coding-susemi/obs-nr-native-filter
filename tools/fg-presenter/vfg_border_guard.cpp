@@ -372,7 +372,7 @@ bool VfgBorderGuard::bind_resources(ID3D12Device* device, const Resources& res)
     lumaValid_ = {};
     if (!active_ || !device || !res.real[0] || !res.real[1] ||
         res.generated.size() < generatedCount_ ||
-        (!ownFastFlow_ && (!res.baseFlow || !res.confidence)) ||
+        (!ownFastFlow_ && !res.baseFlow) ||
         (res.disableFlagOffsets[0] & 3u) != 0 || (res.disableFlagOffsets[1] & 3u) != 0) {
         return false;
     }
@@ -474,7 +474,8 @@ bool VfgBorderGuard::bind_resources(ID3D12Device* device, const Resources& res)
         for (uint32_t p = 0; p < 2; ++p) {
             const UINT base = p * history_stride;
             write_srv(historyPass_, base + 0, baseFlow_);
-            write_srv(historyPass_, base + 1, confTex_);
+            // Keep t1 bound even when the NR ring has no confidence plane.
+            write_srv(historyPass_, base + 1, confTex_ ? confTex_ : baseFlow_);
             write_uav(historyPass_, base + 2, borderFlow_[p].Get());
         }
     }
@@ -537,11 +538,12 @@ void VfgBorderGuard::record_flow(ID3D12GraphicsCommandList* cmd, const FlowInput
         flowValid_ = {};
         return;
     }
-    if (!input.haveFlow || input.reset || !baseFlow_ || !confTex_) {
+    if (!input.haveFlow || input.reset || !baseFlow_ ||
+        (!confTex_ && input.importedFlow.motion != baseFlow_)) {
         flowValid_[p] = false;
         return;
     }
-    const bool distinct = baseFlow_ != confTex_;
+    const bool distinct = confTex_ && baseFlow_ != confTex_;
     const auto bFlow = make_barrier(baseFlow_, common_state, read_state);
     cmd->ResourceBarrier(1, &bFlow);
     if (distinct) {
@@ -551,7 +553,7 @@ void VfgBorderGuard::record_flow(ID3D12GraphicsCommandList* cmd, const FlowInput
     transition_internal(cmd, kBorderFlow0 + p, borderFlow_[p].Get(), write_state);
 
     const float hc[8]{bits(histW_), bits(histH_), bits(flowW_), bits(flowH_),
-        bits(confW_), bits(confH_), bits(width_), bits(height_)};
+        bits(confTex_ ? confW_ : 0u), bits(confH_), bits(width_), bits(height_)};
     const UINT hBase = p * history_stride;
     bind_full(cmd, historyPass_, hc, hBase, hBase + 2);
     cmd->Dispatch((histW_ + 15u) / 16u, (histH_ + 15u) / 16u, 1);

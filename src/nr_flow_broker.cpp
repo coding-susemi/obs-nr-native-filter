@@ -88,6 +88,8 @@ DisplayedFlow classify_display(const DisplayInput& input)
 {
     switch (input.kind) {
     case OutputKind::DelayedNr:
+        if (input.resetTemporal)
+            return {FlowOwnerPolicy::NrOwned, FlowProvenance::Reset, std::nullopt};
         if (input.dedupReused)
             return {FlowOwnerPolicy::NrOwned, FlowProvenance::DedupReused, std::nullopt};
         if (input.pair) return {FlowOwnerPolicy::NrOwned, FlowProvenance::Valid, input.pair};
@@ -510,6 +512,25 @@ std::optional<FramePairKey> FlowBroker::pair_for_job(uint64_t generation, uint64
             slot.pair.currColorKey.canonicalTick + 1 == displayTick) return slot.pair;
     return std::nullopt;
 }
+void FlowBroker::record_selection(const Selection& selected, DisplayContext context)
+{
+    DisplayInput input{selected.kind, selected.status, context.enabled, selected.resetTemporal,
+        context.heldPrevious, context.dedupReused, {}};
+    if (selected.kind == OutputKind::DelayedNr && selected.job && !selected.resetTemporal) {
+        const auto& job = *selected.job;
+        const auto pair = pair_for_job(context.generation, selected.canonicalTick, job.submissionSerial);
+        if (pair && pair->currColorKey.sourceInstanceId == job.frame.instanceId &&
+            pair->currColorKey.resourceGeneration == job.resourceGeneration &&
+            pair->currColorKey.historyEpoch == job.historyEpoch &&
+            pair->currColorKey.contentEpoch == job.frame.contentEpoch)
+            input.pair = pair;
+    }
+    auto displayed = classify_display(input);
+    // A repeated colour holds SR, but the worker still analysed this tick.
+    // Only the broker's exact export, never the previous guide, can accompany it.
+    if (displayed.provenance == FlowProvenance::DedupReused) displayed.pair = input.pair;
+    record_display(context.generation, selected.canonicalTick, displayed);
+}
 void FlowBroker::record_display(uint64_t generation, uint64_t displayTick, const DisplayedFlow& value)
 {
     auto& owner = *impl_;
@@ -548,7 +569,8 @@ std::optional<ExportedFlow> FlowBroker::find_displayed(uint64_t generation, uint
     auto& owner = *impl_;
     std::lock_guard<std::mutex> guard(owner.lock);
     for (const auto& record : owner.records)
-        if (record.used && record.generation == generation && record.tick == displayTick && record.value.pair)
+        if (record.used && record.generation == generation && record.tick == displayTick && record.value.pair &&
+            (consumer == FlowConsumer::Fg || record.value.provenance == FlowProvenance::Valid))
             for (uint32_t index = 0; index < owner.slots.size(); ++index)
                 if (owner.slots[index].published && owner.slots[index].pair == *record.value.pair)
                     return owner.lease_locked(index, consumer);

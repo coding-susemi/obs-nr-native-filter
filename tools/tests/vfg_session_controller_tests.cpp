@@ -30,23 +30,24 @@ void check_header()
         opts.vfgPerfOptimized == 1 && opts.vfgFlowResolution == 540 &&
         !opts.fgSmooth && !opts.subtitleHold && !opts.dynamicHud &&
         !opts.fgAntiFlicker && !opts.borderGuard && opts.vfgBackoffMaxSec == 60 &&
-        opts.dmlRuntimeDir.empty() &&
+        opts.dmlRuntimeDir.empty() && opts.dlssgDllPath.empty() &&
         !opts.gpuShotChange && !opts.hudLock && !opts.pacingRepair &&
         !opts.adaptiveFg && !opts.adaptiveTargetFps && !opts.dedupMode && !opts.liveAnchor && !opts.transportIntervalNs &&
         !opts.xefgStabilityMask && !opts.sharedNvofEnabled && opts.xessRuntimeDir.empty(),
-        "v7 launch defaults");
+        "v8 launch defaults");
     Session s{};
-    expect(s.sessionVersion == 7 && s.sessionBytes == sizeof(Session) &&
+    expect(s.sessionVersion == 8 && s.sessionBytes == sizeof(Session) &&
         s.vfgPerfOptimized == 1 && s.vfgFlowResolution == 540 &&
         !s.fgSmooth && !s.subtitleHold && !s.dynamicHud &&
         !s.fgAntiFlicker && !s.borderGuard && s.vfgBackoffMaxSec == 60 &&
         s.shapeFormat == 0 && s.shapeColorSpace == 0 &&
+        !s.dlssgState && !s.dlssgMaxMultiplier && !s.dlssgDllPath[0] &&
         !s.dedupMode && !s.liveAnchor &&
         !s.transportIntervalNs && !s.xefgStabilityMask && !s.sharedNvofEnabled &&
         !s.xefgRequested && !s.xefgConfigured && !s.xefgObserved && !s.xefgRequestMultiplier && !s.xefgRefusalCode &&
         !s.pacingMode && !s.rifeFlowMode && !s.rifePrecision && s.xefgSceneThresholdMilli == 700 &&
         !s.xefgUiMode && !s.smoothMotionDrs && !s.cudaGraphEnabled && !s.prioritySplitMode &&
-        validate_session_header(s), "default v7 session");
+        validate_session_header(s), "default v8 session");
     for (const LONG mode : {0L, 1L, 5L, 6L}) {
         s.dedupMode = mode;
         expect(validate_session_header(s), "accept DedupMode v3 header");
@@ -63,11 +64,11 @@ void check_header()
     s.liveAnchor = 0;
     s.sessionVersion = 99;
     expect(!validate_session_header(s), "reject bad ABI version");
-    for (const uint32_t legacy : {2u, 3u, 4u, 5u, 6u}) {
+    for (const uint32_t legacy : {2u, 3u, 4u, 5u, 6u, 7u}) {
         s.sessionVersion = legacy;
-        expect(!validate_session_header(s), "reject pre-v7 ABI version");
+        expect(!validate_session_header(s), "reject pre-v8 ABI version");
     }
-    s.sessionVersion = 7;
+    s.sessionVersion = 8;
     for (uint32_t q = 0; q < vfg_quality_count; ++q) {
         s.quality = q;
         expect(validate_session_header(s), "accept quality 0..5");
@@ -116,9 +117,9 @@ void check_header()
     s.reservedRuntimeDir[0] = L'x';
     expect(!validate_session_header(s), "reject a non-zero reserved PushFlow runtime slot");
     s.reservedRuntimeDir[0] = L'\0';
-    s.reservedAnrDllPath[0] = L'x';
-    expect(!validate_session_header(s), "reject a non-zero reserved ANR path slot");
-    s.reservedAnrDllPath[0] = L'\0';
+    s.dlssgDllPath[0] = L'x';
+    expect(!validate_session_header(s), "reject non-empty dlssgDllPath on non-DlssG backend");
+    s.dlssgDllPath[0] = L'\0';
     s.reservedTier = 1;
     expect(!validate_session_header(s), "reject a non-zero reserved tier");
     s.reservedTier = 0;
@@ -128,8 +129,23 @@ void check_header()
     s.backend = Backend::RifeTrt;
     s.multiplier = 4;
     expect(validate_session_header(s), "accept RifeTrt backend 5");
-    s.backend = static_cast<Backend>(6);
-    expect(!validate_session_header(s), "reject unknown backend 6");
+    s.backend = Backend::DlssG;
+    s.multiplier = 2;
+    expect(validate_session_header(s), "accept DlssG backend 6 with empty fallback path");
+    wcscpy_s(s.dlssgDllPath, L"C:\\Veyra\\nvngx_dlssg.dll");
+    expect(validate_session_header(s), "accept DlssG backend 6 with BYO path");
+    s.dlssgState = static_cast<LONG>(DlssgState::Fallback1x) + 1;
+    expect(!validate_session_header(s), "reject out-of-range dlssgState");
+    s.dlssgState = static_cast<LONG>(DlssgState::Active);
+    s.dlssgMaxMultiplier = max_multiplier + 1;
+    expect(!validate_session_header(s), "reject out-of-range dlssgMaxMultiplier");
+    s.dlssgMaxMultiplier = 2;
+    expect(validate_session_header(s), "accept valid dlssg telemetry");
+    s.dlssgState = 0;
+    s.dlssgMaxMultiplier = 0;
+    s.dlssgDllPath[0] = L'\0';
+    s.backend = static_cast<Backend>(7);
+    expect(!validate_session_header(s), "reject unknown backend 7");
     for (const uint32_t retired : {1u, 2u, 4u}) {
         s.backend = static_cast<Backend>(retired);
         expect(!validate_session_header(s), "reject a retired backend value");

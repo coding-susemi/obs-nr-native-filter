@@ -36,16 +36,26 @@ void runCore(uint2 id) {
 
     bool isCore = false;
     if (st.x >= 0.80) {
-        // 1. Confirmed static edge (reject isolated 1-px speckles by requiring >= 1 neighboring static edge).
+        const int cx = int(width / 2u);
+        const int cy = int(height / 2u);
+        const bool inCenterReticleZone =
+            (abs(p.x - cx) <= max(int(width) / 12, 16)) &&
+            (abs(p.y - cy) <= max(int(height) / 12, 16));
+        // 1. Confirmed static edge (reject isolated 1-px speckles outside center reticle zone;
+        //    protect crisp 1-px center reticle dots under HudProtect).
         if (st.y >= minEdge) {
-            uint nbrEdges = 0u;
-            [unroll] for (int dy = -1; dy <= 1; ++dy)
-                [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) continue;
-                    const float4 q = stateTex[clamp(p + int2(dx, dy), int2(0, 0), maxPt)];
-                    if (q.x >= 0.80 && q.y >= minEdge * 0.70 && q.w >= minProof) ++nbrEdges;
-                }
-            if (nbrEdges >= 1u) isCore = true;
+            if (inCenterReticleZone && st.y >= max(minEdge * 2.0, 0.08)) {
+                isCore = true;
+            } else {
+                uint nbrEdges = 0u;
+                [unroll] for (int dy = -1; dy <= 1; ++dy)
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const float4 q = stateTex[clamp(p + int2(dx, dy), int2(0, 0), maxPt)];
+                        if (q.x >= 0.80 && q.y >= minEdge * 0.70 && q.w >= minProof) ++nbrEdges;
+                    }
+                if (nbrEdges >= 1u) isCore = true;
+            }
         }
         // 2. Adjacent 1*scale px beside >= 2 static edge pixels (fills AA border pixels cleanly).
         if (!isCore) {

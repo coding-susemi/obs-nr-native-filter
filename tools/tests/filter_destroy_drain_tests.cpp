@@ -142,6 +142,7 @@ obs_property_t* obs_properties_add_list(obs_properties_t*,const char*,const char
 size_t obs_property_list_add_int(obs_property_t*,const char*,long long) {return 0;}
 obs_property_t* obs_properties_add_text(obs_properties_t*,const char*,const char*,enum obs_text_type) {return nullptr;}
 void obs_property_set_enabled(obs_property_t*,bool) {}
+bool obs_property_enabled(obs_property_t*) {return false;}
 void obs_property_int_set_suffix(obs_property_t*,const char*) {}
 obs_property_t* obs_properties_get(obs_properties_t*,const char*) {return nullptr;}
 int gs_get_device_type(void) {return 0;}

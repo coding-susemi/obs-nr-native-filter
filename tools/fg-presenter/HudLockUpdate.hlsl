@@ -128,9 +128,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         liveEdge = min(conC, conP);
     }
 
-    // Probe neighborhood motion only while warming up stillness (>0.48) or motion-proof (<0.85).
+    // Probe neighborhood motion while warming up stillness (>0.48), motion-proof (<0.85),
+    // or for HudProtect fast-lock on crisp high-contrast HUD/center-reticle pixels.
+    const int cx = int(width / 2u);
+    const int cy = int(height / 2u);
+    const int reticleRx = max(int(width) / 12, 16);
+    const int reticleRy = max(int(height) / 12, 16);
+    const bool inCenterReticleZone = (abs(p.x - cx) <= reticleRx) && (abs(p.y - cy) <= reticleRy);
+    const float reticleEdgeMin = (outputMode == 1) ? 0.06 : 0.08;
+    const float highHudEdgeMin = (outputMode == 1) ? 0.11 : 0.14;
+    const bool crispReticle = isStill && inCenterReticleZone && (liveEdge >= reticleEdgeMin);
+    const bool crispHudEdge = isStill && (liveEdge >= highHudEdgeMin);
+
     bool hasNbrMove = false;
-    if ((isStill && s.x >= 0.48 && s.x < 0.90) || ((isStill || barStrong) && s.w < 0.85)) {
+    if ((isStill && s.x >= 0.48 && s.x < 0.90) || ((isStill || barStrong) && s.w < 0.85) ||
+        crispReticle || crispHudEdge) {
         const int r1 = 12 * scale;
         const int r2 = 30 * scale;
         float nm = 0.0;
@@ -146,7 +158,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     if (isStill) {
-        const float rise = (s.x >= 0.48 && s.x < 0.90 && hasNbrMove) ? kRiseFast : kRiseSlow;
+        float rise = (s.x >= 0.48 && s.x < 0.90 && hasNbrMove) ? kRiseFast : kRiseSlow;
+        if (hasNbrMove && crispReticle) rise = max(rise, 0.68);
+        else if (hasNbrMove && crispHudEdge) rise = max(rise, 0.45);
         s.x = s.x + (1.0 - s.x) * rise;
         s.y = max(liveEdge, s.y * kEdgeFade);
     } else if (isJitter) {
@@ -162,7 +176,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     // Motion-witnessed HUD proof: never rises on paused scenes/maps, latches once proven, resets on motion.
     if (hasNbrMove && (isStill || barStrong)) {
-        s.w = s.w + (1.0 - s.w) * 0.30;
+        float wRise = 0.30;
+        if (crispReticle) wRise = 0.68;
+        else if (crispHudEdge) wRise = 0.45;
+        s.w = s.w + (1.0 - s.w) * wRise;
     }
 
     stateTex[id.xy] = s;

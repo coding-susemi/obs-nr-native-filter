@@ -68,7 +68,7 @@ function Assert-ReleaseArtifacts([string[]]$Entries, [string]$PluginPath, [strin
         'libxess_fg.dll', 'libxell.dll', 'mfgunlocker.dll',
         'nvinfer_10.dll', 'cudart64_12.dll', 'nvcvimage.dll',
         'nvngxruntime.dll', 'nvvideoeffects.dll', 'nvvfxvideoframegeneration.dll',
-        'nvngx_vsr.dll', 'nvngx_dlss.dll',
+        'nvngx_vsr.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll',
         'directml.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll'
     )
     foreach ($entry in $Entries) {

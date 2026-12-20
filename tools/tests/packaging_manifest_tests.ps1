@@ -83,6 +83,7 @@ try {
         'files\bin\64bit\vfg-dml\onnxruntime_providers_shared.dll',
         'files\bin\64bit\vfg-dml\nvVFXVideoFrameGeneration.dll',
         'files\bin\64bit\vsr\nvngx_vsr.dll',
+        'files\bin\64bit\nvngx_dlssg.dll',
         'files\bin\64bit\nvinfer_10.dll',
         'files\bin\64bit\cudart64_12.dll'
     )

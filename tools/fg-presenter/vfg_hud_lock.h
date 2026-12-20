@@ -62,7 +62,7 @@ public:
         bool hud = true;
         bool hudReset{};
     };
-    struct Options { bool hud, subtitles; };
+    struct Options { bool hud, subtitles; bool dynamicHud = true; };
     VfgHudLock(ID3D12Device*, D3D12_RESOURCE_DESC, Options);
     ~VfgHudLock();
     // Record on one ordered queue, COMMON in/out. Reserve before prepare;
@@ -92,8 +92,9 @@ private:
     UINT64 serial_{};
     UINT cell_{};
     guards::Size cells_{};
+    bool dynamicHud_{};
     const guards::Pair& active(Ticket) const;
-    void protect(guards::Command, guards::Pair&, bool reset);
+    void protect(guards::Command, guards::Pair&, bool reset, bool runStatic);
     void validate(ID3D12Resource*) const;
 };
 }

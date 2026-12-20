@@ -8,7 +8,8 @@ void Gpu::configure_guards(const Session& session, bool dml)
     dml_ = dml;
     rife_ = session.backend == Backend::RifeTrt;
     subtitles_ = session.subtitleHold && overlay::subtitleZoneFor(session.width, session.height).w;
-    border_ = !dml && session.borderGuard != 0;
+    dynamicHud_ = session.dynamicHud != 0;
+    border_ = session.borderGuard != 0 && session.backend != Backend::XeFg;
     flicker_ = session.fgAntiFlicker != 0;
 }
 
@@ -21,7 +22,7 @@ bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
     const auto completed = done_->GetCompletedValue();
     if (bank.active || completed == UINT64_MAX || completed < bank.preparation) return false;
     const auto [prev, curr, hudReset, hud, resetHistory] = endpoints;
-    const bool protect = hud || subtitles_ || border_ || flicker_;
+    const bool protect = hud || dynamicHud_ || subtitles_ || border_ || flicker_;
     if (!protect) {
         pair.prevTex = working(prev);
         pair.currTex = working(curr);
@@ -31,7 +32,7 @@ bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
     }
     if (protect && !protection_) {
         protection_ = std::make_unique<VfgHudLock>(device_.Get(), working(0)->GetDesc(),
-            VfgHudLock::Options{true, subtitles_});
+            VfgHudLock::Options{true, subtitles_, dynamicHud_});
     }
     const auto fence = record_draw([&](auto* cmd) {
         if (hdr_) {
@@ -69,15 +70,33 @@ void Gpu::prepare_post(guards::Command cmd, GuardBank& bank, const FgPairDesc& p
     const std::array real{pair.prevTex, pair.currTex};
     const std::array generated{syntheticTex.front().Get()};
     if (border_) {
-        if (!bank.border.ready()) {
-            const Border::Config config{d.Format, w, d.Height, 0, 0, static_cast<Border::OutputMode>(mode), 1,
-                rife_ ? Border::Backend::Rife : Border::Backend::CudaVfg, true};
-            if (bank.border.initialize(device_.Get(), config) &&
-                !bank.border.bind_resources(device_.Get(), {nullptr, nullptr, real, generated}))
+        const auto backend = dml_ ? Border::Backend::DmlVfg :
+            rife_ ? Border::Backend::Rife : Border::Backend::CudaVfg;
+        const auto route = Border::decide_flow(backend, pair.flow, false);
+        bank.border.reset_history();
+        if (route != Border::FlowDecision::Bypass && !pair.shotCut && !pair.discontinuity &&
+            !pair.flow.shotCut && !pair.flow.reset) {
+            const bool local = route == Border::FlowDecision::UseFastFlow;
+            const bool init = !bank.border.ready() || bank.border.uses_own_fast_flow() != local;
+            if (init) {
+                // The history shader samples the full guide in work coordinates.
+                // Keep the per-bank history bounded even for a 4K input.
+                const Border::Config config{d.Format, w, d.Height, (std::min)(640u, pair.flow.guideWidth),
+                    (std::min)(360u, pair.flow.guideHeight), static_cast<Border::OutputMode>(mode), 1, backend, local};
+                bank.border.initialize(device_.Get(), config);
+            }
+            // prepare() established retirement of this bank. The NR motion
+            // slot rotates independently, so rebind it before recording reads.
+            if (bank.border.active() && (init || !local) &&
+                !bank.border.bind_resources(device_.Get(), {local ? nullptr : pair.flow.motion, nullptr, real, generated}))
                 check(E_FAIL, "border guard binding");
+            if (local) {
+                bank.border.record_fast_flow(cmd, {0, false, true, pair.flow});
+                bank.border.record_fast_flow(cmd, {1, false, false, pair.flow});
+            } else {
+                bank.border.record_flow(cmd, {1, true, false, pair.flow});
+            }
         }
-        bank.border.record_fast_flow(cmd, {0, false, true, pair.flow});
-        bank.border.record_fast_flow(cmd, {1, false, false, pair.flow});
     }
     if (flicker_) {
         if (!bank.flicker.ready()) {

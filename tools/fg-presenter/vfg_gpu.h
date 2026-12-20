@@ -115,7 +115,7 @@ class Gpu final {
     static_assert(batch_capacity == VfgHudLock::max_banks);
     std::array<GuardBank, batch_capacity> guards_;
     std::unique_ptr<VfgHudLock> protection_;
-    bool subtitles_{}, border_{}, flicker_{}, rife_{}, dml_{};
+    bool subtitles_{}, dynamicHud_{}, border_{}, flicker_{}, rife_{}, dml_{};
     void prepare_post(guards::Command, GuardBank&, const FgPairDesc&);
     uint32_t compareParity_{};
     uint32_t compareDedupMode_{};
@@ -161,7 +161,8 @@ public:
     [[nodiscard]] uint64_t last_present_start_ns() const noexcept { return lastPresentStartNs_; }
     [[nodiscard]] uint64_t last_present_end_ns() const noexcept { return lastPresentEndNs_; }
     [[nodiscard]] int draw_queue_priority() const noexcept { return drawQueuePriority_; }
-    Gpu(const Session&, HWND, uint32_t multiplier, bool create_swapchain = true);
+    Gpu(const Session&, HWND, uint32_t multiplier, bool create_swapchain = true, bool native_hdr16f = false);
+    void enable_hdr_pq();
     [[nodiscard]] bool swapchain_less() const noexcept { return !swap_; }
     [[nodiscard]] IDXGISwapChain3* swapchain() const noexcept { return swap_.Get(); }
     [[nodiscard]] IDXGIFactory2* dxgi_factory() const noexcept { return factory_.Get(); }
@@ -195,6 +196,11 @@ public:
     [[nodiscard]] uint64_t record_draw(const Draw&);
     void mark_inputs_read(unsigned prevIndex, unsigned currIndex, uint64_t fenceVal);
     void configure_guards(const Session&, bool dml);
+    bool border_ready(unsigned index) const
+    {
+        const auto& bank = guards_.at(index);
+        return border_ && bank.active && bank.border.ready() && bank.border.flow_ready(1);
+    }
     struct Endpoints { unsigned previous, current; bool hudReset, hud; bool resetHistory{}; };
     bool prepare_pair(FgPairDesc&, Endpoints);
     void retire_guards(unsigned bank, FgFencePoint display = {});

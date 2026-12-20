@@ -8,6 +8,51 @@ using namespace nr::fg::vfg;
 constexpr UINT w = 320, h = 320;
 UINT gray(UINT v) { return 0xff000000u | v * 0x10101u; }
 
+void dml_border(LUID adapter)
+{
+    auto s = settings(adapter, w, h);
+    s.subtitleHold = s.hudLock = 0;
+    s.borderGuard = 1;
+    Device d(s);
+    auto& gpu = d.gpu;
+    gpu.configure_guards(s, true);
+    d.transfer(gpu.rawInput[0].Get(), Image(w*h, gray(96)));
+    d.transfer(gpu.rawInput[1].Get(), Image(w*h, gray(160)));
+    auto desc = gpu.rawInput[0]->GetDesc();
+    desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> motion;
+    check(gpu.d3d_device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&motion)), "NR guide");
+    d.transfer(motion.Get(), Image(w*h, 0x0000cc00u)); // (-16, 0) in half precision
+    const Image dark(w*h, gray(8));
+    for (unsigned pass : {0u, 1u, 2u}) {
+        FgPairDesc pair{gpu.rawInput[0].Get(), gpu.rawInput[1].Get(), 1, 2, 2, false};
+        pair.reservedBank = 0;
+        pair.flow = {motion.Get(), w, h, 1, 1, nr::fg::ipc::FlowOwner::NrOwned,
+            nr::fg::ipc::FlowProvenance::Valid};
+        pair.shotCut = pass == 1;
+        if (pass == 2) pair.flow = {};
+        auto* generated = gpu.syntheticTex.front().Get();
+        d.transfer(generated, dark);
+        expect(gpu.prepare_pair(pair, {0, 1, false, false}), "DML border pair");
+        ID3D12Resource* result{};
+        d.draw([&](auto* cmd) {
+            result = gpu.record_synthetic_display(cmd, {generated, [](auto*) {}, 0, 1, false, 0, false, 0});
+        });
+        const auto pixels = d.transfer(result);
+        if (pair.shotCut) expect(pixels == dark, "cut must not reuse border history");
+        else {
+            expect((pixels[h/2*w+4] & 255u) > 80, "DML border must repair a dark edge");
+            expect(pixels[h/2*w+w/2] == gray(8), "DML border changed the center");
+        }
+        gpu.retire_guards(0, {d.fence.Get(), d.value});
+    }
+    d.verify();
+    std::puts("PASS DML guard chain: NR guide, cut bypass, local FastFlow");
+}
+
 void hud_off_keeps_subtitles(LUID adapter)
 {
     Device d(settings(adapter, w, h));
@@ -212,6 +257,7 @@ int main(int argc, char** argv)
         nr::fg::vfg::check(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)), "debug layer");
         debug->EnableDebugLayer();
         const auto adapter = nvidia();
+        dml_border(adapter);
         guard_test::bright_cut(adapter);
         hud_off_keeps_subtitles(adapter);
         retention(adapter);

@@ -5,7 +5,7 @@
 
 namespace nr::fg::vfg {
 inline constexpr uint32_t max_multiplier = 4;
-inline constexpr uint32_t session_version = 7;
+inline constexpr uint32_t session_version = 8;
 inline constexpr uint32_t vfg_quality_count = 6;
 inline constexpr uint32_t default_vfg_flow_resolution = 540;
 inline constexpr uint32_t default_vfg_backoff_max_sec = 60;
@@ -34,13 +34,15 @@ inline constexpr bool is_valid_live_anchor(uint32_t anchor) noexcept
 // value 0 and XeFg keeps 3 so an existing PS5 MFG scene (vfg_backend=3) keeps
 // reading as XeFG. The retired PushFlow (1), ANR (2) and XeMFG (4) values never
 // reach this header: the OBS settings boundary normalizes them to NativeVfg.
-enum class Backend : uint32_t { NativeVfg = 0, XeFg = 3, RifeTrt = 5 };
+enum class Backend : uint32_t { NativeVfg = 0, XeFg = 3, RifeTrt = 5, DlssG = 6 };
+enum class DlssgState : uint32_t { Inactive = 0, Active = 1, FallbackCuda = 2, FallbackDml = 3, Fallback1x = 4 };
 inline constexpr bool is_valid_backend(Backend backend) noexcept
 {
     switch (backend) {
     case Backend::NativeVfg:
     case Backend::XeFg:
     case Backend::RifeTrt:
+    case Backend::DlssG:
         return true;
     }
     return false;
@@ -61,6 +63,7 @@ inline constexpr const char* backend_name(Backend backend) noexcept
     case Backend::NativeVfg: return "nvidia-vfg-native";
     case Backend::XeFg: return "xefg";
     case Backend::RifeTrt: return "rife-trt";
+    case Backend::DlssG: return "nvidia-dlssg";
     }
     return "invalid";
 }
@@ -167,10 +170,7 @@ struct Session {
     uint32_t gpuShotChange{}, reservedAnrOptIn{};
     uint64_t launchEpoch = 1; // A recovery child must not replay first-launch fixtures.
     uint64_t reservedMarkerToken{}; // was the PushFlow starting-marker token
-    wchar_t reservedRuntimeDir[520]{}, reservedAnrDllPath[520]{}, xessRuntimeDir[520]{};
-    // Session v7 (Veyra 2.2.5) splits the 1040-byte reservedProviderPath[520]
-    // region in place: dmlRuntimeDir (520B) + 10 uint32_t fields (40B) +
-    // reservedProviderTail (480B), preserving every existing field offset.
+    wchar_t reservedRuntimeDir[520]{}, dlssgDllPath[520]{}, xessRuntimeDir[520]{};
     wchar_t dmlRuntimeDir[260]{};
     uint32_t vfgPerfOptimized{1};
     uint32_t vfgFlowResolution{default_vfg_flow_resolution};
@@ -182,7 +182,9 @@ struct Session {
     uint32_t vfgBackoffMaxSec{default_vfg_backoff_max_sec};
     uint32_t shapeFormat{};     // DXGI_FORMAT stamped by Controller::offer()
     uint32_t shapeColorSpace{}; // DXGI_COLOR_SPACE_TYPE stamped by Controller::offer()
-    uint32_t reservedProviderTail[120]{};
+    alignas(4) volatile LONG dlssgState{};
+    alignas(4) volatile LONG dlssgMaxMultiplier{};
+    uint32_t reservedProviderTail[118]{};
     alignas(4) volatile LONG reservedXeMfgOptIn{}, xefgStabilityMask{}, sharedNvofEnabled{};
     alignas(4) volatile LONG hudLock{}, pacingRepair{}, adaptiveFg{}, adaptiveTargetFps{}, exitReason{};
     alignas(4) volatile LONG forceTerminated{}, watchdogInitializing{}, reservedPushflowActive{}, drainFailed{}, logWriteInFlight{};
@@ -216,17 +218,21 @@ struct Session {
     uint32_t xefgUiMode{};                // 0 = none, 1 = auto/backbuffer, 2 = hud_extract, 3 = force
     uint32_t smoothMotionDrs{};           // 0 = off, 1 = opt-in DRS probe
     uint32_t cudaGraphEnabled{};          // 0 = off, 1 = CUDA Graph SetParams
-    uint32_t prioritySplitMode{};         // 0..3 expectation matrix mode
+    uint32_t prioritySplitMode{};         // 0..3 expectation matrix mode, 4 = Veyra Realtime(5) + High queue/stream
 };
 static_assert(static_cast<uint32_t>(Backend::NativeVfg) == 0);
 static_assert(static_cast<uint32_t>(Backend::XeFg) == 3);
 static_assert(static_cast<uint32_t>(Backend::RifeTrt) == 5);
+static_assert(static_cast<uint32_t>(Backend::DlssG) == 6);
+static_assert(offsetof(Session, dlssgDllPath) == 1080);
 static_assert(offsetof(Session, xessRuntimeDir) == 2120);
 static_assert(offsetof(Session, dmlRuntimeDir) == 3160);
 static_assert(offsetof(Session, vfgPerfOptimized) == 3680);
 static_assert(offsetof(Session, shapeFormat) == 3712);
 static_assert(offsetof(Session, shapeColorSpace) == 3716);
-static_assert(offsetof(Session, reservedProviderTail) == 3720);
+static_assert(offsetof(Session, dlssgState) == 3720);
+static_assert(offsetof(Session, dlssgMaxMultiplier) == 3724);
+static_assert(offsetof(Session, reservedProviderTail) == 3728);
 static_assert(offsetof(Session, xefgStabilityMask) == 4204);
 static_assert(offsetof(Session, xefgRefusalCode) == 4840);
 static_assert(offsetof(Session, pacingMode) == 4844);
@@ -238,23 +244,32 @@ inline bool sdr_rgba8(const Session& s) noexcept
         s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 }
 
-// Typed HDR generations are DML-only, regardless of the launch backend or
-// the SDR performance preference. A later SDR offer may resume its requested rate.
 inline bool hdr_dml_candidate(const Session& s) noexcept
 {
     const bool pq = s.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
         s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     const bool linear = s.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-    return (pq || linear) && s.backend == Backend::NativeVfg && s.dmlRuntimeDir[0] &&
-        is_amd_supported_quality(decode_quality(s.quality));
+    return (pq || linear) && (s.backend == Backend::NativeVfg || s.backend == Backend::DlssG) &&
+        s.dmlRuntimeDir[0] && is_amd_supported_quality(decode_quality(s.quality));
+}
+
+inline bool hdr_dlssg_candidate(const Session& s) noexcept
+{
+    const bool pq = s.shapeFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
+        s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    const bool linear = s.shapeFormat == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        s.shapeColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    return (pq || linear) && s.backend == Backend::DlssG && s.dlssgDllPath[0] != L'\0';
 }
 
 inline bool reserved_session_words_zero(const Session& s) noexcept
 {
     if (s.reservedTier != 0 || s.reservedAnrOptIn != 0 || s.reservedMarkerToken != 0 ||
         s.reservedXeMfgOptIn != 0 || s.reservedPushflowActive != 0 ||
-        s.reservedRuntimeDir[0] != L'\0' || s.reservedAnrDllPath[0] != L'\0')
+        s.reservedRuntimeDir[0] != L'\0')
+        return false;
+    if (s.backend != Backend::DlssG && s.dlssgDllPath[0] != L'\0')
         return false;
     for (const uint32_t word : s.reservedProviderTail) {
         if (word != 0) return false;
@@ -276,6 +291,8 @@ inline bool validate_session_header(const Session& s) noexcept
         !is_valid_vfg_backoff_max_sec(s.vfgBackoffMaxSec) ||
         !is_valid_shape_format(s.shapeFormat) ||
         !is_valid_shape_color_space(s.shapeColorSpace) ||
+        static_cast<uint32_t>(s.dlssgState) > static_cast<uint32_t>(DlssgState::Fallback1x) ||
+        static_cast<uint32_t>(s.dlssgMaxMultiplier) > max_multiplier ||
         !is_valid_dedup_mode(static_cast<uint32_t>(s.dedupMode)) ||
         !is_valid_live_anchor(static_cast<uint32_t>(s.liveAnchor)) ||
         !is_valid_switch(static_cast<uint32_t>(s.sharedNvofEnabled)) ||
@@ -288,15 +305,15 @@ inline bool validate_session_header(const Session& s) noexcept
         (s.xefgSceneThresholdMilli != 0 &&
             (s.xefgSceneThresholdMilli < 100 || s.xefgSceneThresholdMilli > 1000)) ||
         s.xefgUiMode > 3 || s.smoothMotionDrs > 1 || s.cudaGraphEnabled > 1 ||
-        s.prioritySplitMode > 3 ||
+        s.prioritySplitMode > 4 ||
+        !wmemchr(s.dlssgDllPath, L'\0', ARRAYSIZE(s.dlssgDllPath)) ||
         !wmemchr(s.xessRuntimeDir, L'\0', ARRAYSIZE(s.xessRuntimeDir)) ||
         !wmemchr(s.dmlRuntimeDir, L'\0', ARRAYSIZE(s.dmlRuntimeDir))) return false;
-    // A multiplier-1 recovery header is always legal: run_fallback clears the
-    // XeFG runtime path when it degrades to the original frame.
     if (s.multiplier == 1) return true;
     switch (s.backend) {
     case Backend::NativeVfg:
     case Backend::RifeTrt:
+    case Backend::DlssG:
         return true;
     case Backend::XeFg:
         return s.xessRuntimeDir[0] != L'\0';

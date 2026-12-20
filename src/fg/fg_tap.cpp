@@ -38,6 +38,7 @@ constexpr char dedupModeKey[] = "vfg_dedup_mode";
 constexpr char liveAnchorKey[] = "vfg_live_anchor";
 constexpr char xefgMfgUnlockKey[] = "vfg_xefg_mfg_unlock";
 constexpr char xefgPacingKey[] = "vfg_xefg_pacing";
+constexpr char dlssgDllPathKey[] = "vfg_dlssg_dll_path";
 constexpr char qualityWarningKey[] = "vfg_quality_warning";
 constexpr char perfOptimizedKey[] = "vfg_perf_optimized";
 constexpr char flowResolutionKey[] = "vfg_flow_resolution";
@@ -176,6 +177,7 @@ struct Tap {
     uint32_t gpuPriority{1};
     bool hideFromCapture{false};
     std::string monitorId;
+    std::string dlssgDllPath;
     uint64_t lastTick{};
     uint64_t rejectedSinceNs{};
     uint64_t retiredGeneration{};
@@ -324,14 +326,19 @@ std::vector<MonitorItem> list_monitors()
     return list;
 }
 
-void disconnect(Tap& tap, const char* cause, bool userStop = false) noexcept
+void log_flow_summary(const FlowCounts& counts, const char* cause) noexcept
 {
-    const auto& counts = tap.flowCounts;
     if (counts.eligible || counts.reused)
-        blog(LOG_INFO, "[vfg-shared] summary frames=%llu shared=%llu hit_rate=%.4f reused=%llu cause=%s",
+        blog(LOG_INFO, "[vfg-shared] summary frames=%llu shared=%llu hit_rate=%.4f reused=%llu cause=%s reused_shared=%llu reused_resets=%llu",
             static_cast<unsigned long long>(counts.eligible), static_cast<unsigned long long>(counts.hits),
             counts.eligible ? static_cast<double>(counts.hits) / static_cast<double>(counts.eligible) : 0.0,
-            static_cast<unsigned long long>(counts.reused), cause);
+            static_cast<unsigned long long>(counts.reused), cause,
+            static_cast<unsigned long long>(counts.reusedShared), static_cast<unsigned long long>(counts.reusedResets));
+}
+
+void disconnect(Tap& tap, const char* cause, bool userStop = false) noexcept
+{
+    log_flow_summary(tap.flowCounts, cause);
     tap.flowCounts = {};
     clear_flow_cache(tap);
     tap.flowCacheBroker = nullptr;
@@ -517,7 +524,7 @@ std::optional<FlowPublish> bridge_flow(Tap& tap, const nr::ExportedFlow& lease, 
     out.bundle.pair.pairPrevTick = pair.prevColorKey.canonicalTick;
     out.bundle.pair.pairCurrTick = pair.currColorKey.canonicalTick;
     out.bundle.pair.shotCut = lease.guide.shotCut;
-    out.bundle.pair.reset = request.reset || lease.guide.reset;
+    out.bundle.pair.reset = request.reset || lease.guide.reset || lease.guide.shotCut;
     out.bundle.pair.hasSharedMv = true;
     out.bundle.pair.prevColor = ipc_key(pair.prevColorKey);
     out.bundle.pair.currColor = ipc_key(pair.currColorKey);
@@ -565,10 +572,15 @@ FlowPublish resolve_flow(Tap& tap, uint64_t displayTick, const FlowRequest& requ
         out.bundle.pair.reset = request.reset;
         return out;
     }
-    if (displayed->owner == nr::FlowOwnerPolicy::NrOwned && displayed->provenance == nr::FlowProvenance::Valid &&
-        displayed->pair) {
+    const bool repeat = displayed->provenance == nr::FlowProvenance::DedupReused;
+    if (displayed->owner == nr::FlowOwnerPolicy::NrOwned && displayed->pair &&
+        (displayed->provenance == nr::FlowProvenance::Valid || repeat)) {
         if (const auto lease = broker->find_displayed(tap.nrGeneration, displayTick, nr::FlowConsumer::Fg); lease) {
-            if (auto bridged = bridge_flow(tap, *lease, request)) return *bridged;
+            if (auto bridged = bridge_flow(tap, *lease, request)) {
+                if (repeat && !bridged->bundle.pair.reset)
+                    bridged->bundle.pair.provenance = ipc::FlowProvenance::DedupReused;
+                return *bridged;
+            }
         }
         out.bundle.pair.owner = ipc::FlowOwner::NrOwned;
         out.bundle.pair.provenance = ipc::FlowProvenance::HeldPrevious;
@@ -996,6 +1008,8 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
         auto flow = resolve_flow(tap, display.displayTick, {output, tap.breakPair});
         if (tap.nrPresent && tap.nrEnabled) {
             tap.flowCounts.observe(flow.bundle.pair);
+            if ((tap.flowCounts.eligible + tap.flowCounts.reused) % 600 == 0)
+                log_flow_summary(tap.flowCounts, "running");
             const auto owner = static_cast<uint32_t>(flow.bundle.pair.owner);
             if (owner != tap.flowLoggedOwner) {
                 tap.flowLoggedOwner = owner;
@@ -1114,7 +1128,9 @@ bool start(Tap& tap, bool off)
         opts.fgAntiFlicker = uiPolicy.hud_lock_enabled ? tap.fgAntiFlicker : 0u;
         opts.borderGuard = uiPolicy.hud_lock_enabled ? tap.borderGuard : 0u;
         opts.vfgBackoffMaxSec = tap.vfgBackoffMaxSec;
-        opts.dmlRuntimeDir = tap.backend == Backend::NativeVfg ? Controller::find_dml_runtime_dir() : std::wstring{};
+        opts.dmlRuntimeDir = (tap.backend == Backend::NativeVfg || tap.backend == Backend::DlssG)
+            ? Controller::find_dml_runtime_dir() : std::wstring{};
+        opts.dlssgDllPath = tap.backend == Backend::DlssG ? utf8_to_wide(tap.dlssgDllPath) : std::wstring{};
         opts.dedupMode = tap.dedupMode;
         opts.liveAnchor = tap.liveAnchor;
         opts.transportIntervalNs = obs_get_frame_interval_ns();
@@ -1122,6 +1138,7 @@ bool start(Tap& tap, bool off)
         opts.fpsOverlay = std::min<uint32_t>(tap.fpsOverlay, 2);
         opts.lowLatency = (tap.backend == Backend::XeFg && (off || !xessReady)) ? 0u : (tap.lowLatency ? 1u : 0u);
         opts.gpuPriority = tap.gpuPriority ? 1u : 0u;
+        opts.prioritySplitMode = tap.gpuPriority ? 4u : 0u;
         opts.hideFromCapture = tap.hideFromCapture ? 1u : 0u;
         opts.backend = tap.backend;
         opts.gpuShotChange = tap.gpuShotChange;
@@ -1176,17 +1193,16 @@ void stop(void* data)
 
 Backend decode_backend(long long value)
 {
-    // Values 1 (PushFlow), 2 (ANR) and 4 (XeMFG) were persisted by retired
-    // backends. They normalize to NativeVfg at the settings boundary; the
-    // explicit XeFg (3) and RifeTrt (5) values keep reading as selected.
     if (value == static_cast<long long>(Backend::XeFg)) return Backend::XeFg;
     if (value == static_cast<long long>(Backend::RifeTrt)) return Backend::RifeTrt;
+    if (value == static_cast<long long>(Backend::DlssG)) return Backend::DlssG;
     return Backend::NativeVfg;
 }
 
 static_assert(ui::backend_native_vfg == static_cast<uint32_t>(Backend::NativeVfg));
 static_assert(ui::backend_xefg == static_cast<uint32_t>(Backend::XeFg));
 static_assert(ui::backend_rife_trt == static_cast<uint32_t>(Backend::RifeTrt));
+static_assert(ui::backend_dlssg == static_cast<uint32_t>(Backend::DlssG));
 static_assert(ui::multiplier_max == max_multiplier);
 
 std::filesystem::path host_exe_directory()
@@ -1312,6 +1328,7 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     const bool hideFromCapture = obs_data_get_bool(settings, "vfg_hide_from_capture");
     const bool hideSourceCanvas = obs_data_get_bool(settings, "vfg_hide_source_canvas");
     const char* mon = obs_data_get_string(settings, "vfg_monitor");
+    const char* dlssgPath = obs_data_get_string(settings, dlssgDllPathKey);
     const bool enabled = obs_data_get_bool(settings, "vfg_upscale");
     const bool compare = obs_data_get_bool(settings, "vfg_upscale_compare");
     const auto backend = decode_backend(obs_data_get_int(settings, "vfg_backend"));
@@ -1377,6 +1394,7 @@ void apply_settings(Tap& tap, obs_data_t* settings)
     tap.adaptiveTargetFps = static_cast<uint32_t>(std::clamp(obs_data_get_int(settings, "vfg_adaptive_target_fps"), 0LL, static_cast<long long>(LONG_MAX)));
     tap.hideSourceCanvas.store(hideSourceCanvas, std::memory_order_release);
     tap.monitorId = mon ? mon : "";
+    tap.dlssgDllPath = dlssgPath ? dlssgPath : "";
     tap.lastRefusal.clear();
     if (tap.controller) {
         tap.controller->set_fps_overlay(tap.fpsOverlay);
@@ -1521,6 +1539,11 @@ bool matches_quick_preset(obs_data_t* settings, QuickPreset preset, bool isAmd)
         return false;
     if (!obs_data_get_bool(settings, "vfg_low_latency"))
         return false;
+    if ((preset == QuickPreset::Game60 || preset == QuickPreset::Console30) &&
+        (!obs_data_get_bool(settings, borderGuardKey) || !obs_data_get_bool(settings, "vfg_pacing_repair") ||
+         !obs_data_get_bool(settings, "vfg_gpu_shot_change") ||
+         obs_data_get_int(settings, flowResolutionKey) != default_vfg_flow_resolution))
+        return false;
     switch (preset) {
     case QuickPreset::Game60:
         return obs_data_get_int(settings, "vfg_multiplier") == 2 &&
@@ -1558,6 +1581,12 @@ void apply_quick_preset(obs_data_t* settings, QuickPreset preset, bool isAmd)
     if (!settings) return;
     // Invariant: vfg_xefg_mfg_unlock and vfg_xefg_pacing remain opt-in off;
     // no quick preset ever turns either switch on.
+    if (preset == QuickPreset::Game60 || preset == QuickPreset::Console30) {
+        obs_data_set_bool(settings, borderGuardKey, true);
+        obs_data_set_bool(settings, "vfg_gpu_shot_change", true);
+        obs_data_set_bool(settings, "vfg_pacing_repair", true);
+        obs_data_set_int(settings, flowResolutionKey, default_vfg_flow_resolution);
+    }
     switch (preset) {
     case QuickPreset::Game60:
         obs_data_set_int(settings, "vfg_backend", static_cast<long long>(Backend::NativeVfg));
@@ -1683,6 +1712,7 @@ struct UiLive {
     uint32_t lastRequestedMultiplier{};
     uint32_t xefgRequested{}, xefgConfigured{}, xefgObserved{}, xefgRequestMultiplier{};
     LONG xefgRefusalCode{};
+    uint32_t dlssgState{}, dlssgMaxMultiplier{};
 };
 
 UiLive ui_live(obs_properties_t* properties)
@@ -1705,6 +1735,8 @@ UiLive ui_live(obs_properties_t* properties)
         live.xefgObserved = settings.xefgObserved;
         live.xefgRequestMultiplier = settings.xefgRequestMultiplier;
         live.xefgRefusalCode = settings.xefgRefusalCode;
+        live.dlssgState = settings.dlssgState;
+        live.dlssgMaxMultiplier = settings.dlssgMaxMultiplier;
     }
     return live;
 }
@@ -1789,6 +1821,7 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     set_visible(properties, "vfg_adaptive_target_fps", showAdvanced && obs_data_get_bool(settings, "vfg_adaptive_fg"));
     set_visible(properties, "vfg_shared_nvof", policy.shared_nvof_visible);
     set_visible(properties, "vfg_xess_runtime_info", policy.xess_runtime_visible);
+    set_visible(properties, dlssgDllPathKey, policy.dlssg_options_visible);
 
     if (auto* mult = obs_properties_get(properties, "vfg_multiplier")) {
         obs_property_list_clear(mult);
@@ -1874,7 +1907,15 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
         statusKey = xessReady ? "VFG.Status.XeFg.Ready" : "VFG.Status.XeFg.RuntimeMissing";
     else if (backend == Backend::RifeTrt)
         statusKey = "VFG.Status.RifeTrt.Ready";
-    else {
+    else if (backend == Backend::DlssG) {
+        const char* rawCustom = obs_data_get_string(settings, dlssgDllPathKey);
+        const std::wstring customPath = rawCustom && *rawCustom ? utf8_to_wide(rawCustom) : std::wstring{};
+        std::string dlssgReason;
+        const bool dlssgReady = !isAmd && (!customPath.empty()
+            ? Controller::validate_dlssg_dll(customPath, dlssgReason)
+            : !Controller::find_dlssg_dll_path().empty());
+        statusKey = dlssgReady ? "VFG.Status.DlssG.Ready" : "VFG.Status.DlssG.Missing";
+    } else {
         const bool hasDml = !Controller::find_dml_runtime_dir().empty();
         const bool hasCuda = !Controller::find_runtime_dir().empty();
         statusKey = (isAmd ? hasDml : (hasCuda || hasDml)) ? "VFG.Status.Ready" : "VFG.Status.MissingRuntime";
@@ -1889,6 +1930,30 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
             text = obs_module_text("VFG.Status.PreviewOpen");
             text += " ";
             text += obs_module_text(ui::backend_key(static_cast<uint32_t>(backend)));
+            if (backend == Backend::DlssG && live.dlssgState != 0) {
+                text += " | ";
+                switch (static_cast<DlssgState>(live.dlssgState)) {
+                case DlssgState::Active:
+                    text += obs_module_text("VFG.Status.DlssG.Active");
+                    if (live.dlssgMaxMultiplier >= 2) {
+                        text += " (max ";
+                        text += std::to_string(live.dlssgMaxMultiplier);
+                        text += "x)";
+                    }
+                    break;
+                case DlssgState::FallbackCuda:
+                    text += obs_module_text("VFG.Status.DlssG.FallbackCuda");
+                    break;
+                case DlssgState::FallbackDml:
+                    text += obs_module_text("VFG.Status.DlssG.FallbackDml");
+                    break;
+                case DlssgState::Fallback1x:
+                    text += obs_module_text("VFG.Status.DlssG.Fallback1x");
+                    break;
+                default:
+                    break;
+                }
+            }
             text += " | ";
             text += obs_module_text(statusKey);
         } else {
@@ -1983,8 +2048,15 @@ obs_properties_t* properties(void* opaque)
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.Native"), static_cast<long long>(Backend::NativeVfg));
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.XeFg"), static_cast<long long>(Backend::XeFg));
     obs_property_list_add_int(backend, obs_module_text("VFG.Backend.RifeTrt"), static_cast<long long>(Backend::RifeTrt));
+    obs_property_list_add_int(backend, obs_module_text("VFG.Backend.DlssG"), static_cast<long long>(Backend::DlssG));
     obs_property_set_long_description(backend, obs_module_text("VFG.Hint.Reopen"));
     obs_property_set_modified_callback(backend, refresh_backend_properties);
+
+    auto* dlssgDll = obs_properties_add_path(coreGrp, dlssgDllPathKey, obs_module_text("VFG.DlssG.DllPath"),
+        OBS_PATH_FILE, "DLSS-G DLL (nvngx_dlssg.dll);;DLL (*.dll)", nullptr);
+    obs_property_set_long_description(dlssgDll, obs_module_text("VFG.Hint.DlssG.DllPath"));
+    obs_property_set_visible(dlssgDll, false);
+    obs_property_set_modified_callback(dlssgDll, refresh_backend_properties);
 
     auto* mult = obs_properties_add_list(coreGrp, "vfg_multiplier", obs_module_text("VFG.Multiplier"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2120,7 +2192,8 @@ obs_properties_t* properties(void* opaque)
     auto* shot = obs_properties_add_bool(abGrp, "vfg_gpu_shot_change", obs_module_text("VFG.GpuShotChange"));
     obs_property_set_long_description(shot, obs_module_text("VFG.Hint.GpuShotChange"));
     obs_property_set_modified_callback(shot, on_vfg_detail_modified);
-    obs_properties_add_bool(abGrp, "vfg_pacing_repair", obs_module_text("VFG.PacingRepair"));
+    auto* pacing = obs_properties_add_bool(abGrp, "vfg_pacing_repair", obs_module_text("VFG.PacingRepair"));
+    obs_property_set_modified_callback(pacing, on_vfg_detail_modified);
     auto* adaptive = obs_properties_add_bool(abGrp, "vfg_adaptive_fg", obs_module_text("VFG.AdaptiveFG"));
     auto* target = obs_properties_add_list(abGrp, "vfg_adaptive_target_fps", obs_module_text("VFG.AdaptiveTargetFPS"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2230,6 +2303,7 @@ extern "C" void nr_register_vfg_tap()
         obs_data_set_default_bool(settings, "vfg_hide_from_capture", false);
         obs_data_set_default_bool(settings, "vfg_hide_source_canvas", false);
         obs_data_set_default_int(settings, "vfg_backend", static_cast<long long>(ui::defaults.backend));
+        obs_data_set_default_string(settings, dlssgDllPathKey, "");
         // XeFG opt-ins ship off; no preset, migration or default may enable them.
         obs_data_set_default_bool(settings, xefgMfgUnlockKey, false);
         obs_data_set_default_bool(settings, xefgPacingKey, false);

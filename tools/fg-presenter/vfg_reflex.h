@@ -80,27 +80,29 @@ struct GpuPriorityReadback {
 
 constexpr int d3d_queue_priority_for_mode(uint32_t splitMode, bool legacyHigh) noexcept
 {
-    if (splitMode > 3) return legacyHigh ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    if (splitMode >= 4u) return legacyHigh ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     return (splitMode == 1u || splitMode == 3u) ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
 }
 
 constexpr int cuda_stream_priority_for_mode(uint32_t splitMode) noexcept
 {
-    return (splitMode == 1u || splitMode == 3u) ? -1 : 0;
+    return (splitMode == 1u || splitMode == 3u || splitMode == 4u) ? -1 : 0;
 }
 
-inline GpuPriorityReadback set_gpu_process_priority_mode(uint32_t splitMode, bool legacyHigh, FILE* log) noexcept {
-    GpuPriorityReadback out{};
-    out.mode = splitMode;
-    const bool wantD3dkmtHigh = splitMode <= 3u ? (splitMode == 2u || splitMode == 3u) : legacyHigh;
-    out.d3dkmtRequested = wantD3dkmtHigh ? 3 : 2;
-    out.d3dQueueRequested = d3d_queue_priority_for_mode(splitMode, legacyHigh);
-    out.cudaStreamRequested = cuda_stream_priority_for_mode(splitMode);
+struct D3dkmtPriorityResult {
+    int requested{2};
+    int actual{-1};
+    LONG status{};
+    const char* state{"UNKNOWN"};
+};
 
+inline D3dkmtPriorityResult set_d3dkmt_process_priority(int requested, FILE* log = nullptr) noexcept {
+    D3dkmtPriorityResult out{};
+    out.requested = requested;
     HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
     if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
     if (!gdi) {
-        out.d3dkmtState = "PRIORITY_UNSUPPORTED";
+        out.state = "PRIORITY_UNSUPPORTED";
         return out;
     }
     using SetPrioFn = LONG(NTAPI*)(HANDLE, int);
@@ -108,15 +110,46 @@ inline GpuPriorityReadback set_gpu_process_priority_mode(uint32_t splitMode, boo
     auto setFn = reinterpret_cast<SetPrioFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
     auto getFn = reinterpret_cast<GetPrioFn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"));
     if (!setFn) {
-        out.d3dkmtState = "PRIORITY_UNSUPPORTED";
+        out.state = "PRIORITY_UNSUPPORTED";
         return out;
     }
-    out.d3dkmtStatus = setFn(GetCurrentProcess(), out.d3dkmtRequested);
-    if (getFn) (void)getFn(GetCurrentProcess(), &out.d3dkmtActual);
-    if (out.d3dkmtStatus == 0) out.d3dkmtState = "OK";
-    else if (static_cast<unsigned long>(out.d3dkmtStatus) == 0xC00000BBul ||
-             static_cast<unsigned long>(out.d3dkmtStatus) == 0xC0000022ul) out.d3dkmtState = "PRIORITY_UNSUPPORTED";
-    else out.d3dkmtState = "APPLY_FAILED";
+    out.status = setFn(GetCurrentProcess(), requested);
+    if (getFn) (void)getFn(GetCurrentProcess(), &out.actual);
+    if (out.status == 0) out.state = "OK";
+    else if (static_cast<unsigned long>(out.status) == 0xC00000BBul ||
+             static_cast<unsigned long>(out.status) == 0xC0000022ul ||
+             static_cast<unsigned long>(out.status) == 0xC0000061ul) out.state = "PRIORITY_UNSUPPORTED";
+    else out.state = "APPLY_FAILED";
+    if (log) {
+        fprintf(log, "event=gpu_priority_change requested=%d actual=%d ntstatus=0x%08lX state=%s\n",
+            out.requested, out.actual, static_cast<unsigned long>(out.status), out.state);
+    }
+    return out;
+}
+
+inline GpuPriorityReadback set_gpu_process_priority_mode(uint32_t splitMode, bool legacyHigh, FILE* log) noexcept {
+    GpuPriorityReadback out{};
+    out.mode = splitMode;
+    out.d3dQueueRequested = d3d_queue_priority_for_mode(splitMode, legacyHigh);
+    out.cudaStreamRequested = cuda_stream_priority_for_mode(splitMode);
+
+    if (splitMode >= 4u && legacyHigh) {
+        // Veyra Realtime Priority (5) with graceful fallback 5 -> 4 (HIGH) -> 3 (ABOVE_NORMAL).
+        out.d3dkmtRequested = 5;
+        D3dkmtPriorityResult res = set_d3dkmt_process_priority(5);
+        if (res.status != 0) res = set_d3dkmt_process_priority(4);
+        if (res.status != 0) res = set_d3dkmt_process_priority(3);
+        out.d3dkmtActual = res.actual;
+        out.d3dkmtStatus = res.status;
+        out.d3dkmtState = res.state;
+    } else {
+        const bool wantD3dkmtHigh = splitMode <= 3u ? (splitMode == 2u || splitMode == 3u) : legacyHigh;
+        out.d3dkmtRequested = wantD3dkmtHigh ? 3 : 2;
+        const D3dkmtPriorityResult res = set_d3dkmt_process_priority(out.d3dkmtRequested);
+        out.d3dkmtActual = res.actual;
+        out.d3dkmtStatus = res.status;
+        out.d3dkmtState = res.state;
+    }
 
     if (log) {
         fprintf(log,

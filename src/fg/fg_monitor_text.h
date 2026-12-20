@@ -42,6 +42,7 @@ namespace ui {
 inline constexpr uint32_t backend_native_vfg = 0;
 inline constexpr uint32_t backend_xefg = 3;
 inline constexpr uint32_t backend_rife_trt = 5;
+inline constexpr uint32_t backend_dlssg = 6;
 inline constexpr uint32_t multiplier_min = 2;
 inline constexpr uint32_t multiplier_max = 4;
 // XeFG's unlocked ceiling. session.max_multiplier stays 4; the 6 ceiling lives
@@ -92,6 +93,7 @@ struct Policy {
     bool low_latency_visible = true;    // Reflex gets a device only for NativeVfg
     bool shared_nvof_visible = false;   // no presenter reads session.sharedNvofEnabled
     bool xess_runtime_visible = false;  // the XeSS runtime row only applies to XeFG
+    bool dlssg_options_visible = false; // custom BYO DLL path & status apply to DLSS-G
     bool xefg_toggles_visible = false;  // the two opt-in rows only exist for XeFG
     bool xefg_unlock = false;
     bool xefg_pacing = false;
@@ -183,6 +185,12 @@ inline Policy policy(const Selection& selection) noexcept
         result.quality_visible = false;
         result.low_latency_visible = false;
         result.xess_runtime_visible = false;
+    } else if (selection.backend == backend_dlssg) {
+        result.quality_visible = false;
+        result.low_latency_visible = true;
+        result.xess_runtime_visible = false;
+        result.dlssg_options_visible = true;
+        result.multiplier_hint_key = "VFG.Hint.MultiplierDlssg";
     }
     result.effective_multiplier = clamp_multiplier(selection.requested_multiplier, result.multiplier_limit);
     if (selection.backend != backend_xefg)
@@ -207,6 +215,7 @@ inline const char* backend_key(uint32_t backend) noexcept
     switch (backend) {
     case backend_xefg: return "VFG.Backend.XeFg";
     case backend_rife_trt: return "VFG.Backend.RifeTrt";
+    case backend_dlssg: return "VFG.Backend.DlssG";
     case backend_native_vfg:
     default: return "VFG.Backend.Native";
     }

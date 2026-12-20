@@ -40,7 +40,7 @@ struct StabilizeSettings {
     float temporalStrength = 0.0f; // 0..1 (0 disables motion-compensated temporal stability)
     float holdStrength = 0.0f;     // 0..1 (0 disables static-area output hold)
     float holdTolerance = 0.02f;   // 0.005..0.10 relative luma tolerance
-    uint32_t motionMode = 1;       // 0 = refined NvofDensify, 1 = bilinear, 2 = zero motion
+    uint32_t motionMode = 1;       // 0 = Veyra densified block vectors, 1 = Veyra refined optical flow, 2 = zero motion
     bool valid() const {
         return std::isfinite(temporalStrength) && temporalStrength >= 0.0f && temporalStrength <= 1.0f &&
                std::isfinite(holdStrength) && holdStrength >= 0.0f && holdStrength <= 1.0f &&

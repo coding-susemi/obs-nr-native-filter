@@ -130,7 +130,7 @@ std::optional<Frame> snapshot(const WireFrame& wire){
   !flow_enums_valid(result.flow.owner,result.flow.provenance))return {};
  if(result.flow.hasSharedMv&&(!result.shape.guides.width||!result.shape.guides.height||
   result.shape.guides.width>16384||result.shape.guides.height>16384||result.flow.owner==FlowOwner::Unavailable||
-  result.flow.provenance!=FlowProvenance::Valid||!result.flow.pairCurrTick||
+  (!result.flow.carries_guide()&&result.flow.provenance!=FlowProvenance::Valid)||!result.flow.pairCurrTick||
   !std::isfinite(result.flow.mvScaleX)||!std::isfinite(result.flow.mvScaleY)||
   result.flow.mvScaleX==0||result.flow.mvScaleY==0||!key_set(result.key)||
   !key_set(result.flow.prevColor)||result.flow.currColor!=result.key||

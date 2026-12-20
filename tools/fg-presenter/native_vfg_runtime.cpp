@@ -50,6 +50,10 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
     p.cuCtxPushCurrent = bind_sym<decltype(p.cuCtxPushCurrent)>(nvcuda, "cuCtxPushCurrent_v2");
     p.cuCtxPopCurrent = bind_sym<decltype(p.cuCtxPopCurrent)>(nvcuda, "cuCtxPopCurrent_v2");
     p.cuStreamCreate = bind_sym<decltype(p.cuStreamCreate)>(nvcuda, "cuStreamCreate");
+    if (const auto fn = GetProcAddress(nvcuda, "cuStreamCreateWithPriority"))
+        std::memcpy(&p.cuStreamCreateWithPriority, &fn, sizeof(fn));
+    if (const auto fn = GetProcAddress(nvcuda, "cuCtxGetStreamPriorityRange"))
+        std::memcpy(&p.cuCtxGetStreamPriorityRange, &fn, sizeof(fn));
     p.cuStreamDestroy = bind_sym<decltype(p.cuStreamDestroy)>(nvcuda, "cuStreamDestroy_v2");
     p.cuSignalExternalSemaphoresAsync = bind_sym<decltype(p.cuSignalExternalSemaphoresAsync)>(
         nvcuda, "cuSignalExternalSemaphoresAsync");
@@ -97,7 +101,17 @@ NativeVfg::NativeVfg(const fs::path& runtimeDir, Gpu& gpu, const Session& sessio
     p.cu_check(p.cuDevicePrimaryCtxRetain(&p.cudaContext, p.device), "cuDevicePrimaryCtxRetain");
     p.retained = true;
     Impl::CtxGuard ctx(p);
-    p.cu_check(p.cuStreamCreate(&p.stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
+    const bool wantHighCudaStream = session.prioritySplitMode == 1u || session.prioritySplitMode == 3u ||
+        session.prioritySplitMode == 4u;
+    bool streamCreated = false;
+    if (wantHighCudaStream && p.cuStreamCreateWithPriority) {
+        int least = 0, greatest = -1;
+        if (p.cuCtxGetStreamPriorityRange) (void)p.cuCtxGetStreamPriorityRange(&least, &greatest);
+        if (p.cuStreamCreateWithPriority(&p.stream, CU_STREAM_NON_BLOCKING, greatest) == CUDA_SUCCESS)
+            streamCreated = true;
+    }
+    if (!streamCreated)
+        p.cu_check(p.cuStreamCreate(&p.stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
     const auto importFence = [&](ComPtr<ID3D12Fence>& fence, CUexternalSemaphore& semaphore) {
         Handle fenceHandle;
         check(gpu.d3d_device()->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)), "CUDA fence");

@@ -76,6 +76,10 @@ struct FlowSample {
  // A pair is exposed only when prevColor equals the previous colour slot's key
  // and currColor equals this colour slot's key.
  FrameKey prevColor{},currColor{};
+ bool carries_guide() const noexcept {
+  return hasSharedMv && owner==FlowOwner::NrOwned &&
+   (provenance==FlowProvenance::Valid || provenance==FlowProvenance::DedupReused);
+ }
 };
 struct Frame {
  uint64_t generation=0, serial=0, timestampNs=0, arrivalNs=0;
@@ -94,7 +98,7 @@ struct CopyStep {
  Status status;
  std::optional<CopyTicket> current{};
  std::optional<CopyTicket> previous{}; // Present only for a compatible adjacent input pair.
- // True only when both tickets carry the same NrOwned+Valid flow with adjacent
+ // True only when both tickets carry exact NR guides with adjacent
  // ticks and identical guide extents: a caller must not interpolate a mixed pair.
  bool hasValidSharedMv=false;
 };

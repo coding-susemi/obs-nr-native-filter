@@ -327,12 +327,7 @@ struct NativeOutput::Impl {
     {
         const auto broker=find_flow_broker(instance,input.resourceGeneration);
         if(!broker) return;
-        std::optional<FramePairKey> pair;
-        if(selected.kind==OutputKind::DelayedNr && selected.job && !dedupReused)
-            pair=broker->pair_for_job(input.resourceGeneration,input.canonicalTick,selected.job->submissionSerial);
-        const auto displayed=classify_display(DisplayInput{selected.kind,selected.status,input.settings.enabled,
-            selected.resetTemporal,heldPrevious,dedupReused,pair});
-        broker->record_display(input.resourceGeneration,input.canonicalTick,displayed);
+        broker->record_selection(selected,{input.resourceGeneration,input.settings.enabled,heldPrevious,dedupReused});
     }
     void observe()
     {
@@ -619,7 +614,8 @@ Selection NativeOutput::tick(const IngressSample& input,ID3D11Texture2D* borrowe
             return selected.job && r.ticket.key==*selected.job;
         });
         require(old!=p.records.end(),"native exact selected NR resource owner");
-        dedupReused=old->job->reused;
+        // Periodic residual warps also skip inference, but are new pictures.
+        dedupReused=old->job->reused && old->job->contract.input.settings.reuse==NrReuseMode::Off;
         const auto consumer=old->bridge->acquire_output(old->ticket);
         require(consumer && old->bridge->copy_to(*consumer,target),"native selected output consumer copy");
         require(static_cast<bool>(old->bridge->end_consumer(*consumer)),"native selected output consumer end");

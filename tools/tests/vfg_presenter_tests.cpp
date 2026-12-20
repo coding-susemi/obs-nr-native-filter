@@ -20,7 +20,7 @@ int main()
     try {
         Session s{};
         expect(validate_session_header(s), "default session header valid");
-        expect(s.sessionVersion == 7 && max_pair_subframes == 7, "Session v7 with seven subframes");
+        expect(s.sessionVersion == 8 && max_pair_subframes == 7, "Session v8 with seven subframes");
         s.backend = Backend::RifeTrt;
         s.multiplier = 4;
         s.prioritySplitMode = 2;

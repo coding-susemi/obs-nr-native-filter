@@ -24,11 +24,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     const uint2 baseAt = (baseW == histW && baseH == histH) ? id.xy : min(
         uint2((float2(id.xy) + 0.5) * float2(baseW, baseH) / float2(histW, histH)),
         uint2(baseW - 1u, baseH - 1u));
-    const uint2 confAt = (confW == histW && confH == histH) ? id.xy : min(
-        uint2((float2(id.xy) + 0.5) * float2(confW, confH) / float2(histW, histH)),
-        uint2(confW - 1u, confH - 1u));
     float2 f = baseFlow.Load(int3(baseAt, 0)) * float2(workW, workH) / float2(baseW, baseH);
-    float c = confTex.Load(int3(confAt, 0));
+    // The sanitized NR ring supplies vectors only. Splat still checks local
+    // agreement and speed; never interpret horizontal velocity as confidence.
+    float c = 1.0;
+    if (confW != 0u) {
+        const uint2 confAt = (confW == histW && confH == histH) ? id.xy : min(
+            uint2((float2(id.xy) + 0.5) * float2(confW, confH) / float2(histW, histH)),
+            uint2(confW - 1u, confH - 1u));
+        c = confTex.Load(int3(confAt, 0));
+    }
     if (!all(isfinite(f))) { f = float2(0.0, 0.0); c = 0.0; }
     if (!isfinite(c)) c = 0.0;
     borderFlow[id.xy] = float4(f, saturate(c), 1.0);

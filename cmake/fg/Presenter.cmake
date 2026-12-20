@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
-add_library(fg_control STATIC src/fg/fg_controller.cpp)
-target_link_libraries(fg_control PUBLIC fg_ipc PRIVATE bcrypt)
+add_library(fg_control STATIC src/fg/fg_controller.cpp src/fg/fg_dlssg_admission.cpp)
+target_link_libraries(fg_control PUBLIC fg_ipc PRIVATE bcrypt wintrust crypt32)
 target_compile_options(fg_control PRIVATE /W4 /WX /permissive-)
 target_sources(obs-nr-filter PRIVATE src/fg/fg_tap.cpp)
 target_link_libraries(obs-nr-filter PRIVATE fg_control)

@@ -20,7 +20,7 @@ struct PairLayout {
     }
     constexpr bool mixed_for_budget(unsigned multiplier) const noexcept
     {
-        return quality == Quality::High && budgetMix && multiplier > 2;
+        return quality == Quality::High && budgetMix && multiplier >= 2;
     }
     // Mixed tiers keep the nearest-to-midpoint image on the primary model.
     // Break ties toward the later image, including fractional schedules.
