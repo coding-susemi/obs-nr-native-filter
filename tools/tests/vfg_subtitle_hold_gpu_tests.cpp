@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vfg_subtitle_hold.h"
 #include <d3d12sdklayers.h>
+#include <DirectXPackedVector.h>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -66,34 +67,52 @@ struct Device {
     }
     Image transfer(ID3D12Resource* tex, const Image& data = {})
     {
-        const auto fmt = tex->GetDesc().Format;
-        const UINT pitch = w * (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4);
-        const UINT bytes = pitch*h;
-        auto staging = buffer(bytes,data.empty() ? D3D12_HEAP_TYPE_READBACK : D3D12_HEAP_TYPE_UPLOAD);
-        D3D12_TEXTURE_COPY_LOCATION image{tex,D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
-        D3D12_TEXTURE_COPY_LOCATION buf{staging.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,{0}};
-        buf.PlacedFootprint.Footprint = {fmt,w,h,1,pitch};
+        const auto desc = tex->GetDesc();
+        const UINT tw = static_cast<UINT>(desc.Width);
+        const UINT th = desc.Height;
+        const auto fmt = desc.Format;
+        const UINT bpp = fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+        const UINT rowBytes = tw * bpp;
+        const UINT pitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
+            ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+        const UINT bytes = pitch * th;
+        const UINT packedWords = (rowBytes * th) / 4u;
+        auto staging = buffer(bytes, data.empty() ? D3D12_HEAP_TYPE_READBACK : D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_TEXTURE_COPY_LOCATION image{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION buf{staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {0}};
+        buf.PlacedFootprint.Footprint = {fmt, tw, th, 1, pitch};
         void* ptr{};
         if (!data.empty()) {
-            require(data.size()*4 == bytes,"image size");
-            check(staging->Map(0,nullptr,&ptr));
-            std::memcpy(ptr,data.data(),bytes);
-            staging->Unmap(0,nullptr);
+            require(data.size() == packedWords, "image size");
+            check(staging->Map(0, nullptr, &ptr));
+            auto* dstBytes = static_cast<uint8_t*>(ptr);
+            const auto* srcBytes = reinterpret_cast<const uint8_t*>(data.data());
+            for (UINT y = 0; y < th; ++y)
+                std::memcpy(dstBytes + size_t(y) * pitch, srcBytes + size_t(y) * rowBytes, rowBytes);
+            staging->Unmap(0, nullptr);
             D3D12_RESOURCE_BARRIER b{};
-            b.Transition = {tex,0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST};
-            cmd->ResourceBarrier(1,&b);
-            cmd->CopyTextureRegion(&image,0,0,0,&buf,nullptr);
-            std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
-            cmd->ResourceBarrier(1,&b);
+            b.Transition = {tex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd->ResourceBarrier(1, &b);
+            cmd->CopyTextureRegion(&image, 0, 0, 0, &buf, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            cmd->ResourceBarrier(1, &b);
             submit();
             return {};
         }
-        cmd->CopyTextureRegion(&buf,0,0,0,&image,nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {tex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1, &b);
+        cmd->CopyTextureRegion(&buf, 0, 0, 0, &image, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cmd->ResourceBarrier(1, &b);
         submit();
-        check(staging->Map(0,nullptr,&ptr));
-        Image result(bytes/4);
-        std::memcpy(result.data(),ptr,bytes);
-        staging->Unmap(0,nullptr);
+        check(staging->Map(0, nullptr, &ptr));
+        Image result(packedWords);
+        const auto* srcBytes = static_cast<const uint8_t*>(ptr);
+        auto* dstBytes = reinterpret_cast<uint8_t*>(result.data());
+        for (UINT y = 0; y < th; ++y)
+            std::memcpy(dstBytes + size_t(y) * rowBytes, srcBytes + size_t(y) * pitch, rowBytes);
+        staging->Unmap(0, nullptr);
         return result;
     }
     void verify()
@@ -111,56 +130,57 @@ struct Device {
 struct Scene {
     Device& d;
     guards::Context pool;
-    guards::Texture a,b,g;
+    guards::Texture a, b, g;
     VfgHudLock lock;
-    Scene(Device& device, DXGI_FORMAT fmt, VfgHudLock::Options options) : d(device),
-        pool(d.dev.Get(),{D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,fmt,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,{}}),
-        a(pool.make({w,h},fmt)), b(pool.make({w,h},fmt)), g(pool.make({w,h},fmt)),
-        lock(d.dev.Get(),a.get()->GetDesc(),options) {}
-    VfgHudLock::Ticket prepare(unsigned bank, bool reset = false)
+    Scene(Device& device, DXGI_FORMAT fmt, VfgHudLock::Options options, UINT width = w, UINT height = h) : d(device),
+        pool(d.dev.Get(), {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height, 1, 1, fmt, {1, 0},
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, {}}),
+        a(pool.make({width, height}, fmt)), b(pool.make({width, height}, fmt)), g(pool.make({width, height}, fmt)),
+        lock(d.dev.Get(), a.get()->GetDesc(), options) {}
+    VfgHudLock::Ticket prepare(unsigned bank, bool reset = false, bool hud = true, bool hudReset = false)
     {
-        const auto ticket = lock.prepare(d.cmd.Get(),{bank,a.get(),b.get(),reset});
+        const auto ticket = lock.prepare(d.cmd.Get(), {bank, a.get(), b.get(), reset, hud, hudReset});
         d.submit();
         return ticket;
     }
-    Image display(VfgHudLock::Ticket ticket, float phase)
+    Image display(VfgHudLock::Ticket ticket, float phase, bool hud = true)
     {
-        return d.transfer(lock.compose(d.cmd.Get(),ticket,{g.get(),phase,phase > 0.5f}));
+        return d.transfer(lock.compose(d.cmd.Get(), ticket, {g.get(), phase, phase > 0.5f, hud}));
     }
-    void release(VfgHudLock::Ticket ticket) { lock.retire(ticket,d.fence.Get(),d.value); }
+    void release(VfgHudLock::Ticket ticket) { lock.retire(ticket, d.fence.Get(), d.value); }
 };
 void hud(Device& d)
 {
-    Scene s(d,DXGI_FORMAT_R8G8B8A8_UNORM,{true,true});
+    Scene s(d, DXGI_FORMAT_R8G8B8A8_UNORM, {true, true});
     // G exceeds the midpoint by 6. The 3 masked rows (two skirts,
     // one half-transparent bar) transmit 5/6 of that offset.
-    d.transfer(s.g.get(),Image(w*h,gray(58)));
+    d.transfer(s.g.get(), Image(w * h, gray(58)));
     for (UINT i = 0; i <= 13; ++i) {
-        const auto bg = i%2 ? 72u : 32u;
-        Image frame(w*h,gray(bg));
+        const auto bg = i % 2 ? 72u : 32u;
+        Image frame(w * h, gray(bg));
         for (UINT x = 40; x < 120; ++x) {
-            frame[30*w+x] = gray(255);
-            frame[38*w+x] = gray(128+bg/2);
+            frame[30 * w + x] = gray(255);
+            frame[38 * w + x] = gray(128 + bg / 2);
             for (UINT y = 80; y <= 90; ++y)
-                frame[y*w+x] = gray(y == 80 || y == 90 || (i == 13 && y == 85) ? 255 : 20);
+                frame[y * w + x] = gray(y == 80 || y == 90 || (i == 13 && y == 85) ? 255 : 20);
         }
         for (UINT y = 50; y <= 58; ++y)
-            for (UINT x = 150; x <= 158; ++x) frame[y*w+x] = gray(220);
-        d.transfer(s.b.get(),frame);
-        const auto ticket = s.prepare(i%2);
+            for (UINT x = 150; x <= 158; ++x) frame[y * w + x] = gray(220);
+        d.transfer(s.b.get(), frame);
+        const auto ticket = s.prepare(i % 2);
         if (i == 13) {
-            const auto clean = d.transfer(s.lock.input(ticket,1));
+            const auto clean = d.transfer(s.lock.input(ticket, 1));
             require(clean[54*w+154] == gray(bg),"button closure");
-            const auto out = s.display(ticket,0.5f);
+            const auto out = s.display(ticket, 0.5f);
             UINT bad = 0;
             for (UINT x = 44; x < 116; ++x)
-                bad += clean[38*w+x] != gray(bg) || clean[30*w+x] != gray(bg) ||
-                    out[38*w+x] != gray(159) || out[30*w+x] != gray(255);
-            require(!bad,"HUD/bar residual");
+                bad += clean[38 * w + x] != gray(bg) || clean[30 * w + x] != gray(bg) ||
+                    out[38 * w + x] != gray(159) || out[30 * w + x] != gray(255);
+            require(!bad, "HUD/bar residual");
             require(out[85*w+70] == gray(20) && s.display(ticket,0.75f)[85*w+70] == gray(255),"dynamic rail");
         }
         s.release(ticket);
-        std::swap(s.a,s.b);
+        std::swap(s.a, s.b);
     }
 }
 void movingWorld(Device& d)
@@ -302,6 +322,7 @@ void dynamicHudToggle(Device& d)
     require(runRail({false,false,true}) == gray(255),"hud=false + dynamicHud=true failed to protect dynamic rail");
 }
 }
+#include "vfg_hud_vfg_mode_tests.h"
 int main()
 {
     try {
@@ -313,8 +334,15 @@ int main()
         scRgb(d);
         hudProtectCenterCrosshair(d);
         dynamicHudToggle(d);
+        vfgFixedHudStrokesForFormat(d, DXGI_FORMAT_R8G8B8A8_UNORM, "SDR");
+        vfgFixedHudStrokesForFormat(d, DXGI_FORMAT_R10G10B10A2_UNORM, "PQ");
+        vfgFixedHudStrokesForFormat(d, DXGI_FORMAT_R16G16B16A16_FLOAT, "scRGB");
+        vfgClosedMovingMinimap(d);
+        vfgEscapedHudSamplesAndToggle(d);
+        vfgNegativeControlsAndBankIsolation(d);
+        standingStillDecayInpaint(d);
         d.verify();
-        std::puts("PASS debugErrors=0 HUD/bar residual=0 multi-line ghost=0 snap=.5001 PQ overmask=0 promotePrev isolated scRGB exact hudProtectCenter=fast dynamicHudToggle=ok");
+        std::puts("PASS debugErrors=0 HUD/bar residual=0 multi-line ghost=0 snap=.5001 PQ overmask=0 promotePrev isolated scRGB exact hudProtectCenter=fast dynamicHudToggle=ok vfgPair=SDR/PQ/scRGB vfgHigh2xMinimap=ok escapedSamples=ok negControls=ok inpaintDecay=ok");
     } catch (const std::exception& e) {
         std::fprintf(stderr,"FAIL: %s\n",e.what());
         return 1;

@@ -115,6 +115,7 @@ class Gpu final {
     static_assert(batch_capacity == VfgHudLock::max_banks);
     std::array<GuardBank, batch_capacity> guards_;
     std::unique_ptr<VfgHudLock> protection_;
+    VfgHudLock::StaticMode hudMode_{VfgHudLock::StaticMode::Inpaint};
     bool subtitles_{}, dynamicHud_{}, border_{}, flicker_{}, rife_{}, dml_{};
     void prepare_post(guards::Command, GuardBank&, const FgPairDesc&);
     uint32_t compareParity_{};

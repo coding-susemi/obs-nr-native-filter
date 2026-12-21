@@ -14,12 +14,13 @@ set(guard_headers "")
 target_sources(vfg_filter_output_tests PRIVATE tools/tests/vfg_hdr_receiver.cpp)
 target_link_libraries(vfg_filter_output_tests PRIVATE fg_ipc)
 foreach(pass HudLockUpdate HudLockMask HudLockInpaint HudLockDynamic HudLockFill HudLockCompose
+             HudLockVfgLayout HudLockVfgCompose
              PushOverlay PushOverlayFill PushOverlayCompose)
   set(header "${CMAKE_CURRENT_BINARY_DIR}/${pass}.h")
   add_custom_command(OUTPUT "${header}"
     COMMAND "${NR_COLOR_DXC}" -WX -Ges -T cs_6_0 -E main -Fh "${header}"
       -Vn "${pass}" "${guard_dir}/${pass}.hlsl"
-    DEPENDS "${guard_dir}/${pass}.hlsl" "${guard_dir}/HudLockWeight.hlsli" VERBATIM)
+    DEPENDS "${guard_dir}/${pass}.hlsl" "${guard_dir}/HudLockWeight.hlsli" "${guard_dir}/HudPanel.hlsli" VERBATIM)
   list(APPEND guard_headers "${header}")
 endforeach()
 set(overlay "${CMAKE_CURRENT_BINARY_DIR}/OverlayComposite.h")

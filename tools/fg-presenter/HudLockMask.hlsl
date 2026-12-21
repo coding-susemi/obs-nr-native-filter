@@ -4,12 +4,14 @@
 //   stage 0: classifies confirmed HUD core pixels (static edges, enclosed button/stroke
 //            interiors, and static-HUD-anchored translucent bars) into coreMask.
 //   stage 1: dilates coreMask by grow pixels via groupshared LDS tile into lockMask[parity].
+#include "HudLockWeight.hlsli"
+
 Texture2D<float4> stateTex : register(t0);   // stage 0: HudLockUpdate state
 Texture2D<float> coreTex : register(t1);     // stage 1: core mask from stage 0
 RWTexture2D<float> outMask : register(u0);   // stage 0 -> coreMask, stage 1 -> lockMask[parity]
 cbuffer Constants : register(b0) {
     uint width, height, stage, outputMode;
-    uint reset, requireMotionProof, pad0, pad1;
+    uint reset, requireMotionProof, allowCenterReticle, allowDynamicPerimeter;
 };
 
 groupshared float sCoreTile[24][24];
@@ -20,27 +22,32 @@ bool isStaticEdge(float4 q, float minEdge, float minProof) {
 
 void runCore(uint2 id) {
     if (id.x >= width || id.y >= height) return;
-    if (reset != 0) { outMask[id] = 0.0; return; }
+    const int2 p = int2(id);
+    const int cx = int(width / 2u);
+    const int cy = int(height / 2u);
+    const bool inCenterReticleZone = (allowCenterReticle != 0u) &&
+        (abs(p.x - cx) <= max(int(width) / 12, 16)) &&
+        (abs(p.y - cy) <= max(int(height) / 12, 16));
+    // Legacy inpaint also handles the buttons and rails across the top strip.
+    const bool perimeter = allowDynamicPerimeter != 0u && inDynamicHudPerimeter(id, width, height);
+    if (reset != 0u || (!inHudLockCorner(id, width, height) && !inCenterReticleZone && !perimeter)) {
+        outMask[id] = 0.0;
+        return;
+    }
 
     const float4 st = stateTex[id];
-    const float minProof = (requireMotionProof != 0) ? 0.65 : 0.0;
+    const float minProof = (requireMotionProof != 0u) ? 0.70 : 0.0;
     if (st.w < minProof || (st.x < 0.80 && abs(st.z) < 0.50)) {
         outMask[id] = 0.0;
         return;
     }
 
-    const int2 p = int2(id);
     const int2 maxPt = int2(int(width) - 1, int(height) - 1);
     const int scale = (height >= 1800u) ? 2 : 1;
-    const float minEdge = (outputMode == 1) ? 0.03 : 0.04;
+    const float minEdge = (outputMode == 1u) ? 0.03 : 0.04;
 
     bool isCore = false;
     if (st.x >= 0.80) {
-        const int cx = int(width / 2u);
-        const int cy = int(height / 2u);
-        const bool inCenterReticleZone =
-            (abs(p.x - cx) <= max(int(width) / 12, 16)) &&
-            (abs(p.y - cy) <= max(int(height) / 12, 16));
         // 1. Confirmed static edge (reject isolated 1-px speckles outside center reticle zone;
         //    protect crisp 1-px center reticle dots under HudProtect).
         if (st.y >= minEdge) {

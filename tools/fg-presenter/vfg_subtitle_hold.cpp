@@ -131,7 +131,7 @@ void Context::run(Command cmd, const Pass& pass) const
     while (i < tables) cmd->SetComputeRootDescriptorTable(i++,(*pass.writes.begin())->uav);
     cmd->ResourceBarrier(b.count,b.items);
     cmd->SetComputeRoot32BitConstants(tables,20,pass.constants.data(),0);
-    cmd->Dispatch(pass.groups.w,pass.groups.h,1);
+    cmd->Dispatch(pass.groups.w,pass.groups.h,pass.groupZ);
     b.restore(cmd);
 }
 void Context::copy(Command cmd, ID3D12Resource* dst, ID3D12Resource* src)

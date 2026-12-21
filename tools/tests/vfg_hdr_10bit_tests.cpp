@@ -35,13 +35,14 @@ Image solid(UINT half)
     return image;
 }
 
-void guarded_frames(LUID adapter)
+void guarded_frames(LUID adapter, Backend backend)
 {
     auto s = hdr(adapter,true);
+    s.backend = backend;
     s.fgAntiFlicker = 1;
     Device d(s);
     auto& gpu = d.gpu;
-    gpu.configure_guards(s, true);
+    gpu.configure_guards(s, backend == Backend::NativeVfg);
     const auto upload = [&](unsigned i, const Image& data) {
         gpu.prepare_input(i);
         d.transfer(gpu.rawInput[i].Get(),data);
@@ -72,8 +73,12 @@ void guarded_frames(LUID adapter)
         if (i == 13) {
             expect(!change.same && !change.cut,"subtitle entry misclassified");
             const auto clean = d.transfer(pair.currTex);
-            std::printf("PQ inpaint background=%08x hud=%08x subtitle=%08x\n",clean[0],clean[hud],clean[subtitle]);
-            expect(clean[hud] == clean[0] && clean[subtitle] == clean[0],"PQ inpaint missing");
+            std::printf("PQ input background=%08x hud=%08x subtitle=%08x\n",clean[0],clean[hud],clean[subtitle]);
+            // Veyra 2.2.6 VfgPair keeps PQ HUD intact in VFG inputs while SubtitleHold still inpaints subtitles.
+            if (backend == Backend::NativeVfg)
+                expect(clean[hud] == pqWhite && clean[subtitle] == clean[0],"PQ intact HUD / subtitle inpaint mismatch");
+            else
+                expect(clean[hud] == clean[0] && clean[subtitle] == clean[0],"PQ inpaint missing");
             expect(d.transfer(gpu.rawInput[a].Get()) == previous && d.transfer(gpu.rawInput[b].Get()) == image,
                 "preprocessing modified scRGB originals");
             auto* generated = gpu.syntheticTex.front().Get();
@@ -193,7 +198,8 @@ int wmain(int argc, wchar_t** argv)
         {
             Device owner(hdr(desc.AdapterLuid,true));
             check(owner.gpu.d3d_device()->QueryInterface(IID_PPV_ARGS(&debug)),"debug device");
-            guarded_frames(desc.AdapterLuid);
+            guarded_frames(desc.AdapterLuid, Backend::NativeVfg);
+            guarded_frames(desc.AdapterLuid, Backend::RifeTrt);
             cut(desc.AdapterLuid);
             for (bool linear : {false,true}) presentation(desc.AdapterLuid,linear);
             owner.verify();

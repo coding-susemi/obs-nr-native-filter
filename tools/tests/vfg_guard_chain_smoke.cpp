@@ -102,9 +102,11 @@ void hud_off_keeps_subtitles(LUID adapter)
     std::puts("HUD on->off non-cut subtitle continuity: both inputs inpainted, midpoint restored PASS");
 }
 
-void retention(LUID adapter)
+void retention(LUID adapter, Backend backend)
 {
-    Device d(settings(adapter, w, h));
+    auto s = settings(adapter, w, h);
+    s.backend = backend;
+    Device d(s);
     auto& gpu = d.gpu;
     auto* generated = gpu.syntheticTex[0].Get();
     d.transfer(generated, Image(w*h, gray(58)));
@@ -146,7 +148,11 @@ void retention(LUID adapter)
     const auto ab = prepare(0, 0, 1);
     auto clean = d.transfer(ab.currTex);
     std::printf("clean hud=%08x subtitle=%08x\n", clean[30*w+80], clean[265*w+88]);
-    expect(clean[30*w+80] == gray(64) && clean[265*w+88] == gray(64), "inpaint missing");
+    // Veyra 2.2.6 VfgPair keeps fixed HUD intact in VFG inputs while SubtitleHold still inpaints subtitles.
+    if (backend == Backend::NativeVfg)
+        expect(clean[30*w+80] == gray(255) && clean[265*w+88] == gray(64), "VFG intact HUD / subtitle inpaint mismatch");
+    else
+        expect(clean[30*w+80] == gray(64) && clean[265*w+88] == gray(64), "inpaint missing");
     const auto before = display(false);
     expect(before[30*w+80] == gray(255) && before[265*w+88] == gray(255), "held pixels missing");
     d.transfer(gpu.rawInput[2].Get(), Image(w*h, gray(16)));
@@ -260,7 +266,8 @@ int main(int argc, char** argv)
         dml_border(adapter);
         guard_test::bright_cut(adapter);
         hud_off_keeps_subtitles(adapter);
-        retention(adapter);
+        retention(adapter, Backend::RifeTrt);
+        retention(adapter, Backend::NativeVfg);
         check_release(rife(adapter, argv[1], argv[2]).Get());
         std::puts("PASS D3D12 debugErrors=0");
     } catch (const std::exception& e) {

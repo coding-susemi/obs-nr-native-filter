@@ -11,6 +11,23 @@ void Gpu::configure_guards(const Session& session, bool dml)
     dynamicHud_ = session.dynamicHud != 0;
     border_ = session.borderGuard != 0 && session.backend != Backend::XeFg;
     flicker_ = session.fgAntiFlicker != 0;
+    // Veyra 2.2.6: VFG backends keep model inputs intact (no pre-FG HUD inpaint)
+    // and stabilize fixed HUD strokes, closed rectangular panels, and escaped rim
+    // samples on generated frames. High VFG / DML at 2x also enables separate
+    // closed-minimap interior interpolation.
+    const LONG dlssgState = session.dlssgState;
+    const bool dlssgVfgFallback = session.backend == Backend::DlssG &&
+        (dml || dlssgState == static_cast<LONG>(DlssgState::FallbackCuda) ||
+         dlssgState == static_cast<LONG>(DlssgState::FallbackDml));
+    const bool vfgPair = session.backend == Backend::NativeVfg || dlssgVfgFallback;
+    if (vfgPair) {
+        const bool high = decode_quality(session.quality) == Quality::High || dml;
+        hudMode_ = (high && session.multiplier == 2u)
+            ? VfgHudLock::StaticMode::VfgHigh2x
+            : VfgHudLock::StaticMode::VfgPair;
+    } else {
+        hudMode_ = VfgHudLock::StaticMode::Inpaint;
+    }
 }
 
 bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
@@ -32,7 +49,7 @@ bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)
     }
     if (protect && !protection_) {
         protection_ = std::make_unique<VfgHudLock>(device_.Get(), working(0)->GetDesc(),
-            VfgHudLock::Options{true, subtitles_, dynamicHud_});
+            VfgHudLock::Options{true, subtitles_, dynamicHud_, hudMode_});
     }
     const auto fence = record_draw([&](auto* cmd) {
         if (hdr_) {
