@@ -42,7 +42,7 @@ function(veyra_port_fanout)
       if(port_sources)
         target_sources(${target} PRIVATE ${port_sources})
         # PresentBlit uses Gpu::check, whose error type lives in fg_ipc.
-        target_link_libraries(${target} PRIVATE fg_ipc)
+        target_link_libraries(${target} PRIVATE fg_ipc vfg_post)
       endif()
       if(VEYRA_DML_INCLUDE_DIRS)
         target_include_directories(${target} PRIVATE ${VEYRA_DML_INCLUDE_DIRS})

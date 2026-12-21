@@ -890,6 +890,7 @@ void frames(Feed& f)
         lastOriginalTarget = 0;
         pairBudgetClock.reset();
     };
+    ipc::PostScale lastPost{};
     const auto ingest = [&] {
         std::array<unsigned, 2 * presentation_depth> pins{};
         size_t count = 0;
@@ -916,6 +917,18 @@ void frames(Feed& f)
         if (next.status != ipc::Status::Ok || consumer.order_copy(*next.current, gpu.drawQueue.Get()) != ipc::Status::Ok)
             check(E_FAIL, "IPC copy dependency");
         const auto& b = next.current->frame;
+        if (b.post != lastPost) {
+            lastPost = b.post;
+            const auto& s = b.post;
+            constexpr const char* names[]{"Bilinear", "DLSS", "NIS", "Lanczos2", "Deblur"};
+            const bool proxy = s.mode && xeFgOwnsPresent;
+            fprintf(f.log, "event=post_vfg work=%ux%u target=swapchain mode=%u requested=%s model=%u "
+                "route=%s strength=%u cas=%u deblur=%u/%u compare=%d smart_requested=%d temporal=off descale=off reason=%s\n",
+                b.shape.width, b.shape.height, s.mode, names[s.backend], s.model,
+                proxy ? "DXGI_STRETCH" : s.route(), s.strength, proxy ? 0u : s.cas(),
+                s.deblurQuality, s.deblurStrength, int(!proxy && s.compare), int(s.smart),
+                proxy ? "xefg_owns_generated_frames" : "local_present");
+        }
         ImportedFlow flow{};
         flow.owner = b.flow.owner;
         // Route the verified guide independently of the colour cadence hint.
@@ -1117,13 +1130,13 @@ void frames(Feed& f)
                     vfg->resolve_subframe(cmd, ticket, texture, sub);
                 }, ticket.prevIndex, ticket.currIndex, f.view.gpuShotChange != 0, p.shotParity, compose, sub - 1, ticket.slotParity};
                 std::optional<UINT> id;
-                if (blit.source) {
+                if (blit.needed(b.post)) {
                     if (gpu.commands_ready() && blit.acquire(cutoff)) {
                         const auto submitted = gpu.record_draw([&](auto* cmd) {
                             auto* resolved = gpu.record_synthetic_display(cmd, synthetic);
                             gpu.record_present_copy(cmd, {resolved, blit.source.Get(), split ? static_cast<int>(index) : -1,
                                 split ? f.split.current() : 50, split && f.split.swapped()});
-                            blit.record(cmd, gpu.swapchain());
+                            blit.record(cmd, gpu.swapchain(), b.post);
                         });
                         if (submitted) {
                             gpu.mark_inputs_read(ticket.prevIndex, ticket.currIndex, submitted);
@@ -1151,7 +1164,7 @@ void frames(Feed& f)
             ++p.nextSub;
             return true;
         }
-        if (!gpu.commands_ready() || (blit.source && !blit.acquire(0))) return retry();
+        if (!gpu.commands_ready() || (blit.needed(b.post) && !blit.acquire(0))) return retry();
         if (!shown) { PostMessageW(f.window, reveal, 0, 0); shown = true; }
         refresh_hud(true);
         if (!p.repeat) reflex.marker(ReflexMarker::PresentStart, p.fid);
@@ -1177,11 +1190,11 @@ void frames(Feed& f)
             if (emitted > 1) hudPresentedFrames += emitted - 1;
         } else {
             uint64_t start{}, finish{};
-            if (blit.source) {
+            if (blit.needed(b.post)) {
                 const auto submitted = gpu.record_draw([&](auto* cmd) {
                     gpu.record_present_copy(cmd, {gpu.rawInput[index].Get(), blit.source.Get(),
                         split ? static_cast<int>(index) : -1, split ? f.split.current() : 50, split && f.split.swapped()});
-                    blit.record(cmd, gpu.swapchain());
+                    blit.record(cmd, gpu.swapchain(), b.post);
                 });
                 if (!submitted) return retry();
                 gpu.mark_inputs_read(index, index, submitted);

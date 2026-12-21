@@ -10,7 +10,7 @@ int main() try {
     Gpu gpu;
     auto* d=gpu.d.Get();
     auto* cmd=gpu.cmd.Get();
-    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0};
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,0,0,0};
     D3D12_ROOT_PARAMETER params[3]{};
     params[0].DescriptorTable={1,&range};
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -56,6 +56,9 @@ int main() try {
     for (UINT n : {8u,16u,32u,64u}) {
         auto input=gpu.input({n,n},[](UINT,UINT){return .5f;});
         d->CreateShaderResourceView(input.Get(),nullptr,heap->GetCPUDescriptorHandleForHeapStart());
+        auto second=heap->GetCPUDescriptorHandleForHeapStart();
+        second.ptr+=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        d->CreateShaderResourceView(input.Get(),nullptr,second);
         barrier(cmd,input.Get(),{common,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE});
         barrier(cmd,output.Get(),{common,D3D12_RESOURCE_STATE_RENDER_TARGET});
         const D3D12_VIEWPORT vp{0,0,16,16,0,1};

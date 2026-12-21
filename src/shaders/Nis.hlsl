@@ -38,7 +38,16 @@ float4 NisToWorking(float4 value) {
 // converting to float. Keep that sum signed so clamp samples the near edge.
 // All indices fit in signed 32 bits at D3D12 texture limits.
 #define uint int
+// scRGB permits negative luma. Clamp only the SDK's compression argument,
+// not the wide-gamut RGB samples used for reconstruction.
+#if NIS_HDR_MODE == 1
+float NisLumaRoot(float y) { return sqrt(max(y, 0.0)); }
+#define sqrt NisLumaRoot
+#endif
 #include "../nis/NIS_Scaler.h"
+#if NIS_HDR_MODE == 1
+#undef sqrt
+#endif
 #undef uint
 
 [numthreads(NIS_THREAD_GROUP_SIZE, 1, 1)]

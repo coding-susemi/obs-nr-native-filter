@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "vfg_gpu.h"
+#include "post_pass.h"
 #ifdef OBS_NR_SMOKE_ADAPTER
 #include <bit>
 #include <string_view>
@@ -81,10 +82,9 @@ struct SmokeAdapter {
 // One generation, one direct queue. The intermediate is copied then sampled on
 // that same queue, so descriptors never have to be rewritten while in flight.
 class PresentBlit {
-    ComPtr<ID3D12DescriptorHeap> srv_, rtv_;
-    ComPtr<ID3D12RootSignature> root_;
-    ComPtr<ID3D12PipelineState> pipeline_;
-    ComPtr<ID3D12Resource> table_;
+    ComPtr<ID3D12DescriptorHeap> rtv_;
+    std::unique_ptr<PostPass> pass_;
+    bool directCopy_{};
     DXGI_SWAP_CHAIN_DESC1 output_{};
     UINT stride_{};
     Handle capacity_;
@@ -93,7 +93,8 @@ public:
     ComPtr<ID3D12Resource> source;
     explicit PresentBlit(Gpu&);
     bool acquire(uint64_t cutoff);
-    void record(ID3D12GraphicsCommandList*, IDXGISwapChain3*);
+    bool needed(const ipc::PostScale& post) const { return source && (!directCopy_ || post.mode); }
+    void record(ID3D12GraphicsCommandList*, IDXGISwapChain3*, const ipc::PostScale& = {});
     UINT flip(IDXGISwapChain3*);
 };
 } // namespace nr::fg::vfg

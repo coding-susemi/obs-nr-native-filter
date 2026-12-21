@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "xefg_presenter.h"
+#include "proxy_output.h"
 #include "vfg_trace.h"
 #include "xefg_ext_pace.h"
 #include "xefg_ext_unlock.h"
@@ -582,16 +583,7 @@ bool XeFgPresenter::open(std::unique_ptr<XeFgRuntime>&& runtime)
     const uint32_t bufferCount = s.ceiling <= 1 ? 3u : std::min<uint32_t>(8u, s.ceiling + 1u + 3u);
     const UINT waitableFlag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     bool waitableRequested = plannedConfigured > 2;
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = s.session.width;
-    desc.Height = s.session.height;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = bufferCount;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.Flags = waitableRequested ? waitableFlag : 0u;
+    auto desc = proxy_output(s.session, bufferCount, waitableRequested ? waitableFlag : 0u);
     xefg_swapchain_d3d12_init_params_t params{};
     params.pApplicationSwapChain = nullptr;
     params.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_NONE;

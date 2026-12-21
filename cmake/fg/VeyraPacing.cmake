@@ -25,6 +25,9 @@ function(veyra_pacing_dependencies)
     add_test(NAME vfg_dml_default_smoke COMMAND vfg_native_smoke_tests
       "$<TARGET_FILE:obs-nr-fg-presenter>" "${CMAKE_CURRENT_BINARY_DIR}/vfg_dml_default_smoke" --dml-default)
     set_tests_properties(vfg_dml_default_smoke PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS gpu)
+    add_test(NAME vfg_post_presenter COMMAND vfg_native_smoke_tests
+      "$<TARGET_FILE:obs-nr-fg-presenter>" "${CMAKE_CURRENT_BINARY_DIR}/vfg_post_presenter" --post-dml)
+    set_tests_properties(vfg_post_presenter PROPERTIES TIMEOUT 100 RUN_SERIAL TRUE LABELS gpu)
   endif()
   foreach(t IN ITEMS vfg_native_smoke_tests vfg_ab_smoke_runner)
     target_include_directories(${t} PRIVATE src tools/fg-presenter)

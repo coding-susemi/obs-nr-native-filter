@@ -64,6 +64,7 @@ class Compute {
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
+    std::array<Texture, 4> bound{};
 public:
     Compute(ID3D12Device* d, const std::filesystem::path& path) : device(d), heap(descriptors(d)) {
         const auto bytes = shader(path);
@@ -89,25 +90,36 @@ public:
         checked(d->CreateComputePipelineState(&ps,IID_PPV_ARGS(&pipeline)));
     }
     void bind(List* cmd, Views v) {
-        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
-        for (auto* s : {v.input,v.second,v.third}) {
-            if (s) barrier(cmd,s,{common,srv});
-            device->CreateShaderResourceView(s ? s : v.input,nullptr,cpu);
-            cpu.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
+        for (auto* s : {v.input,v.second,v.third}) if (s) barrier(cmd,s,{common,srv});
         barrier(cmd,v.output,{common,uav});
-        D3D12_UNORDERED_ACCESS_VIEW_DESC stats{};
-        stats.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-        stats.Buffer.StructureByteStride = 16;
-        const auto desc = v.output->GetDesc();
-        stats.Buffer.NumElements = UINT(desc.Width/16);
-        device->CreateUnorderedAccessView(v.output,nullptr,desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? &stats : nullptr,cpu);
+        // Fixed resources on the presenter queue may still be in flight.
+        // Never rewrite an identical shader-visible table between submissions.
+        if (bound[0].Get()!=v.input || bound[1].Get()!=v.second ||
+            bound[2].Get()!=v.third || bound[3].Get()!=v.output) {
+            bound = {v.input, v.second, v.third, v.output};
+            write_views(v);
+        }
         auto* table = heap.Get();
         cmd->SetDescriptorHeaps(1,&table);
         cmd->SetPipelineState(pipeline.Get());
         cmd->SetComputeRootSignature(root.Get());
         cmd->SetComputeRootDescriptorTable(1,heap->GetGPUDescriptorHandleForHeapStart());
     }
+private:
+    void write_views(Views v) {
+        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        for (auto* s : {v.input,v.second,v.third}) {
+            device->CreateShaderResourceView(s ? s : v.input,nullptr,cpu);
+            cpu.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC stats{};
+        stats.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        stats.Buffer.StructureByteStride = 16;
+        const auto desc = v.output->GetDesc();
+        stats.Buffer.NumElements = UINT(desc.Width/16);
+        device->CreateUnorderedAccessView(v.output,nullptr,desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? &stats : nullptr,cpu);
+    }
+public:
     static void finish(List* cmd, Views v) {
         for (auto* s : {v.input,v.second,v.third}) if (s) barrier(cmd,s,{srv,common});
         barrier(cmd,v.output,{uav,common});

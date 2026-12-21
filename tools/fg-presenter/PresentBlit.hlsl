@@ -9,6 +9,7 @@
 #include "PresentationAdaptiveWidth.hlsli"
 #endif
 Texture2D<float4> sourceTex : register(t0);
+Texture2D<float4> nisTex : register(t1);
 
 cbuffer PresentBlitConstants : register(b0)
 {
@@ -207,8 +208,65 @@ float DitherOffset(uint2 pixel)
     return (noise - 0.5) / 1023.0;
 }
 
+// The local presenter receives already-coded surfaces after HUD composition.
+// Only NIS crosses into linear FP16; never transfer the comparison half.
+float4 PostSample(float2 pixel)
+{
+    const float2 uv = pixel / dstDims.xy;
+    const float2 size = srcDims.xy;
+    const float2 p = uv * size - 0.5;
+    const int2 last = int2(size) - 1;
+    const float4 reference = sourceTex.SampleLevel(linearClamp, uv, 0);
+    if (curve0.y > 0 && pixel.x < dstDims.x * 0.5) return reference;
+    const int2 base = int2(floor(p));
+    const float2 f = frac(p);
+    float4 wx = Lanczos2Weight(float4(-1,0,1,2)-f.x);
+    float4 wy = Lanczos2Weight(float4(-1,0,1,2)-f.y);
+    float4 lo = 1e30, hi = -1e30, sum = 0;
+    [unroll] for (int y=0; y<4; ++y) {
+        [unroll] for (int x=0; x<4; ++x) {
+            float4 s = sourceTex.Load(int3(clamp(base+int2(x-1,y-1),int2(0,0),last),0));
+            sum += s * wx[x] * wy[y];
+            if (x>=1 && x<=2 && y>=1 && y<=2) { lo=min(lo,s); hi=max(hi,s); }
+        }
+    }
+    if (curve0.z > 0) {
+        float3 c = nisTex.Load(int3(int2(pixel),0)).rgb;
+        if (any((asuint(c)&0x7f800000u)==0x7f800000u)) return reference;
+        if (curve0.w == 2) c = HdrEncodePq(c);
+        if (curve0.w == 1) c = select(c<=0.0031308, c*12.92, 1.055*pow(max(c,0),1.0/2.4)-0.055);
+        return float4(clamp(c,lo.rgb,hi.rgb), reference.a);
+    }
+    float4 color = clamp(sum / (dot(wx,1.0)*dot(wy,1.0)),lo,hi);
+    if (all(size == dstDims.xy)) color = sourceTex.Load(int3(int2(pixel),0));
+    if (any(size > dstDims.xy)) color = MinifySample(p,max(size/dstDims.xy,1.0),size);
+    if (curve0.x <= 0 || color.a <= 0.0001) return color;
+
+    // Five-tap FidelityFX CAS adapted from nr_cas.hlsl (AMD, 2020;
+    // provenance/source-notices/AMD-FidelityFX-CAS-MIT.txt). Keep signed
+    // scRGB and constrain overshoot instead of saturating HDR highlights.
+    const float2 stepUV = 1.0 / dstDims.xy;
+    const float3 a = sourceTex.SampleLevel(linearClamp,uv-float2(0,stepUV.y),0).rgb;
+    const float3 b = sourceTex.SampleLevel(linearClamp,uv-float2(stepUV.x,0),0).rgb;
+    const float3 d = sourceTex.SampleLevel(linearClamp,uv+float2(stepUV.x,0),0).rgb;
+    const float3 e = sourceTex.SampleLevel(linearClamp,uv+float2(0,stepUV.y),0).rgb;
+    const float3 mn = min(color.rgb,min(min(a,b),min(d,e)));
+    const float3 mx = max(color.rgb,max(max(a,b),max(d,e)));
+    const float3 w = -sqrt(saturate(mn/max(mx,0.0001))) / lerp(8.0,5.0,curve0.x);
+    color.rgb = clamp((color.rgb+(a+b+d+e)*w)/(1+4*w),mn,mx);
+    return color;
+}
+
 float4 psMain(VSOut input) : SV_Target
 {
+    if (srcDims.z == 2048) {
+        float4 result = PostSample(input.pos.xy);
+        if (curve0.w == 0) {
+            result = select((asuint(result)&0x7f800000u)==0x7f800000u,0.0,result);
+            result = clamp(result,-65504.0,65504.0);
+        }
+        return result;
+    }
     // zoom==0 retains the original contract for diagnostic harness callers.
     float2 uv=input.uv;
     bool outside=false;

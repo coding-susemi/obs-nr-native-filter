@@ -147,6 +147,7 @@ struct Tap {
     uint32_t activeWidth{}, activeHeight{};
     bool activeSplit{};
     uint32_t multiplier{2};
+    std::atomic_uint32_t runningMultiplier{}; // Running launch, not the next settings-sheet request.
     Quality quality{Quality::Medium};
     uint32_t vfgPerfOptimized{1};
     uint32_t vfgFlowResolution{default_vfg_flow_resolution};
@@ -352,6 +353,7 @@ void disconnect(Tap& tap, const char* cause, bool userStop = false) noexcept
         tap.producer.reset();
     }
     tap.activeWidth = 0;
+    tap.runningMultiplier = 0;
     tap.activeHeight = 0;
     tap.activeFormat = DXGI_FORMAT_UNKNOWN;
     tap.activeColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -737,7 +739,7 @@ void destroy_capture_targets(Tap& tap) noexcept
 void render_effects(void* data)
 {
     auto& tap = *static_cast<Tap*>(data);
-    if (tap.upscale) obs_upscale::render(*tap.upscale);
+    if (tap.upscale) obs_upscale::render(*tap.upscale, tap.runningMultiplier.load() > 1);
     else obs_source_skip_video_filter(tap.source);
 }
 
@@ -754,7 +756,7 @@ void draw_transparent(Extent size)
 }
 
 // Returns a displayable capture, if this draw also supplied the presenter.
-gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Extent output,
+gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Extent canvas,
                       const split::Plan& compare, gs_texture_t*& before)
 {
     if (!obs_in_task_thread(OBS_TASK_GRAPHICS)) return nullptr;
@@ -767,8 +769,11 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
     switch (tap.controller->poll_async_fallback_relaunch()) {
     case RelaunchState::InFlight: return nullptr;
     case RelaunchState::Failed: disconnect(tap, "relaunch_failed"); return nullptr;
-    case RelaunchState::Idle:
-    case RelaunchState::Ready: break;
+    case RelaunchState::Idle: break;
+    case RelaunchState::Ready:
+        // Recovery launches either a local 1x or a provider-owned XeFG proxy.
+        tap.runningMultiplier = tap.controller->live_settings().multiplier;
+        break;
     }
     test_checkpoint(tap, L"before_alive");
     if (!tap.controller->alive()) {
@@ -801,6 +806,10 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
         GS_CS_709_SCRGB, GS_CS_709_EXTENDED, GS_CS_SRGB_16F, GS_CS_SRGB
     };
     const gs_color_space sourceSpace = obs_source_get_color_space(target, ARRAYSIZE(wanted), wanted);
+    const Extent inputExtent{obs_source_get_base_width(target), obs_source_get_base_height(target)};
+    const auto capture = ipc::capture_plan(tap.runningMultiplier, inputExtent, canvas,
+        tap.upscale ? obs_upscale::post_scale(*tap.upscale) : ipc::PostScale{});
+    const auto output = capture.work;
     const uint32_t w = output.width, h = output.height;
     if (!kind || strcmp(kind, "monitor_capture") == 0 ||
         gs_get_device_type() != GS_DEVICE_DIRECT3D_11 || !is_supported_source_space(sourceSpace) ||
@@ -942,11 +951,15 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             gs_clear(GS_CLEAR_COLOR, &clear, 0, 0);
             gs_ortho(0, float(output.width), 0, float(output.height), -100, 100);
             gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+            const auto draw = [&] {
+                if (capture.post.mode) obs_source_skip_video_filter(tap.source);
+                else render_effects(&tap);
+            };
             if (compare) {
                 const split::Suppress suppress(compare);
-                render_effects(&tap);
+                draw();
             } else {
-                render_effects(&tap);
+                draw();
             }
         }
         auto* texture = gs_texrender_get_texture(tap.capture);
@@ -995,14 +1008,11 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             }
         }
         const auto arrival = clock_ns();
-        // The SR renders inside this capture, so its snapshot is the authoritative
-        // colour delay: DLSS presents the previous capture even at 1:1, while a
-        // bilinear resize changes extent without ever delaying. The extent
-        // comparison is only the fallback when no SR telemetry answers at all.
-        const Extent inputExtent{obs_source_get_base_width(target), obs_source_get_base_height(target)};
+        // A prior canvas draw may have presented delayed DLSS colour. Native
+        // capture bypasses SR, so pair this picture with this tick's NR guides.
         const SrDraw draw{tick, obs_get_frame_interval_ns(),
             output.width != inputExtent.width || output.height != inputExtent.height};
-        const auto srSignal = sample_sr(tap.source);
+        const auto srSignal = capture.post.mode ? SrPresentSignal{true, false, false, tick, tick} : sample_sr(tap.source);
         const auto display = sr_display_decision(draw, srSignal);
         log_sr_path(tap, display, srSignal);
         auto flow = resolve_flow(tap, display.displayTick, {output, tap.breakPair});
@@ -1028,7 +1038,7 @@ gs_texture_t* publish(Tap& tap, obs_source_t* target, obs_source_t* parent, Exte
             publishTexture ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(publishTexture)) : nullptr,
             captureQpc, arrival, tap.breakPair, tick,
             publishBefore ? static_cast<ID3D11Texture2D*>(gs_texture_get_obj(publishBefore)) : nullptr,
-            compare.percent, compare.swap, flow.bundle);
+            compare.percent, compare.swap, flow.bundle, capture.post);
         if (flow.returnFence && flow.context) {
             // The producer copy is ordered on the immediate context before this
             // signal, so the broker can reuse the ring slot after GPU completion.
@@ -1150,6 +1160,7 @@ bool start(Tap& tap, bool off)
         opts.adaptiveFg = tap.adaptiveFg;
         opts.adaptiveTargetFps = tap.adaptiveTargetFps;
         tap.controller = std::make_unique<Controller>(opts);
+        tap.runningMultiplier = tap.controller->live_settings().multiplier;
         tap.testCheckpointUsed = false;
         tap.stopping = false;
         tap.vfgActive.store(true, std::memory_order_release);
@@ -1170,6 +1181,7 @@ void stop(void* data)
     {
         std::lock_guard lock(tap.command);
         if (tap.controller) tap.controller->stop(true);
+        tap.runningMultiplier = 0;
         if (!tap.stopping && tap.producer) queued = obs_source_get_weak_source(tap.source);
         tap.stopping = true;
         tap.vfgActive.store(false, std::memory_order_release);
@@ -1351,7 +1363,7 @@ void apply_settings(Tap& tap, obs_data_t* settings)
         obs_data_set_bool(settings, "split_compare_enabled", false);
     std::lock_guard lock(tap.command);
     tap.splitSetting.update(settings);
-    if (obs_upscale::update(tap.upscale, settings, enabled && !compare, enabled))
+    if (obs_upscale::update(tap.upscale, settings, enabled && !compare, enabled) && tap.runningMultiplier <= 1)
         tap.breakPair = true;
     const auto previousDedup = tap.dedupMode;
     const auto previousLiveAnchor = tap.liveAnchor;
@@ -1887,6 +1899,7 @@ void sync_visibility(obs_properties_t* properties, obs_data_t* settings)
     set_visible(properties, "vfg_hide_from_capture", showAdvanced);
     set_visible(properties, "vfg_hide_source_canvas", showAdvanced);
     set_visible(properties, "vfg_upscale_compare", showAdvanced);
+    set_visible(properties, "vfg_proxy_scale_notice", backend == Backend::XeFg);
     obs_upscale::sync_visibility(properties, settings);
 
     if (auto* lowLatency = obs_properties_get(properties, "vfg_low_latency")) {
@@ -2213,10 +2226,14 @@ obs_properties_t* properties(void* opaque)
     obs_property_set_enabled(splitNotice, false);
     obs_property_set_visible(splitNotice, false);
     auto* upscale = obs_properties_create();
+    auto* proxyNotice = obs_properties_add_text(upscale, "vfg_proxy_scale_notice",
+        obs_module_text("VFG.Upscale.ProxyNotice"), OBS_TEXT_INFO);
+    obs_property_set_visible(proxyNotice, false);
     auto* compare = obs_properties_add_bool(upscale, "vfg_upscale_compare", obs_module_text("VFG.Upscale.Compare"));
     obs_property_set_long_description(compare, obs_module_text("VFG.Upscale.CompareHint"));
     obs_upscale::add_properties(upscale);
-    obs_properties_add_group(p, "vfg_upscale", obs_module_text("VFG.Group.Upscale"), OBS_GROUP_CHECKABLE, upscale);
+    auto* scaleGroup = obs_properties_add_group(p, "vfg_upscale", obs_module_text("VFG.Group.Upscale"), OBS_GROUP_CHECKABLE, upscale);
+    obs_property_set_long_description(scaleGroup, obs_module_text("VFG.Upscale.PostHint"));
 
     auto* ctrlGrp = obs_properties_create();
     bool running = false;

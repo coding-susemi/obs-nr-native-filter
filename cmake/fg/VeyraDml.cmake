@@ -53,7 +53,7 @@ list(APPEND VEYRA_DML_SOURCES
 
 # The orchestrator adds sources/includes once the late K-1 targets exist.
 function(veyra_dml_dependencies)
-  foreach(target IN LISTS VEYRA_PORT_TARGETS ITEMS vfg_dml_builder_tests vfg_dml_backend_tests)
+  foreach(target IN LISTS VEYRA_PORT_TARGETS ITEMS vfg_dml_builder_tests vfg_dml_backend_tests vfg_post_bench)
     if(TARGET ${target})
       add_dependencies(${target} vfg_dml_shaders)
       target_link_libraries(${target} PRIVATE bcrypt version d3d12 dxgi)
@@ -79,3 +79,11 @@ target_compile_options(vfg_dml_backend_tests PRIVATE /W4 /WX /permissive-)
 target_include_directories(vfg_dml_backend_tests PRIVATE "${_presenter}" ${VEYRA_DML_INCLUDE_DIRS})
 add_test(NAME vfg_dml_backend COMMAND vfg_dml_backend_tests "${OBS_VFG_TEST_MODEL}" "${OBS_VFG_TEST_RUNTIME}")
 set_tests_properties(vfg_dml_backend PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+add_executable(vfg_post_bench tools/tests/vfg_post_bench.cpp ${VEYRA_DML_SOURCES})
+target_compile_options(vfg_post_bench PRIVATE /W4 /WX /permissive-)
+target_include_directories(vfg_post_bench PRIVATE "${_presenter}" ${VEYRA_DML_INCLUDE_DIRS})
+target_link_libraries(vfg_post_bench PRIVATE vfg_post)
+add_test(NAME vfg_post_bench COMMAND vfg_post_bench "${OBS_VFG_TEST_MODEL}" "${OBS_VFG_TEST_RUNTIME}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(vfg_post_bench PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE LABELS gpu)

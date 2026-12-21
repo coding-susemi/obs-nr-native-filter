@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "fg_post_scale.h"
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -12,7 +13,7 @@
 #include <string>
 
 namespace nr::fg::ipc {
-inline constexpr uint64_t protocol_version=3, slot_count=4, generation_limit=2;
+inline constexpr uint64_t protocol_version=4, slot_count=4, generation_limit=2;
 inline constexpr size_t handle_count=18, mv_handle_first=14, wire_word_count=39;
 inline constexpr size_t key_word=24, prev_key_word=29, curr_key_word=34;
 // Shared NVOF provenance carried with a frame pair. The owner states who performed
@@ -89,6 +90,7 @@ struct Frame {
  bool splitSwap=false;
  FrameKey key{}; // Displayed colour identity of this slot.
  FlowSample flow{};
+ PostScale post{};
 };
 struct CopyTicket {
  size_t slot;
@@ -109,7 +111,7 @@ enum class Transfer:LONG64 { Initial, Offered, Importing, Ready, Rejected, Close
 // words: 0 generation, 1 serial, 2 timestamp, 3 arrival, 4 colour extent, 5 format/space,
 // 6 flags, 7..14 source monitor, 15 OBS tick, 16 flow owner, 17 flow provenance,
 // 18 guide extent, 19 motion scales, 20 pair previous tick, 21 pair current tick,
-// 22 pair flags (shotCut, reset, hasSharedMv), 23 reserved zero,
+// 22 pair flags (shotCut, reset, hasSharedMv), 23 PostScale::pack (zero when off),
 // 24..28 colour slot key, 29..33 guide previous endpoint key, 34..38 guide current
 // endpoint key (each key: sourceInstanceId, resourceGeneration, submissionSerial,
 // canonicalTick, historyEpoch, contentEpoch).
@@ -166,7 +168,7 @@ public:
  // null-flow sample rejects a motion texture and vice versa.
  Status publish(ID3D11Texture2D*,uint64_t timestampNs,uint64_t arrivalNs,bool discontinuity=false,uint64_t obsTick=0,
   ID3D11Texture2D* before=nullptr,uint32_t splitPercent=50,bool splitSwap=false,
-  const FlowBundle& shared={});
+  const FlowBundle& shared={},PostScale post={});
  Status retire(); // Alive importer must close first; dead is NOT a completion.
  HANDLE peer_process()const;
  HANDLE control_event()const;

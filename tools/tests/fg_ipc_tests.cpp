@@ -250,6 +250,24 @@ struct ColorReadback {
   }
  }
 };
+void post_capture_contract(){
+ const nr::Extent source{1920,1080};
+ for(uint32_t mode:{1u,2u,3u}){
+  const auto canvas=nr::upscale_extent(source,mode);
+  const nr::Extent expected=mode==1?nr::Extent{2560,1440}:mode==2?nr::Extent{3840,2160}:source;
+  expect(canvas==expected,"canvas output changed");
+  for(uint32_t backend=0;backend<=4;++backend){
+   const PostScale cfg{mode,backend,35,2,13,45,true,true};
+   for(uint32_t mult:{1u,2u,3u,4u}){
+    const auto plan=capture_plan(mult,source,canvas,cfg);
+    expect(plan.work==(mult==1?expected:source),"post scale changed VFG work or 1x output");
+    expect(plan.post==(mult==1?PostScale{}:cfg),"1x must not upscale twice");
+    expect(capture_plan(mult,source,source,{}).work==source,"off must pass through");
+   }
+  }
+ }
+ std::puts("PASS source=1920x1080 VFG=2/3/4 native work; 1x=canvas 1440p/4K/native");
+}
 void flow_contract(){
  // Given a split 1920x1080 generation with a 1344x756 guide ring, When two
  // adjacent NrOwned+Valid frames cross the real transport, Then the guide extent
@@ -273,8 +291,9 @@ void flow_contract(){
   flow.prevColor=serial==1?key_for(40):key_for(serial-1);
   flow.currColor=key_for(serial);
   const FlowBundle bundle{gpu.motion.Get(),key_for(serial),flow};
+  const PostScale post=serial==1?PostScale{}:PostScale{1,2,65,2,15,85,true,true};
   expect(producer.publish(gpu.after.Get(),serial*1000,serial*1000+7,false,serial*16666667,gpu.before.Get(),50,false,
-   bundle)==Status::Ok,"shared flow publish");
+   bundle,post)==Status::Ok,"shared flow publish");
  }
  Handle done;done.value=CreateEventW(nullptr,FALSE,FALSE,nullptr);expect(done.value!=nullptr,"flow completion event");
  const auto destination=[](auto& gpu){return gpu.resource(FlowGpu::width,FlowGpu::height,DXGI_FORMAT_R8G8B8A8_UNORM);};
@@ -293,6 +312,9 @@ void flow_contract(){
  await(done.value,consumer.producer_process());
  const auto second=consumer.copy_next(after2.Get(),before2.Get(),motionReadback.Get());
  expect(second.status==Status::Ok&&second.current&&second.previous&&second.hasValidSharedMv,"second adjacent flow frame exposes shared MV");
+ expect(second.previous->frame.post==PostScale{}&&second.current->frame.post==PostScale{1,2,65,2,15,85,true,true}&&
+  second.current->frame.shape.width==1920&&second.current->frame.shape.height==1080,
+  "live upscale change crossed the wire without resizing or breaking the guide pair");
  expect(consumer.arm_return(*second.current,done.value)==Status::Ok,"second flow return subscription");
  await(done.value,consumer.producer_process());
  expect(second.current->frame.shape.width==FlowGpu::width&&second.current->frame.shape.guides.width==FlowGpu::guideWidth&&
@@ -376,6 +398,8 @@ void version_when_incompatible(){
  auto h=header_fixture();
  h.version=2;
  expect(validate(h,{7,2})==Status::VersionMismatch,"legacy v2 header");
+ h.version=3;
+ expect(validate(h,{7,2})==Status::VersionMismatch,"pre-upscale v3 header");
  h.version=protocol_version+1;
  expect(validate(h,{7,2})==Status::VersionMismatch,"future header");
  auto truncated=header_fixture();truncated.bytes=sizeof(Header)-8;
@@ -450,6 +474,8 @@ void flow_snapshot_bounds(){
  reject([](WireFrame& w){InterlockedExchange64(&w.words[21],0);},"motion frame without a current pair tick");
  reject([](WireFrame& w){InterlockedExchange64(&w.words[22],8);},"undefined pair flag bit");
  reject([](WireFrame& w){InterlockedExchange64(&w.words[23],1);},"nonzero reserved word");
+ reject([](WireFrame& w){InterlockedExchange64(&w.words[23],0x5000000000000001ll|(101ll<<5));},"invalid strength");
+ reject([](WireFrame& w){InterlockedExchange64(&w.words[23],0x5000000000000015ll);},"unknown upscale backend");
  reject([](WireFrame& w){InterlockedExchange64(&w.words[19],0x3f800000);},"zero motion scale");
  reject([](WireFrame& w){InterlockedExchange64(&w.words[16],0);},"unavailable owner with motion");
  reject([](WireFrame& w){InterlockedExchange64(&w.words[25],0);},"motion frame without a colour key");
@@ -458,7 +484,7 @@ void flow_snapshot_bounds(){
  reject([](WireFrame& w){for(size_t i=0;i<5;++i)
   InterlockedExchange64(&w.words[prev_key_word+i],InterlockedCompareExchange64(&w.words[curr_key_word+i],0,0));},
   "identical guide endpoints cannot bind a pair");
- std::puts("PASS fg_ipc_cpu_flow guide_extent_independent=true displayed_keys_bound=true malformed_flow_rejected=11");
+ std::puts("PASS fg_ipc_cpu_flow guide_extent_independent=true displayed_keys_bound=true malformed_flow_rejected=13");
 }
 struct CloseSourceFailure {
  std::array<HANDLE,3> sources{};
@@ -553,7 +579,7 @@ int wmain(int argc,wchar_t** argv){
   }
   if(argc==2&&std::wcscmp(argv[1],L"--cpu")==0){
    version_when_incompatible();adapter_when_incompatible();snapshot_when_interrupted();snapshot_when_committed();
-   flow_snapshot_bounds();revocation_when_close_source_fails();
+   post_capture_contract();flow_snapshot_bounds();revocation_when_close_source_fails();
    std::puts("PASS fg_ipc_cpu");return 0;
   }
   if(argc==2&&std::wcscmp(argv[1],L"--gpu")==0){flow_contract();gpu_contract();return 0;}

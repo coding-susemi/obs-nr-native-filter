@@ -23,6 +23,7 @@ using namespace nr::fg::vfg;
 namespace {
 SmokeAdapter hardware;
 bool dmlDefault{};
+bool postDml{};
 void expect(bool ok, const char* why)
 {
     if (!ok) throw std::runtime_error(why);
@@ -76,9 +77,9 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const bool jitter30 = fixture == Fixture::Jitter30Measure;
     const bool ab = jitter30 || fixture == Fixture::Steady60Measure;
     const bool measure = fixture == Fixture::LowRateMeasurement || ab;
-    const bool slow4x = (summaryOnly || measure) && mult == 4;
+    const bool slow4x = (summaryOnly || measure || postDml) && mult == 4;
     const bool menuHold = fixture == Fixture::MenuHold;
-    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold || measure;
+    const bool nrDedup = fixture == Fixture::NrAutoDedup || resync || summaryOnly || menuHold || measure || postDml;
     const bool scheduler = fixture == Fixture::Batch || fixture == Fixture::Hz120;
     const bool split = fixture == Fixture::SplitTelemetry, parity = fixture == Fixture::Parity || scheduler;
     const bool drainFailure = fixture == Fixture::DrainFailure;
@@ -119,8 +120,10 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     DXGI_ADAPTER_DESC desc{};
     expect(SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)), "adapter");
 
-    ipc::Shape shape{hotfix || slow4x ? 2560u : wiring || split || scheduler || nrDedup ? 1280u : 1920u,
-        hotfix || slow4x ? 1440u : wiring || split || scheduler || nrDedup ? 720u : 1080u,
+    const ipc::PostScale request{1, mult == 2 ? 2u : mult == 3 ? 1u : 0u, 35, 1, 15, 100, mult == 3};
+    const auto route = ipc::capture_plan(mult, {1920,1080}, {2560,1440}, postDml ? request : ipc::PostScale{});
+    ipc::Shape shape{postDml ? route.work.width : hotfix || slow4x ? 2560u : wiring || split || scheduler || nrDedup ? 1280u : 1920u,
+        postDml ? route.work.height : hotfix || slow4x ? 1440u : wiring || split || scheduler || nrDedup ? 720u : 1080u,
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     shape.splitCompare = split;
     if (resync) shape.guides = {shape.width / 4, shape.height / 4};
@@ -162,6 +165,11 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     }
     if (scheduler) { opts.lowLatency = 0; opts.transportIntervalNs = 1'000'000'000 / transportHz; }
     opts.pacingRepair = wiring || ab;
+    if (postDml) {
+        opts.dedupMode = static_cast<uint32_t>(DedupMode::Adaptive60To30);
+        opts.liveAnchor = opts.pacingRepair = 1;
+        opts.hudLock = opts.borderGuard = opts.subtitleHold = opts.fgAntiFlicker = 1;
+    }
     if (ab) opts.fpsOverlay = 0;
     opts.adaptiveFg = wiring;
     opts.adaptiveTargetFps = wiring ? 60u : 0u;
@@ -290,7 +298,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
         const bool discontinuity = menuHold ? f == lastMoving :
             !hotfix && !wiring && !parity && !nrDedup && cadence && f == 48;
         const auto pub = producer.publish(tex.Get(), ts, now, discontinuity,
-            cadence || menuHold ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow);
+            cadence || menuHold ? ts : 0, split ? tex.Get() : nullptr, 50, false, flow, route.post);
         expect(pub == ipc::Status::Ok || pub == ipc::Status::Dropped, "publish");
         if (ab) inputSamples.push_back({ts, now, repeat, pub == ipc::Status::Ok});
         if (resync && f <= phaseFlip + 4) expect(pub == ipc::Status::Ok, "phase flip fixture must not lose a transport tick");
@@ -313,7 +321,7 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     expect(content.find(dmlDefault ? "event=initialized backend=VFG DirectML" :
         "event=initialized backend=nvidia-vfg-native") != std::string::npos, "missing selected backend init");
-    if (dmlDefault) expect(content.find("event=dml_pair ") != std::string::npos &&
+    if (dmlDefault && !postDml) expect(content.find("event=dml_pair ") != std::string::npos &&
         content.find(" high=0 med=1 count=1") != std::string::npos &&
         content.find("fallback_1x") == std::string::npos && content.find("event=dml_unavailable") == std::string::npos,
         "default Medium DirectML execution");
@@ -335,6 +343,23 @@ void run_multiplier(uint32_t mult, const std::wstring& presenterPath, const std:
     const auto subCount = events("event=present_vfg_subframe");
     const auto origCount = events("event=present_original");
     expect(events("event=error") == 0, "presenter logged an error");
+    if (postDml) {
+        expect(content.find("event=post_vfg work=1920x1080 target=swapchain mode=1") != std::string::npos &&
+            content.find("event=offer mode=" + std::to_string(mult) + "x size=1920x1080") != std::string::npos &&
+            content.find("fallback_1x") == std::string::npos && events("event=session_finished exit_reason=0 worker_result=0")==1,
+            "native work and post scale on the actual presenter");
+        expect(origCount >= 15 && subCount >= (mult - 1) * 15, "missing original or generated presents");
+        if (mult == 4) {
+            const auto at = content.rfind("event=vfg_frame_summary ");
+            expect(at != std::string::npos && events("event=vfg_frame_summary ") >= 2, "missing steady 4x window");
+            const auto line = content.substr(at, content.find('\n',at)-at);
+            std::printf("%s\n", line.c_str());
+            expect(line.find("drop_flow=0 resets=0 ") != std::string::npos &&
+                std::stoul(line.substr(line.find("sub_ok=")+7)) >= 375, "4x flow, reset or cadence regression");
+        }
+        std::printf("PASS post VFG %ux originals=%zu generated=%zu\n", mult, origCount, subCount);
+        return;
+    }
     if (fractional) {
         expect(origCount > 0 && subCount > 0, "fractional presenter must deliver originals and subframes");
         std::printf("PASS vfg_native_fractional_presenter: originals=%zu subframes=%zu\n", origCount, subCount);
@@ -638,7 +663,8 @@ int wmain(int argc, wchar_t** argv)
     try {
         expect(argc >= 3, "missing presenter or log directory");
         if (!hardware.select(argc, argv)) return 77;
-        dmlDefault = argc == 4 && std::wstring_view(argv[3]) == L"--dml-default";
+        postDml = argc == 4 && std::wstring_view(argv[3]) == L"--post-dml";
+        dmlDefault = postDml || (argc == 4 && std::wstring_view(argv[3]) == L"--dml-default");
         const bool cadence = argc == 4 && std::wstring_view(argv[3]) == L"--cadence";
         const bool wiring = argc == 4 && std::wstring_view(argv[3]) == L"--pacing-adaptive";
         const bool split = argc == 4 && std::wstring_view(argv[3]) == L"--split-telemetry";
@@ -669,6 +695,14 @@ int wmain(int argc, wchar_t** argv)
         const auto monId = secondary_monitor_id();
         if (dmlDefault) {
             std::filesystem::create_directories(logDir);
+            if (postDml) {
+                const auto dir = std::filesystem::absolute(logDir);
+                expect(SetEnvironmentVariableW(L"TEMP", dir.c_str()) && SetEnvironmentVariableW(L"TMP", dir.c_str()) &&
+                    SetEnvironmentVariableW(L"OBS_NR_VFG_TRACE", L"1"), "isolate post VFG trace");
+                for (unsigned m : {2u,3u,4u})
+                    run_multiplier(m, presenter, (dir / (std::to_wstring(m)+L"x.log")).wstring(), monId, 30);
+                return 0;
+            }
             run_multiplier(2, presenter, (logDir / L"default.log").wstring(), monId, 60);
             return 0;
         }

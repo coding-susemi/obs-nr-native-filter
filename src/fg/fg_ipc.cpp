@@ -125,8 +125,10 @@ std::optional<Frame> snapshot(const WireFrame& wire){
  result.key=key_load(words,key_word);
  result.flow.prevColor=key_load(words,prev_key_word);
  result.flow.currColor=key_load(words,curr_key_word);
+ result.post=PostScale::unpack(words[23]);
+ if(!result.post.valid()||result.post.pack()!=words[23])return {};
  if(!result.generation||!result.shape.width||!result.shape.height||!format(result.shape.format)||
-  (words[6]&~uint64_t{0xff07})||(split?percent>100:(percent!=0||swap))||words[23]||(words[22]&~uint64_t{7})||
+  (words[6]&~uint64_t{0xff07})||(split?percent>100:(percent!=0||swap))||(words[22]&~uint64_t{7})||
   !flow_enums_valid(result.flow.owner,result.flow.provenance))return {};
  if(result.flow.hasSharedMv&&(!result.shape.guides.width||!result.shape.guides.height||
   result.shape.guides.width>16384||result.shape.guides.height>16384||result.flow.owner==FlowOwner::Unavailable||
@@ -281,7 +283,8 @@ Status Producer::status()const{
  return Status::ProtocolError;
 }
 Status Producer::publish(ID3D11Texture2D* source,uint64_t timestamp,uint64_t arrival,bool discontinuity,uint64_t obsTick,
- ID3D11Texture2D* before,uint32_t splitPercent,bool splitSwap,const FlowBundle& shared){
+ ID3D11Texture2D* before,uint32_t splitPercent,bool splitSwap,const FlowBundle& shared,PostScale post){
+ if(!post.valid())return Status::InvalidFrame;
  if(GetCurrentThreadId()!=config_->thread)return Status::ProtocolError;
  const auto state=status();if(state!=Status::Ok)return state;if(!source)return Status::InvalidFrame;
  const auto& flow=shared.pair;
@@ -336,7 +339,7 @@ Status Producer::publish(ID3D11Texture2D* source,uint64_t timestamp,uint64_t arr
  words[19]=flow.hasSharedMv?((uint64_t{std::bit_cast<uint32_t>(flow.mvScaleY)}<<32)|std::bit_cast<uint32_t>(flow.mvScaleX)):uint64_t{0};
  words[20]=flow.pairPrevTick;words[21]=flow.pairCurrTick;
  words[22]=(flow.shotCut?uint64_t{1}:uint64_t{0})|(flow.reset?uint64_t{2}:uint64_t{0})|(flow.hasSharedMv?uint64_t{4}:uint64_t{0});
- words[23]=0;
+ words[23]=post.pack();
  key_store(words,key_word,shared.color);
  key_store(words,prev_key_word,flow.prevColor);
  key_store(words,curr_key_word,flow.currColor);

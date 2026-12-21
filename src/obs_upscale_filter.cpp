@@ -846,6 +846,17 @@ Extent dimensions(const Filter& f)
     return compute_plan(f, target)->scale.output;
 }
 
+fg::ipc::PostScale post_scale(const Filter& f)
+{
+    const auto plan = compute_plan(f, obs_filter_get_target(f.source));
+    if (!plan->usable) return {};
+    // In integrated comparison mode the canvas keeps its size but shows
+    // bilinear. The presenter needs the original request for the right half.
+    const auto& cfg = *plan->settings;
+    return {cfg.mode, static_cast<uint32_t>(cfg.backend), cfg.strength, cfg.model,
+        cfg.deblurQuality, cfg.deblurStrength, !cfg.enabled && cfg.keepSize, cfg.smartSr};
+}
+
 bool update(Filter* f, obs_data_t* settings, bool enabled, bool keepSize)
 {
     if (!f)
@@ -1137,7 +1148,7 @@ static bool draw_dlss(Filter& f, const FilterPlan& plan, bool& outUsedTemporalDl
     return true;
 }
 
-void render(Filter& f)
+void render(Filter& f, bool canvasOnly)
 {
     auto* target = obs_filter_get_target(f.source);
     if (!target || !obs_filter_get_parent(f.source))
@@ -1148,7 +1159,7 @@ void render(Filter& f)
     const auto out = plan->scale.output;
     const auto space = plan->space;
     const bool settingsChanged = !f.lastSettings || *f.lastSettings != settings;
-    const bool dlssInvalidated = f.reset.exchange(false) || f.lastTarget != target || !plan->useDlss || !f.lastSettings ||
+    const bool dlssInvalidated = f.reset.exchange(false) || canvasOnly || f.lastTarget != target || !plan->useDlss || !f.lastSettings ||
         f.lastSettings->mode != settings.mode || f.lastSettings->backend != settings.backend ||
         f.lastSettings->model != settings.model || f.lastSettings->runtime != settings.runtime;
     if (dlssInvalidated) {
@@ -1188,7 +1199,9 @@ void render(Filter& f)
     gs_effect_set_float(f.sharpness, static_cast<float>(plan->strength) / 100.0f);
     gs_effect_set_float(f.multiplier, multiplier);
 
-    switch (plan->backend) {
+    // Duplicate draws, pending imports and mismatched canvas colour spaces
+    // must not run temporal SR or block on the interop queue during VFG.
+    switch (canvasOnly ? ScaleBackend::Bilinear : plan->backend) {
     case ScaleBackend::Dlss: {
         bool usedTemporalDlss = false;
         if (plan->useDlss && draw_dlss(f, *plan, usedTemporalDlss)) {
@@ -1219,7 +1232,7 @@ void render(Filter& f)
     }
 
     // Spatial CAS fallback / default bilinear+CAS path (SDR and HDR).
-    gs_effect_set_float(f.sharpness, static_cast<float>(plan->strength) / 100.0f);
+    gs_effect_set_float(f.sharpness, canvasOnly ? 0.f : static_cast<float>(plan->strength) / 100.0f);
     gs_effect_set_float(f.multiplier, multiplier);
     if (!obs_source_process_filter_begin_with_color_space(f.source, gs_get_format_from_space(space), space,
                                                           OBS_NO_DIRECT_RENDERING))
