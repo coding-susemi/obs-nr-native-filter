@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// allow: SIZE_OK — Veyra 2.2.5 hybrid graph bindings and D3D12 command state machine.
+// allow: SIZE_OK — Veyra 2.2.6 hybrid graph bindings, fixed-graph replay, and D3D12 command state machine.
 // Adapted from VfgAmdDmlBackend.cpp, Copyright (C) 2026 DosukaSOL and contributors.
 #include "vfg_dml_backend.h"
 #include "vfg_dml_runtime.h"
@@ -57,6 +57,12 @@ uint16_t floatToHalf(float value) {
 
 void checkHr(HRESULT hr, const char* op) {
     if (FAILED(hr)) throw std::system_error(hr, std::system_category(), op);
+}
+
+uint32_t comRefCount(IUnknown* obj) noexcept {
+    if (!obj) return 0;
+    obj->AddRef();
+    return static_cast<uint32_t>(obj->Release());
 }
 
 void transitionBarrier(D3D12_RESOURCE_BARRIER& b, ID3D12Resource* r,
@@ -127,7 +133,11 @@ struct Model {
     FgxFlowGeometry geo{};
     ComPtr<IDMLDevice> dmlDevice;
     OrtMemoryInfo* dmlMemInfo = nullptr;
-    OrtRunOptions* runOpts = nullptr;
+    std::array<OrtRunOptions*, batch_capacity * max_pair_subframes> runOpts{};
+    bool graphReplay{};
+    uint64_t graphReplayRuns{};
+    uint64_t plainOrtRuns{};
+    uint64_t staticHlslReplays{};
     std::array<OrtSession*, 9> bbSegSess{};
     std::array<OrtIoBinding*, 9> bbSegBind{};
     OrtSession* fb0Session = nullptr;
@@ -187,6 +197,14 @@ struct Model {
     ComPtr<ID3D12DescriptorHeap> descHeap;
     uint32_t descStride{};
     ComPtr<ID3D12GraphicsCommandList> miniList;
+    ComPtr<ID3D12CommandAllocator> staticAllocator;
+    // A closed list may not be resubmitted until its prior execution retires.
+    // Reuse follows the same fence as the bank's allocator and output views.
+    struct StaticLists {
+        std::array<ComPtr<ID3D12GraphicsCommandList>, 8> attention, gelu;
+        std::array<ComPtr<ID3D12GraphicsCommandList>, max_pair_subframes> warp;
+    };
+    std::array<StaticLists, batch_capacity> lists;
     ComPtr<ID3D12Resource> tUploadBuf;
     uint8_t* tUploadMapped{};
     ID3D12CommandAllocator* allocator{};
@@ -205,6 +223,8 @@ struct Model {
     }
 
     ~Model() {
+        lists = {};
+        staticAllocator.Reset();
         {
             for (auto& b : bbSegBind) { if (b) { ort->ReleaseIoBinding(b); b = nullptr; } }
             for (auto& b : medSegBind) { if (b) { ort->ReleaseIoBinding(b); b = nullptr; } }
@@ -213,7 +233,7 @@ struct Model {
             if (fb1Binding) { ort->ReleaseIoBinding(fb1Binding); fb1Binding = nullptr; }
             if (medS1Binding) { ort->ReleaseIoBinding(medS1Binding); medS1Binding = nullptr; }
             if (medS2Binding) { ort->ReleaseIoBinding(medS2Binding); medS2Binding = nullptr; }
-            if (runOpts) { ort->ReleaseRunOptions(runOpts); runOpts = nullptr; }
+            for (auto* opts : runOpts) if (opts) ort->ReleaseRunOptions(opts);
         }
 
         freeTensor(tImgsPad);
@@ -399,8 +419,22 @@ struct Model {
     void begin() { checkHr(miniList->Reset(allocator, nullptr), "VFG list reset"); }
     void execute() {
         checkHr(miniList->Close(), "VFG list close");
-        ID3D12CommandList* lists[]{miniList.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        ID3D12CommandList* batch[]{miniList.Get()};
+        queue->ExecuteCommandLists(1, batch);
+    }
+    void executeStatic(ID3D12GraphicsCommandList* list) {
+        ID3D12CommandList* batch[]{list};
+        queue->ExecuteCommandLists(1, batch);
+        ++staticHlslReplays;
+    }
+    template <typename Fn>
+    ComPtr<ID3D12GraphicsCommandList> recordStaticList(Fn&& record) {
+        ComPtr<ID3D12GraphicsCommandList> list;
+        checkHr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, staticAllocator.Get(), nullptr,
+            IID_PPV_ARGS(&list)), "VFG static list");
+        record(list.Get());
+        checkHr(list->Close(), "VFG static list close");
+        return list;
     }
     void uploadTimestepToGpu(float timestep, uint32_t slot) {
         const uint16_t h = floatToHalf(timestep);
@@ -418,9 +452,7 @@ struct Model {
 
         execute();
     }
-    void dispatchWindowCrossAttn(bool isStage5, uint32_t blockIdx) {
-        begin();
-
+    void recordWindowCrossAttn(ID3D12GraphicsCommandList* list, bool isStage5, uint32_t blockIdx) {
         const DmlTensorBuf& qkvBuf = isStage5 ? tB5Qkv : tB4Qkv;
         const DmlTensorBuf& appBuf = isStage5 ? tB5AppWin : tB4AppWin;
         const DmlTensorBuf& motBuf = isStage5 ? tB5MotDiff : tB4MotDiff;
@@ -432,55 +464,67 @@ struct Model {
 
         D3D12_RESOURCE_BARRIER preB{};
         transitionBarrier(preB, qkvBuf.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        miniList->ResourceBarrier(1, &preB);
+        list->ResourceBarrier(1, &preB);
 
         ID3D12DescriptorHeap* heaps[] = {descHeap.Get()};
-        miniList->SetDescriptorHeaps(1, heaps);
-        miniList->SetComputeRootSignature(attnRootSig.Get());
-        miniList->SetPipelineState(attnPso.Get());
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(attnRootSig.Get());
+        list->SetPipelineState(attnPso.Get());
         const uint32_t consts[4] = {nW, C, numHeads, md};
-        miniList->SetComputeRoot32BitConstants(0, 4, consts, 0);
-        miniList->SetComputeRootDescriptorTable(1, slotGpu(descSlot));
-        miniList->Dispatch(numHeads, nW, 2u);
+        list->SetComputeRoot32BitConstants(0, 4, consts, 0);
+        list->SetComputeRootDescriptorTable(1, slotGpu(descSlot));
+        list->Dispatch(numHeads, nW, 2u);
 
         D3D12_RESOURCE_BARRIER postB[3]{};
         transitionBarrier(postB[0], qkvBuf.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         postB[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB[1].UAV.pResource = appBuf.res.Get();
         postB[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB[2].UAV.pResource = motBuf.res.Get();
-        miniList->ResourceBarrier(3, postB);
+        list->ResourceBarrier(3, postB);
+    }
+    void dispatchWindowCrossAttn(uint32_t bank, uint32_t block) {
+        if (graphReplay) {
+            executeStatic(lists[bank].attention[block].Get());
+            return;
+        }
+        begin();
+        recordWindowCrossAttn(miniList.Get(), block >= 4, block % 4);
         execute();
     }
 
-    void dispatchFlowMidWarp() {
-        begin();
-
+    void recordFlowMidWarp(ID3D12GraphicsCommandList* list) {
         D3D12_RESOURCE_BARRIER preB[2]{};
         transitionBarrier(preB[0], tImgsPad.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transitionBarrier(preB[1], tB0Out.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        miniList->ResourceBarrier(2, preB);
+        list->ResourceBarrier(2, preB);
 
         ID3D12DescriptorHeap* heaps[] = {descHeap.Get()};
-        miniList->SetDescriptorHeaps(1, heaps);
-        miniList->SetComputeRootSignature(midWarpRootSig.Get());
-        miniList->SetPipelineState(midWarpPso.Get());
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(midWarpRootSig.Get());
+        list->SetPipelineState(midWarpPso.Get());
         const uint32_t consts[2] = {geo.padW, geo.padH};
-        miniList->SetComputeRoot32BitConstants(0, 2, consts, 0);
-        miniList->SetComputeRootDescriptorTable(1, slotGpu(kMidWarpSlot));
+        list->SetComputeRoot32BitConstants(0, 2, consts, 0);
+        list->SetComputeRootDescriptorTable(1, slotGpu(kMidWarpSlot));
         const uint32_t w2 = geo.padW / 2u;
         const uint32_t h2 = geo.padH / 2u;
-        miniList->Dispatch(((w2 / 2u) + 15u) / 16u, (h2 + 15u) / 16u, 1u);
+        list->Dispatch(((w2 / 2u) + 15u) / 16u, (h2 + 15u) / 16u, 1u);
 
         D3D12_RESOURCE_BARRIER postB[3]{};
         transitionBarrier(postB[0], tImgsPad.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         transitionBarrier(postB[1], tB0Out.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         postB[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB[2].UAV.pResource = tB1Extra.res.Get();
-        miniList->ResourceBarrier(3, postB);
+        list->ResourceBarrier(3, postB);
+    }
+    void dispatchFlowMidWarp(uint32_t bank, uint32_t sub) {
+        if (graphReplay) {
+            executeStatic(lists[bank].warp[sub].Get());
+            return;
+        }
+        begin();
+        recordFlowMidWarp(miniList.Get());
         execute();
     }
 
-    void dispatchMedWindowAttn(bool isA2, uint32_t blockIdx) {
-        begin();
-
+    void recordMedWindowAttn(ID3D12GraphicsCommandList* list, bool isA2, uint32_t blockIdx) {
         const DmlTensorBuf& qkvBuf  = isA2 ? tMedA2Qkv  : tMedA1Qkv;
         const DmlTensorBuf& attnBuf = isA2 ? tMedA2Attn : tMedA1Attn;
         const uint32_t H = isA2 ? (geo.padH / 16u) : (geo.padH / 8u);
@@ -494,27 +538,33 @@ struct Model {
 
         D3D12_RESOURCE_BARRIER preB{};
         transitionBarrier(preB, qkvBuf.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        miniList->ResourceBarrier(1, &preB);
+        list->ResourceBarrier(1, &preB);
 
         ID3D12DescriptorHeap* heaps[] = {descHeap.Get()};
-        miniList->SetDescriptorHeaps(1, heaps);
-        miniList->SetComputeRootSignature(attnRootSig.Get());
-        miniList->SetPipelineState(attnPso.Get());
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(attnRootSig.Get());
+        list->SetPipelineState(attnPso.Get());
         const uint32_t consts[6] = {H, W, C, numHeads, shift, nWx};
-        miniList->SetComputeRoot32BitConstants(0, 6, consts, 0);
-        miniList->SetComputeRootDescriptorTable(1, slotGpu(descSlot));
-        miniList->Dispatch(numHeads, nWx, nWy);
+        list->SetComputeRoot32BitConstants(0, 6, consts, 0);
+        list->SetComputeRootDescriptorTable(1, slotGpu(descSlot));
+        list->Dispatch(numHeads, nWx, nWy);
 
         D3D12_RESOURCE_BARRIER postB[2]{};
         transitionBarrier(postB[0], qkvBuf.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         postB[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB[1].UAV.pResource = attnBuf.res.Get();
-        miniList->ResourceBarrier(2, postB);
+        list->ResourceBarrier(2, postB);
+    }
+    void dispatchMedWindowAttn(uint32_t bank, uint32_t block) {
+        if (graphReplay) {
+            executeStatic(lists[bank].attention[block].Get());
+            return;
+        }
+        begin();
+        recordMedWindowAttn(miniList.Get(), block >= 4, block % 4);
         execute();
     }
 
-    void dispatchMedExactGelu(bool isA2) {
-        begin();
-
+    void recordMedExactGelu(ID3D12GraphicsCommandList* list, bool isA2) {
         const DmlTensorBuf& mlpBuf = isA2 ? tMedA2Mlp : tMedA1Mlp;
         const uint32_t H = isA2 ? (geo.padH / 16u) : (geo.padH / 8u);
         const uint32_t W = isA2 ? (geo.padW / 16u) : (geo.padW / 8u);
@@ -523,50 +573,134 @@ struct Model {
 
         D3D12_RESOURCE_BARRIER preB{};
         preB.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; preB.UAV.pResource = mlpBuf.res.Get();
-        miniList->ResourceBarrier(1, &preB);
+        list->ResourceBarrier(1, &preB);
 
         ID3D12DescriptorHeap* heaps[] = {descHeap.Get()};
-        miniList->SetDescriptorHeaps(1, heaps);
-        miniList->SetComputeRootSignature(medGeluRootSig.Get());
-        miniList->SetPipelineState(medGeluPso.Get());
-        miniList->SetComputeRoot32BitConstants(0, 1, &totalF16x8, 0);
-        miniList->SetComputeRootDescriptorTable(1, slotGpu(isA2 ? kMedGeluA2Slot : kMedGeluA1Slot));
-        miniList->Dispatch((totalF16x8 + 255u) / 256u, 1u, 1u);
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(medGeluRootSig.Get());
+        list->SetPipelineState(medGeluPso.Get());
+        list->SetComputeRoot32BitConstants(0, 1, &totalF16x8, 0);
+        list->SetComputeRootDescriptorTable(1, slotGpu(isA2 ? kMedGeluA2Slot : kMedGeluA1Slot));
+        list->Dispatch((totalF16x8 + 255u) / 256u, 1u, 1u);
 
         D3D12_RESOURCE_BARRIER postB{};
         postB.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB.UAV.pResource = mlpBuf.res.Get();
-        miniList->ResourceBarrier(1, &postB);
+        list->ResourceBarrier(1, &postB);
+    }
+    void dispatchMedExactGelu(uint32_t bank, uint32_t block) {
+        if (graphReplay) {
+            executeStatic(lists[bank].gelu[block].Get());
+            return;
+        }
+        begin();
+        recordMedExactGelu(miniList.Get(), block >= 4);
         execute();
     }
 
-    void dispatchMedMidWarp() {
-        begin();
-
+    void recordMedMidWarp(ID3D12GraphicsCommandList* list) {
         D3D12_RESOURCE_BARRIER preB[2]{};
         transitionBarrier(preB[0], tMedImg1x.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transitionBarrier(preB[1], tMedStage1.res.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        miniList->ResourceBarrier(2, preB);
+        list->ResourceBarrier(2, preB);
 
         ID3D12DescriptorHeap* heaps[] = {descHeap.Get()};
-        miniList->SetDescriptorHeaps(1, heaps);
-        miniList->SetComputeRootSignature(midWarpRootSig.Get());
-        miniList->SetPipelineState(midWarpPso.Get());
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(midWarpRootSig.Get());
+        list->SetPipelineState(midWarpPso.Get());
         const uint32_t consts[2] = {geo.padW, geo.padH};
-        miniList->SetComputeRoot32BitConstants(0, 2, consts, 0);
-        miniList->SetComputeRootDescriptorTable(1, slotGpu(kMidWarpSlot));
+        list->SetComputeRoot32BitConstants(0, 2, consts, 0);
+        list->SetComputeRootDescriptorTable(1, slotGpu(kMidWarpSlot));
         const uint32_t w2 = geo.padW / 2u;
         const uint32_t h2 = geo.padH / 2u;
-        miniList->Dispatch(((w2 / 2u) + 15u) / 16u, (h2 + 15u) / 16u, 1u);
+        list->Dispatch(((w2 / 2u) + 15u) / 16u, (h2 + 15u) / 16u, 1u);
 
         D3D12_RESOURCE_BARRIER postB[3]{};
         transitionBarrier(postB[0], tMedImg1x.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         transitionBarrier(postB[1], tMedStage1.res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         postB[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; postB[2].UAV.pResource = tMedMidWarp.res.Get();
-        miniList->ResourceBarrier(3, postB);
+        list->ResourceBarrier(3, postB);
+    }
+    void dispatchMedMidWarp(uint32_t bank, uint32_t sub) {
+        if (graphReplay) {
+            executeStatic(lists[bank].warp[sub].Get());
+            return;
+        }
+        begin();
+        recordMedMidWarp(miniList.Get());
         execute();
     }
 
-    void populateStaticDescriptors() {
+    void recordStaticCommandLists() {
+        checkHr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&staticAllocator)),
+            "VFG static allocator");
+        for (auto& bank : lists) {
+            for (uint32_t b = 0; b < 8u; ++b) {
+                bank.attention[b] = recordStaticList([&](auto* list) {
+                    if (quality == 1u) recordMedWindowAttn(list, b >= 4, b % 4);
+                    else recordWindowCrossAttn(list, b >= 4, b % 4);
+                });
+                if (quality == 1u) bank.gelu[b] = recordStaticList([&](auto* list) {
+                    recordMedExactGelu(list, b >= 4);
+                });
+            }
+            for (auto& warp : bank.warp) warp = recordStaticList([&](auto* list) {
+                if (quality == 1u) recordMedMidWarp(list);
+                else recordFlowMidWarp(list);
+            });
+        }
+    }
+
+    // Each session has fixed shapes and owns the same bound GPU buffers for its
+    // entire lifetime. Record once while the graph is being built: repeated
+    // ordinary fused runs on ORT 1.24.4 retain queue references every frame, and
+    // the first capture call compiles the graph and must stay off the live path.
+    void primeOrtGraphs() {
+        // ORT also keeps a closed command list per (session, gpu_graph_id).
+        // Backbone runs once per bank; decoders once per generated slot.
+        auto prime = [&](OrtSession* session, OrtIoBinding* binding, size_t slots) {
+            for (size_t i = 0; i < slots; ++i)
+                runtime.check(ort->RunWithBinding(session, runOpts[i], binding));
+        };
+        if (quality == 1u) {
+            for (size_t i = 0; i < medSegSess.size(); ++i) prime(medSegSess[i], medSegBind[i], batch_capacity);
+            prime(medS1Session, medS1Binding, runOpts.size());
+            prime(medS2Session, medS2Binding, runOpts.size());
+            return;
+        }
+        for (size_t i = 0; i < bbSegSess.size(); ++i) prime(bbSegSess[i], bbSegBind[i], batch_capacity);
+        prime(fb0Session, fb0Binding, runOpts.size());
+        prime(fb1Session, fb1Binding, runOpts.size());
+    }
+
+    uint32_t maxTensorRefs() const noexcept {
+        uint32_t maxRefs = 0;
+        auto sample = [&](const DmlTensorBuf& t) {
+            maxRefs = std::max(maxRefs, comRefCount(t.res.Get()));
+        };
+        if (quality == 1u) {
+            sample(tMedImg1x); sample(tMedImg2x); sample(tMedImg4x);
+            sample(tMedAttn1Ps); sample(tMedAttn2Ps); sample(tTimestep);
+            sample(tMedStage1); sample(tMedMidWarp); sample(tMedStage2);
+            for (const auto& t : tMedA1X) sample(t);
+            for (const auto& t : tMedA2X) sample(t);
+            sample(tMedA1Qkv); sample(tMedA1Attn); sample(tMedA1Mlp);
+            sample(tMedA2Qkv); sample(tMedA2Attn); sample(tMedA2Mlp);
+        } else {
+            sample(tImgsPad);
+            sample(tB4Mot); sample(tB4App); sample(tB5Mot); sample(tB5App);
+            sample(tTimestep); sample(tB0Out); sample(tB1Extra);
+            sample(tFlow); sample(tMask);
+            for (const auto& t : tB4Xn1) sample(t);
+            sample(tB4Qkv); sample(tB4AppWin); sample(tB4MotDiff);
+            for (const auto& t : tB4MotAcc) sample(t);
+            for (const auto& t : tB5Xn1) sample(t);
+            sample(tB5Qkv); sample(tB5AppWin); sample(tB5MotDiff);
+            for (const auto& t : tB5MotAcc) sample(t);
+        }
+        return maxRefs;
+    }
+
+    void populateStaticDescriptors(const std::array<Bank, batch_capacity>& banks, ID3D12Resource* cutFlags) {
         for (uint32_t slot = 0; slot < batch_capacity; ++slot) {
             if (quality == 1u) {
                 createRawBufUav(tMedImg1x.res.Get(), tMedImg1x.alignedBytes, slot, 2);
@@ -574,6 +708,17 @@ struct Model {
                 createRawBufUav(tMedImg4x.res.Get(), tMedImg4x.alignedBytes, slot, 4);
             } else {
                 createRawBufUav(tImgsPad.res.Get(), tImgsPad.alignedBytes, slot, 2);
+            }
+        }
+        const auto& left = quality == 1u ? tMedStage2 : tFlow;
+        const auto& right = quality == 1u ? tMedStage1 : tMask;
+        for (uint32_t index = 0; index < batch_capacity; ++index) {
+            for (uint32_t sub = 0; sub < max_pair_subframes; ++sub) {
+                const uint32_t slot = kMergeSlotBase + index * max_pair_subframes + sub;
+                stageRawBufSrv(left.res.Get(), left.alignedBytes, slot, 2);
+                stageRawBufSrv(right.res.Get(), right.alignedBytes, slot, 3);
+                stageRawBufSrv(cutFlags, cutBytes, slot, 4);
+                device->CreateUnorderedAccessView(banks[index].output[sub].Get(), nullptr, nullptr, slotCpu(slot, 5));
             }
         }
         if (quality == 1u) {
@@ -621,22 +766,37 @@ struct Model {
         createRawBufUav(tB1Extra.res.Get(), tB1Extra.alignedBytes, kMidWarpSlot, 2);
     }
 
-    void initialize(const VfgDmlBackend::Config& config, IDMLDevice* dml, uint32_t mode) {
+    void initialize(const VfgDmlBackend::Config& config, IDMLDevice* dml, uint32_t mode,
+                    const std::array<Bank, batch_capacity>& banks, ID3D12Resource* cutFlags) {
         quality = mode;
         format = config.format;
         dmlDevice = dml;
+        graphReplay = config.enableGraphReplay;
         const auto res = config.flowResolution;
         const bool highRes = res == 384 || res == 416 || res == 448 || res == 480 || res == 540;
         geo = quality == 1 ? computeFgxMediumGeometry(config.width, config.height, res)
             : computeFgxFlowGeometry(config.width, config.height, highRes ? res : 540);
         runtime.check(ort->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &dmlMemInfo));
-        runtime.check(ort->CreateRunOptions(&runOpts));
-        runtime.check(ort->AddRunConfigEntry(runOpts, "disable_synchronize_execution_providers", "1"));
+        for (size_t slot = 0; slot < (graphReplay ? runOpts.size() : 1u); ++slot) {
+            runtime.check(ort->CreateRunOptions(&runOpts[slot]));
+            runtime.check(ort->AddRunConfigEntry(runOpts[slot], "disable_synchronize_execution_providers", "1"));
+            if (graphReplay)
+                runtime.check(ort->AddRunConfigEntry(runOpts[slot], "gpu_graph_id", std::to_string(slot).c_str()));
+        }
         std::string builderErr;
         FgxHybridBackbonePlan hybridPlan;
         FgxMediumHybridBackbonePlan medHybridPlan;
-        auto session = [&](const auto& bytes) {
-            return runtime.create_session(bytes, dml, queue.Get()).release();
+        auto session = [&](std::vector<uint8_t>& bytes) {
+            OrtSession* created{};
+            try {
+                created = runtime.create_session(bytes, dml, queue.Get(), {graphReplay, false}).release();
+            } catch (const std::runtime_error&) {
+                if (graphReplay || FAILED(device->GetDeviceRemovedReason())) throw;
+                created = runtime.create_session(bytes, dml, queue.Get(), {false, true}).release();
+            }
+            bytes.clear();
+            bytes.shrink_to_fit();
+            return created;
         };
         const auto& modelPath = config.model;
         if (quality == 1u) {
@@ -877,13 +1037,18 @@ struct Model {
             runtime.check(ort->BindOutput(fb1Binding, "mask", tMask.val));
         }
 
-        populateStaticDescriptors();
+        populateStaticDescriptors(banks, cutFlags);
 
         execute();
+        if (graphReplay) {
+            recordStaticCommandLists();
+            primeOrtGraphs();
+        }
     }
 
-    void run(OrtSession* session, OrtIoBinding* binding) {
-        runtime.check(ort->RunWithBinding(session, runOpts, binding));
+    void run(OrtSession* session, OrtIoBinding* binding, uint32_t slot) {
+        runtime.check(ort->RunWithBinding(session, runOpts[graphReplay ? slot : 0], binding));
+        ++(graphReplay ? graphReplayRuns : plainOrtRuns);
     }
 
     void backbone(const Bank& bank, uint32_t index) {
@@ -923,20 +1088,20 @@ struct Model {
         }
         execute();
         if (quality == 1) {
-            run(medSegSess[0], medSegBind[0]);
+            run(medSegSess[0], medSegBind[0], index);
             for (unsigned b = 0; b < 8; ++b) {
                 const size_t a = 1 + 2 * b;
-                dispatchMedWindowAttn(b >= 4, b % 4);
-                run(medSegSess[a], medSegBind[a]);
-                dispatchMedExactGelu(b >= 4);
-                run(medSegSess[a + 1], medSegBind[a + 1]);
+                dispatchMedWindowAttn(index, b);
+                run(medSegSess[a], medSegBind[a], index);
+                dispatchMedExactGelu(index, b);
+                run(medSegSess[a + 1], medSegBind[a + 1], index);
             }
         } else {
             for (unsigned b = 0; b < 8; ++b) {
-                run(bbSegSess[b], bbSegBind[b]);
-                dispatchWindowCrossAttn(b >= 4, b % 4);
+                run(bbSegSess[b], bbSegBind[b], index);
+                dispatchWindowCrossAttn(index, b);
             }
-            run(bbSegSess[8], bbSegBind[8]);
+            run(bbSegSess[8], bbSegBind[8], index);
         }
     }
 
@@ -945,17 +1110,17 @@ struct Model {
         float t;
         bool reset;
     };
-    void generate(const Bank& bank, const Frame& frame, ID3D12Resource* flags) {
+    void generate(const Bank& bank, const Frame& frame) {
         const uint32_t offset = frame.index * max_pair_subframes + frame.sub;
         uploadTimestepToGpu(frame.t, offset);
         if (quality == 1) {
-            run(medS1Session, medS1Binding);
-            dispatchMedMidWarp();
-            run(medS2Session, medS2Binding);
+            run(medS1Session, medS1Binding, offset);
+            dispatchMedMidWarp(frame.index, frame.sub);
+            run(medS2Session, medS2Binding, offset);
         } else {
-            run(fb0Session, fb0Binding);
-            dispatchFlowMidWarp();
-            run(fb1Session, fb1Binding);
+            run(fb0Session, fb0Binding, offset);
+            dispatchFlowMidWarp(frame.index, frame.sub);
+            run(fb1Session, fb1Binding, offset);
         }
         const auto slot = kMergeSlotBase + offset;
         auto* output = bank.output[frame.sub].Get();
@@ -963,10 +1128,6 @@ struct Model {
         auto& right = quality == 1 ? tMedStage1 : tMask;
         stageTexSrv(bank.prev.Get(), slot, 0);
         stageTexSrv(bank.curr.Get(), slot, 1);
-        stageRawBufSrv(left.res.Get(), left.alignedBytes, slot, 2);
-        stageRawBufSrv(right.res.Get(), right.alignedBytes, slot, 3);
-        stageRawBufSrv(flags, cutBytes, slot, 4);
-        device->CreateUnorderedAccessView(output, nullptr, nullptr, slotCpu(slot, 5));
         begin();
         auto* list = miniList.Get();
         const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -997,12 +1158,14 @@ struct VfgDmlBackend::Impl {
     Config config;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<IDMLDevice> dmlDevice;
     ComPtr<ID3D12Resource> flags;
     ComPtr<ID3D12Fence> fence;
     uint64_t serial{}, nextPair{};
     std::array<Bank, batch_capacity> banks;
     std::unique_ptr<Model> high, med;
     PairStats stats{};
+    uint64_t totalPairSubmissions{};
     bool failed{};
 
     Impl(ID3D12CommandQueue* q, const Config& c, ID3D12Resource* cuts)
@@ -1041,16 +1204,18 @@ struct VfgDmlBackend::Impl {
     }
 
     void initialize() {
-        ComPtr<IDMLDevice> dml;
-        checkHr(runtime.create_device(device.Get(), &dml), "DMLCreateDevice");
+        // Never silently switch a long-lived session to uncaptured ORT.
+        // The presenter already handles an unavailable DML provider.
+        checkHr(runtime.create_device(device.Get(), &dmlDevice), "DMLCreateDevice");
         auto build = [&](std::unique_ptr<Model>& model, uint32_t mode) {
             model = std::make_unique<Model>(runtime);
             model->device = device;
             model->queue = queue;
             model->allocator = banks[0].allocator.Get();
-            model->initialize(config, dml.Get(), mode);
+            model->initialize(config, dmlDevice.Get(), mode, banks, flags.Get());
             drain();
             model->staging.clear();
+            checkHr(banks[0].allocator->Reset(), "VFG init allocator reset");
         };
         if (config.quality != 1) build(high, 2);
         if (config.quality != 2 || config.allowBudgetMix) build(med, 1);
@@ -1111,7 +1276,33 @@ VfgDmlBackend::~VfgDmlBackend() {
     if (!close()) (void)impl_.release();
 }
 bool VfgDmlBackend::faulted() const noexcept { return !impl_ || impl_->failed; }
+bool VfgDmlBackend::graph_replay_active() const noexcept {
+    return impl_ && (!impl_->high || impl_->high->graphReplay) && (!impl_->med || impl_->med->graphReplay);
+}
 VfgDmlBackend::PairStats VfgDmlBackend::last_pair_stats() const noexcept { return impl_ ? impl_->stats : PairStats{}; }
+VfgDmlBackend::RefCounts VfgDmlBackend::ref_counts() const noexcept {
+    RefCounts out{};
+    if (!impl_) return out;
+    out.queueRefs = comRefCount(impl_->queue.Get());
+    out.dmlDeviceRefs = comRefCount(impl_->dmlDevice.Get());
+    const auto completed = impl_->fence ? impl_->fence->GetCompletedValue() : 0;
+    for (const auto& b : impl_->banks) {
+        out.maxBankAllocatorRefs = std::max(out.maxBankAllocatorRefs, comRefCount(b.allocator.Get()));
+        if (b.reserved || (completed != UINT64_MAX && !b.complete(completed))) ++out.activeBanks;
+    }
+    auto accumulate = [&](const Model* m) {
+        if (!m) return;
+        out.maxTensorRefs = std::max(out.maxTensorRefs, m->maxTensorRefs());
+        out.staticAllocatorRefs = std::max(out.staticAllocatorRefs, comRefCount(m->staticAllocator.Get()));
+        out.graphReplayRuns += m->graphReplayRuns;
+        out.plainOrtRuns += m->plainOrtRuns;
+        out.staticHlslReplays += m->staticHlslReplays;
+    };
+    accumulate(impl_->high.get());
+    accumulate(impl_->med.get());
+    out.totalPairSubmissions = impl_->totalPairSubmissions;
+    return out;
+}
 void VfgDmlBackend::synchronize() { if (impl_) impl_->drain(); }
 bool VfgDmlBackend::close() noexcept {
     if (!impl_) return true;
@@ -1132,6 +1323,8 @@ std::optional<uint32_t> VfgDmlBackend::try_reserve_bank() noexcept {
         auto& b = impl_->banks[i];
         if (b.reserved || !b.complete(completed)) continue;
         b.ticket.reset();
+        b.prev.Reset();
+        b.curr.Reset();
         b.consume.Reset();
         b.consumeValue = 0;
         b.retired = false;
@@ -1185,12 +1378,13 @@ std::optional<FgPairTicket> VfgDmlBackend::submit_pair(const FgPairDesc& pair, u
             valid = true;
             ++(useHigh ? p.stats.highBackboneRuns : p.stats.medBackboneRuns);
         }
-        model.generate(bank, {*index, i, pair.cutSlot.value_or(*index), times[i], pair.shotCut}, p.flags.Get());
+        model.generate(bank, {*index, i, pair.cutSlot.value_or(*index), times[i], pair.shotCut});
         bank.ready[i] = p.signal();
     }
     const auto end = clock_ns();
     if (pair.onEnqueued) pair.onEnqueued(end - start, end);
     bank.ticket.emplace(FgPairTicket{++p.nextPair, prev, curr, count + 1, count, *index});
+    ++p.totalPairSubmissions;
     p.failed = false;
     return bank.ticket;
 }

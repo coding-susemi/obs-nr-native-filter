@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from Veyra 2.2.5 VfgAmdDmlBackend.cpp for presenter-owned D3D12 queues.
+// Adapted from Veyra 2.2.6 VfgAmdDmlBackend.cpp for presenter-owned D3D12 queues.
 #include "vfg_dml_runtime.h"
 #include <bit>
 #include <stdexcept>
@@ -67,14 +67,22 @@ HRESULT VfgDmlRuntime::create_device(ID3D12Device* device, IDMLDevice** output) 
 }
 
 VfgDmlRuntime::Session VfgDmlRuntime::create_session(std::span<const uint8_t> model,
-    IDMLDevice* device, ID3D12CommandQueue* queue) const
+    IDMLDevice* device, ID3D12CommandQueue* queue, SessionConfig config) const
 {
+    if (config.enableGraphCapture && config.disableGraphFusion)
+        throw std::invalid_argument("DirectML graph capture requires graph fusion");
     OrtSessionOptions* opts{};
     check(api_->CreateSessionOptions(&opts));
     std::unique_ptr<OrtSessionOptions, decltype(OrtApi::ReleaseSessionOptions)> owned(opts, api_->ReleaseSessionOptions);
     check(api_->DisableMemPattern(opts));
     check(api_->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
     check(api_->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
+    // DMLProviderFactory snapshots session config entries when DML1 is appended,
+    // so graph capture / fusion flags must be registered before DML1.
+    if (config.enableGraphCapture)
+        check(api_->AddSessionConfigEntry(opts, "ep.dml.enable_graph_capture", "1"));
+    if (config.disableGraphFusion)
+        check(api_->AddSessionConfigEntry(opts, "ep.dml.disable_graph_fusion", "1"));
     check(provider_->SessionOptionsAppendExecutionProvider_DML1(opts, device, queue));
     OrtSession* session{};
     check(api_->CreateSessionFromArray(env_, model.data(), model.size(), opts, &session));

@@ -31,7 +31,12 @@ public:
     const OrtDmlApi& dml() const { return *provider_; }
     void check(OrtStatus*) const;
     HRESULT create_device(ID3D12Device*, IDMLDevice**) const;
+    struct SessionConfig {
+        bool enableGraphCapture{};
+        bool disableGraphFusion{};
+    };
     using Session = std::unique_ptr<OrtSession, decltype(OrtApi::ReleaseSession)>;
-    Session create_session(std::span<const uint8_t> model, IDMLDevice*, ID3D12CommandQueue*) const;
+    Session create_session(std::span<const uint8_t> model, IDMLDevice*, ID3D12CommandQueue*,
+        SessionConfig = {}) const;
 };
 } // namespace nr::fg::vfg

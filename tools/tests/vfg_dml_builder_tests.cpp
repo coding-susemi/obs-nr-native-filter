@@ -2,10 +2,12 @@
 #include "VfgMediumOnnxBuilder.h"
 #include "vfg_dml_runtime.h"
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace nr::fg::vfg;
@@ -35,6 +37,13 @@ void ir9(const Bytes& model)
         "missing nodes or opset");
 }
 
+uint32_t com_ref_count(IUnknown* obj)
+{
+    if (!obj) return 0;
+    obj->AddRef();
+    return static_cast<uint32_t>(obj->Release());
+}
+
 void session_test(const fs::path& directory, const Bytes& stage)
 {
     using Microsoft::WRL::ComPtr;
@@ -42,16 +51,149 @@ void session_test(const fs::path& directory, const Bytes& stage)
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<IDMLDevice> dml;
+    ComPtr<ID3D12Fence> fence;
     require(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))), "D3D12 device");
     D3D12_COMMAND_QUEUE_DESC desc{};
     require(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))), "direct queue");
     require(SUCCEEDED(runtime.create_device(device.Get(), &dml)), "DML device");
-    const auto session = runtime.create_session(stage, dml.Get(), queue.Get());
-    size_t inputs{}, outputs{};
-    runtime.check(runtime.ort().SessionGetInputCount(session.get(), &inputs));
-    runtime.check(runtime.ort().SessionGetOutputCount(session.get(), &outputs));
-    require(inputs == 3 && outputs == 1, "unexpected Stage1 session signature");
-    std::puts("DirectML 1.15.4 / ORT 1.24.4 Stage1 session: 3 inputs, 1 output");
+    require(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "D3D12 fence");
+    std::unique_ptr<void, decltype(&CloseHandle)> fenceEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    require(fenceEvent != nullptr, "fence event");
+
+    // Conflicting options (graph capture + disabled fusion) must fail fast.
+    bool rejectedConflict = false;
+    try {
+        (void)runtime.create_session(stage, dml.Get(), queue.Get(), {true, true});
+    } catch (const std::invalid_argument&) {
+        rejectedConflict = true;
+    }
+    require(rejectedConflict, "conflicting graph-capture + disable-fusion accepted");
+
+    auto verifySignature = [&](const VfgDmlRuntime::Session& s, const char* label) {
+        size_t inputs{}, outputs{};
+        runtime.check(runtime.ort().SessionGetInputCount(s.get(), &inputs));
+        runtime.check(runtime.ort().SessionGetOutputCount(s.get(), &outputs));
+        require(inputs == 3 && outputs == 1, std::string("unexpected Stage1 signature: ") + label);
+    };
+    verifySignature(runtime.create_session(stage, dml.Get(), queue.Get(), {false, false}), "plain");
+    verifySignature(runtime.create_session(stage, dml.Get(), queue.Get(), {false, true}), "no-fusion");
+
+    uint64_t fenceValue = 0;
+    auto drain = [&] {
+        require(SUCCEEDED(queue->Signal(fence.Get(), ++fenceValue)), "signal fence");
+        require(SUCCEEDED(fence->SetEventOnCompletion(fenceValue, fenceEvent.get())), "set fence event");
+        require(WaitForSingleObject(fenceEvent.get(), 10000) == WAIT_OBJECT_0, "Stage1 replay drain timeout");
+    };
+
+    // Declare ORT objects in dependency order so teardown drains GPU first,
+    // then releases bindings -> runOpts -> tensors -> session -> memInfo -> runtime.
+    {
+        OrtMemoryInfo* rawMemInfo{};
+        runtime.check(runtime.ort().CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &rawMemInfo));
+        std::unique_ptr<OrtMemoryInfo, decltype(OrtApi::ReleaseMemoryInfo)> memInfo(
+            rawMemInfo, runtime.ort().ReleaseMemoryInfo);
+
+        const auto replaySession = runtime.create_session(stage, dml.Get(), queue.Get(), {true, false});
+        verifySignature(replaySession, "graph-capture");
+
+        struct BoundTensor {
+            const VfgDmlRuntime* rt{};
+            ComPtr<ID3D12Resource> res;
+            void* alloc{};
+            OrtValue* val{};
+            explicit BoundTensor(const VfgDmlRuntime* r) : rt(r) {}
+            BoundTensor(const BoundTensor&) = delete;
+            BoundTensor& operator=(const BoundTensor&) = delete;
+            BoundTensor(BoundTensor&& o) noexcept
+                : rt(o.rt), res(std::move(o.res)), alloc(o.alloc), val(o.val) {
+                o.rt = nullptr;
+                o.alloc = nullptr;
+                o.val = nullptr;
+            }
+            BoundTensor& operator=(BoundTensor&&) = delete;
+            ~BoundTensor() {
+                if (!rt) return;
+                if (val) rt->ort().ReleaseValue(val);
+                if (alloc) {
+                    if (OrtStatus* st = rt->dml().FreeGPUAllocation(alloc); st) rt->ort().ReleaseStatus(st);
+                }
+            }
+        };
+        auto makeTensor = [&](const std::vector<int64_t>& shape) {
+            BoundTensor t(&runtime);
+            uint64_t elems = 1;
+            for (int64_t d : shape) elems *= static_cast<uint64_t>(d);
+            const uint64_t tensorBytes = elems * 2u;
+            const uint64_t alignedBytes = ((std::max<uint64_t>(tensorBytes, 4u)) + 255u) & ~255ull;
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = alignedBytes;
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            require(SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&t.res))), "Stage1 tensor resource");
+            runtime.check(runtime.dml().CreateGPUAllocationFromD3DResource(t.res.Get(), &t.alloc));
+            runtime.check(runtime.ort().CreateTensorWithDataAsOrtValue(
+                memInfo.get(), t.alloc, static_cast<size_t>(tensorBytes), shape.data(), shape.size(),
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &t.val));
+            return t;
+        };
+
+        auto tAttn2 = makeTensor({1, 16, 32, 32});
+        auto tImg4x = makeTensor({1, 6, 32, 32});
+        auto tTimestep = makeTensor({1, 1, 1, 1});
+        auto tStage1 = makeTensor({1, 12, 32, 32});
+
+        OrtRunOptions* rawRunOpts{};
+        runtime.check(runtime.ort().CreateRunOptions(&rawRunOpts));
+        std::unique_ptr<OrtRunOptions, decltype(OrtApi::ReleaseRunOptions)> runOpts(
+            rawRunOpts, runtime.ort().ReleaseRunOptions);
+        runtime.check(runtime.ort().AddRunConfigEntry(runOpts.get(), "disable_synchronize_execution_providers", "1"));
+
+        OrtIoBinding* rawBinding{};
+        runtime.check(runtime.ort().CreateIoBinding(replaySession.get(), &rawBinding));
+        std::unique_ptr<OrtIoBinding, decltype(OrtApi::ReleaseIoBinding)> binding(
+            rawBinding, runtime.ort().ReleaseIoBinding);
+        runtime.check(runtime.ort().BindInput(binding.get(), "attn2_ps", tAttn2.val));
+        runtime.check(runtime.ort().BindInput(binding.get(), "img_4x", tImg4x.val));
+        runtime.check(runtime.ort().BindInput(binding.get(), "timestep", tTimestep.val));
+        runtime.check(runtime.ort().BindOutput(binding.get(), "stage1_out", tStage1.val));
+
+        struct DrainGuard {
+            decltype(drain)& fn;
+            ~DrainGuard() { try { fn(); } catch (...) {} }
+        } drainOnExit{drain};
+
+        // Prime graph capture once, then verify 240 replays keep COM ref counts bounded.
+        runtime.check(runtime.ort().RunWithBinding(replaySession.get(), runOpts.get(), binding.get()));
+        drain();
+        const uint32_t queueBefore = com_ref_count(queue.Get());
+        const uint32_t dmlBefore = com_ref_count(dml.Get());
+        const uint32_t attnBefore = com_ref_count(tAttn2.res.Get());
+        const uint32_t imgBefore = com_ref_count(tImg4x.res.Get());
+        const uint32_t stepBefore = com_ref_count(tTimestep.res.Get());
+        const uint32_t outBefore = com_ref_count(tStage1.res.Get());
+
+        for (int i = 0; i < 240; ++i) {
+            runtime.check(runtime.ort().RunWithBinding(replaySession.get(), runOpts.get(), binding.get()));
+            drain(); // This fixture has a single replay ID, not a bank ring.
+        }
+
+        require(com_ref_count(queue.Get()) == queueBefore, "Stage1 replay queue COM ref count grew");
+        require(com_ref_count(dml.Get()) == dmlBefore, "Stage1 replay DML device COM ref count grew");
+        require(com_ref_count(tAttn2.res.Get()) == attnBefore &&
+            com_ref_count(tImg4x.res.Get()) == imgBefore &&
+            com_ref_count(tTimestep.res.Get()) == stepBefore &&
+            com_ref_count(tStage1.res.Get()) == outBefore, "Stage1 replay tensor COM ref count grew");
+        std::printf("DirectML 1.15.4 / ORT 1.24.4 Stage1 graph-capture 240x replay PASS "
+            "(queueRefs=%u dmlRefs=%u tensorRefs=%u/%u/%u/%u)\n",
+            queueBefore, dmlBefore, attnBefore, imgBefore, stepBefore, outBefore);
+    }
 }
 
 void real_graphs(const fs::path& file, const fs::path& runtime)
