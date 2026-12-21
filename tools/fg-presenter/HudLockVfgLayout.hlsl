@@ -340,8 +340,11 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         if (a > 0.023) InterlockedAdd(covered[side], 1u);
         if (b > 0.023) InterlockedAdd(exposed[side], 1u);
         GroupMemoryBarrierWithGroupSync();
-        bool entering = (min(opposite[0], opposite[1]) >> 16u) >= 5u * 256u;
-        bool leaving = reuseBounds || entering;
+        // A quiet camera skips the peak scan for a known box. Revalidate
+        // those bounds on re-entry too; the four side tests still apply.
+        bool peaksFound = (min(opposite[0], opposite[1]) >> 16u) >= 5u * 256u;
+        bool entering = peaksFound || (known && !toggleOnly);
+        bool leaving = reuseBounds || peaksFound;
         [unroll] for (uint i = 0u; i < 4u; ++i) {
             leaving = leaving && covered[i] >= 30u && exposed[i] < 17u;
             entering = entering && exposed[i] >= 30u && covered[i] < 17u;

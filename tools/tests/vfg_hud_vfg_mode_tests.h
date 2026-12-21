@@ -566,3 +566,5 @@ void standingStillDecayInpaint(Device& d)
     std::puts("Inpaint 2.2.6 decay: idleLeaves=0 cornerLock>=95% offCornerDecoy=0 stopDisarm=0 PASS");
 }
 } // namespace
+
+#include "vfg_hud_phase_tests.h"

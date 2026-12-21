@@ -38,8 +38,8 @@ bool rimSymbol(int2 p, int2 tangent, int reach) {
 }
 
 // Fit a continuous displacement field at the intermediate time. Each anchor
-// describes B - A and lives at B. Evaluate distances to its midpoint.
-float2 panelFlow(float2 p, float4 box, uint corner) {
+// describes B - A and lives at B. Move it back by (1-t) of that displacement.
+float2 panelFlow(float2 p, float4 box, uint corner, float t) {
     int2 grid = int2(int(panelGrid & 255u), int((panelGrid >> 8u) & 255u));
     float2 spacing = (box.zw - box.xy) / float2(grid);
     float2 cell = (p - box.xy) / spacing - 0.5;
@@ -54,14 +54,15 @@ float2 panelFlow(float2 p, float4 box, uint corner) {
         if ((bits & 0x80000000u) != 0u) {
             float2 loc = round(box.xy + (float2(q) + 0.5) * spacing);
             loc += (float2(float((bits >> 16u) & 31u), float((bits >> 21u) & 31u)) - 16.0) * unit;
-            float2 diff = abs(loc - p);
+            // Layout packs an icon's midpoint and twice its displacement.
+            motion *= 0.5;
+            float2 diff = abs(loc + (t - 0.5) * motion - p);
             float reach = float((bits >> 26u) & 31u) * unit;
             float w = 1.0 - smoothstep(reach + unit, reach + 5.0 * unit, max(diff.x, diff.y));
-            if (w > icon.z) icon = float3(0.5 * motion, w);
-            motion *= 0.5;
+            if (w > icon.z) icon = float3(motion, w);
             bits = 12000u << 16u;
         }
-        float2 delta = float2(q) - cell - motion * 0.5 / spacing;
+        float2 delta = float2(q) - cell - motion * (1.0 - t) / spacing;
         float weight = float(bits >> 16u) * exp2(-1.15 * dot(delta, delta));
         sum += float3(motion, 1.0) * weight;
     }
@@ -166,27 +167,29 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint3 id : SV
                 return;
             }
         }
-        bool track = (transition == 0u) && radius > 0.0 && t == 0.5;
-        float2 mid = (markA + markB) * 0.5;
-        if (track && length(pf - mid) <= radius + 1.75) {
-            generatedTex[p] = float4(samplePanel(newerTex, pf + round(markB - mid)), generatedTex[p].a);
+        bool track = (transition == 0u) && radius > 0.0;
+        float2 pos = lerp(markA, markB, t);
+        if (track && length(pf - pos) <= radius + 1.75) {
+            // Translate the whole symbol on the pixel grid to keep its strokes sharp.
+            generatedTex[p] = float4(samplePanel(newerTex, pf + round(markB - pos)), generatedTex[p].a);
             return;
         }
         bool symbol = (transition == 0u) && !track && onSymbol(p, box);
         if (edge <= inset || symbol) {
             float3 hud = t >= 0.5 ? newerTex[p].rgb : olderTex[p].rgb;
-            if (panelGrid != 0u && t == 0.5 && !symbol) {
+            if (panelGrid != 0u && !symbol) {
                 bool interior = edge < -inset;
-                float2 d = interior ? 0.5 * panelFlow(pf, box, corner) : float2(0.0, 0.0);
-                float2 b = interior ? clipPanel(pf + d, box, inset) : pf;
-                float2 a = interior ? clipPanel(pf - d, box, inset) : pf;
+                // p = A + t*d = B - (1-t)*d. Prefer B unless its tap hits the marker.
+                float2 d = interior ? panelFlow(pf, box, corner, t) : float2(0.0, 0.0);
+                float2 b = interior ? clipPanel(pf + (1.0 - t) * d, box, inset) : pf;
+                float2 a = interior ? clipPanel(pf - t * d, box, inset) : pf;
                 float clear = radius + max(1.5, inset);
                 if (!track || length(b - markB) > clear) hud = samplePanel(newerTex, b);
                 else if (length(a - markA) > clear) hud = samplePanel(olderTex, a);
                 else if (length(pf - markA) > clear) hud = olderTex[p].rgb;
                 else {
                     float2 tangent = abs(markB.x - markA.x) >= abs(markB.y - markA.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
-                    float signAlong = dot(pf - mid, tangent) < 0.0 ? -1.0 : 1.0;
+                    float signAlong = dot(pf - pos, tangent) < 0.0 ? -1.0 : 1.0;
                     hud = samplePanel(newerTex, pf + signAlong * tangent * (clear + 1.0));
                 }
             }
@@ -206,7 +209,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint3 id : SV
                 if (w > 0.0) {
                     float3 clean = db > radius + inset ? b : a;
                     if (max(da, db) <= radius + inset)
-                        clean = samplePanel(newerTex, markB + (pf - mid) / max(length(pf - mid), 1.0) * (radius + inset + 1.0));
+                        clean = samplePanel(newerTex, markB + (pf - pos) / max(length(pf - pos), 1.0) * (radius + inset + 1.0));
                     generatedTex[p] = float4(lerp(g.rgb, clean, w), g.a);
                 }
                 return;

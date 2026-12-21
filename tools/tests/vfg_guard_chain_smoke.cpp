@@ -8,6 +8,67 @@ using namespace nr::fg::vfg;
 constexpr UINT w = 320, h = 320;
 UINT gray(UINT v) { return 0xff000000u | v * 0x10101u; }
 
+// Exercise the presenter's actual admission and subframe indexing, without
+// asking a provider to synthesize images or support a particular model tier.
+void panel_routes(LUID adapter)
+{
+    constexpr UINT width = 768, height = 451;
+    const auto endpoint = [](UINT bg, UINT marker) {
+        Image image(width * height, gray(bg));
+        for (UINT y = 337; y <= 429; ++y)
+            for (UINT x = 24; x <= 176; ++x)
+                image[y * width + x] = gray(x == 24 || x == 176 || y == 337 || y == 429 ? 242 : 96);
+        for (UINT y = 426; y <= 432; ++y)
+            for (UINT x = marker - 3; x <= marker + 3; ++x)
+                image[y * width + x] = gray(5);
+        return image;
+    };
+    const auto a = endpoint(160, 70), b = endpoint(190, 82);
+    const Image generated(width * height, gray(128));
+    ComPtr<ID3D12DebugDevice> debug;
+    for (const auto backend : {Backend::NativeVfg, Backend::DlssG})
+    for (bool dml : {false, true})
+    for (UINT quality = 0; quality < vfg_quality_count; ++quality)
+    for (UINT mult : {2u, 3u, 4u}) {
+        auto s = settings(adapter, width, height);
+        s.multiplier = mult;
+        s.quality = quality;
+        s.backend = backend;
+        s.subtitleHold = 0;
+        if (backend == Backend::DlssG)
+            s.dlssgState = static_cast<LONG>(dml ? DlssgState::FallbackDml : DlssgState::FallbackCuda);
+        Device d(s);
+        auto& gpu = d.gpu;
+        gpu.configure_guards(s, dml);
+        if (!debug) check(gpu.d3d_device()->QueryInterface(IID_PPV_ARGS(&debug)), "panel debug");
+        auto* g = gpu.syntheticTex.front().Get();
+        d.transfer(gpu.rawInput[0].Get(), a);
+        d.transfer(gpu.rawInput[1].Get(), b);
+        d.transfer(g, generated);
+        FgPairDesc pair{gpu.rawInput[0].Get(), gpu.rawInput[1].Get(), 1, 2, mult, false};
+        pair.reservedBank = 0;
+        expect(gpu.prepare_pair(pair, {0, 1, true, true}), "panel reset");
+        d.drain();
+        gpu.retire_guards(0, {d.fence.Get(), d.value});
+        expect(gpu.prepare_pair(pair, {0, 1, false, true}), "panel admission");
+        for (UINT sub = 1; sub < mult; ++sub) {
+            ID3D12Resource* result{};
+            d.draw([&](auto* cmd) {
+                result = gpu.record_synthetic_display(cmd, {g, [](auto*) {}, 0, 1, false, 0, true, sub - 1, 0});
+            });
+            const auto pixels = d.transfer(result);
+            const UINT center = 70 + 12 * sub / mult;
+            for (UINT x = 66; x <= 86; ++x)
+                expect(pixels[429 * width + x] == gray(x >= center - 3 && x <= center + 3 ? 5 : 242),
+                    "guard route froze or lost moving panel marker");
+        }
+        gpu.retire_guards(0, {d.fence.Get(), d.value});
+        d.verify();
+    }
+    check_release(debug.Get());
+    std::puts("PASS panel routes: native + DLSS-G fallback, CUDA/DML, all qualities, 2x/3x/4x");
+}
+
 void dml_border(LUID adapter)
 {
     auto s = settings(adapter, w, h);
@@ -263,6 +324,7 @@ int main(int argc, char** argv)
         nr::fg::vfg::check(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)), "debug layer");
         debug->EnableDebugLayer();
         const auto adapter = nvidia();
+        panel_routes(adapter);
         dml_border(adapter);
         guard_test::bright_cut(adapter);
         hud_off_keeps_subtitles(adapter);

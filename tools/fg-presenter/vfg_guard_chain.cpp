@@ -11,23 +11,14 @@ void Gpu::configure_guards(const Session& session, bool dml)
     dynamicHud_ = session.dynamicHud != 0;
     border_ = session.borderGuard != 0 && session.backend != Backend::XeFg;
     flicker_ = session.fgAntiFlicker != 0;
-    // Veyra 2.2.6: VFG backends keep model inputs intact (no pre-FG HUD inpaint)
-    // and stabilize fixed HUD strokes, closed rectangular panels, and escaped rim
-    // samples on generated frames. High VFG / DML at 2x also enables separate
-    // closed-minimap interior interpolation.
+    // VfgHigh2x is the original name of the panel-motion pass. It runs
+    // after VFG on intact HUD inputs, independently of model or cadence.
     const LONG dlssgState = session.dlssgState;
     const bool dlssgVfgFallback = session.backend == Backend::DlssG &&
         (dml || dlssgState == static_cast<LONG>(DlssgState::FallbackCuda) ||
          dlssgState == static_cast<LONG>(DlssgState::FallbackDml));
     const bool vfgPair = session.backend == Backend::NativeVfg || dlssgVfgFallback;
-    if (vfgPair) {
-        const bool high = decode_quality(session.quality) == Quality::High || dml;
-        hudMode_ = (high && session.multiplier == 2u)
-            ? VfgHudLock::StaticMode::VfgHigh2x
-            : VfgHudLock::StaticMode::VfgPair;
-    } else {
-        hudMode_ = VfgHudLock::StaticMode::Inpaint;
-    }
+    hudMode_ = vfgPair ? VfgHudLock::StaticMode::VfgHigh2x : VfgHudLock::StaticMode::Inpaint;
 }
 
 bool Gpu::prepare_pair(FgPairDesc& pair, Endpoints endpoints)

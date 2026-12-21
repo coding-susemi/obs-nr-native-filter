@@ -117,6 +117,13 @@ struct Device {
     }
     void verify()
     {
+        cmd.Reset();
+        alloc.Reset();
+        queue.Reset();
+        fence.Reset();
+        ComPtr<ID3D12DebugDevice> debug;
+        check(dev.As(&debug));
+        check(debug->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL));
         for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
             SIZE_T n{};
             check(info->GetMessage(i,nullptr,&n));
@@ -124,7 +131,10 @@ struct Device {
             auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
             check(info->GetMessage(i,msg,&n));
             require(msg->Severity > D3D12_MESSAGE_SEVERITY_ERROR,msg->pDescription);
+            require(msg->ID != D3D12_MESSAGE_ID_LIVE_RESOURCE && msg->ID != D3D12_MESSAGE_ID_LIVE_QUERYHEAP &&
+                msg->ID != D3D12_MESSAGE_ID_LIVE_MONITOREDFENCE, msg->pDescription);
         }
+        std::puts("HUD live resources=0 queryHeaps=0 fences=0");
     }
 };
 struct Scene {
@@ -338,6 +348,10 @@ int main()
         vfgFixedHudStrokesForFormat(d, DXGI_FORMAT_R10G10B10A2_UNORM, "PQ");
         vfgFixedHudStrokesForFormat(d, DXGI_FORMAT_R16G16B16A16_FLOAT, "scRGB");
         vfgClosedMovingMinimap(d);
+        vfgPanelPhases(d, DXGI_FORMAT_R8G8B8A8_UNORM, "SDR");
+        vfgPanelPhases(d, DXGI_FORMAT_R10G10B10A2_UNORM, "PQ");
+        vfgPanelPhases(d, DXGI_FORMAT_R16G16B16A16_FLOAT, "scRGB");
+        vfgHudCost1080p(d);
         vfgEscapedHudSamplesAndToggle(d);
         vfgNegativeControlsAndBankIsolation(d);
         standingStillDecayInpaint(d);
