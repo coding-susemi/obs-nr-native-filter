@@ -64,6 +64,15 @@ public:
         return real_target();
     }
 
+    // Update the desired real-frame lead for the already-observed sample
+    // (e.g. after bounding 2x phase allowance with this sample's deadline margin).
+    [[nodiscard]] Timing set_phase(uint64_t phaseNs) noexcept
+    {
+        timing_.phaseMs = static_cast<double>(phaseNs) / 1e6;
+        phasedTargetNs_ = count_ ? (std::max)(last_.callbackNs, add_ns(timing_.anchorNs, phaseNs)) : 0;
+        return real_target();
+    }
+
     // Resolve this original's FG admission before observing the next original.
     // A held frame must still probe admission: the first success restores phase.
     [[nodiscard]] Timing resolve_fg(bool accepted) noexcept

@@ -2,8 +2,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace nr::fg::vfg {
 
@@ -45,6 +48,233 @@ struct Rational {
         return static_cast<int64_t>(std::llround(span * 10'000.0));
     }
     return liveSourceInterval100ns(duration, nominalFps);
+}
+
+// Admission and interpolation keep the exact A/B span. Judge sustained GPU
+// cost on a short run of near-nominal capture pairs instead: one short PTS
+// followed by a compensating long one must not disable phase learning for 2 s.
+class CapturePairBudgetClock {
+public:
+    static constexpr std::size_t kWindow = 8;
+
+    void reset() noexcept
+    {
+        spans_.fill(0);
+        sum_ = 0;
+        period_ = 0;
+        next_ = 0;
+        count_ = 0;
+    }
+
+    [[nodiscard]] int64_t observe(int64_t span, int64_t period) noexcept
+    {
+        if (period_ != period) reset();
+        constexpr int64_t maxSafePeriod = (std::numeric_limits<int64_t>::max)() / 16;
+        if (period <= 0 || period > maxSafePeriod) {
+            reset();
+            return span;
+        }
+        const int64_t tolerance = period / 8;
+        if (span < period - tolerance || span > period + tolerance) {
+            reset();
+            return span;
+        }
+        period_ = period;
+        if (count_ == spans_.size()) sum_ -= spans_[next_];
+        else ++count_;
+        spans_[next_] = span;
+        next_ = (next_ + 1) % spans_.size();
+        sum_ += span;
+        return interval();
+    }
+
+    // At 2x a sustainable pair has at most one interval of GPU work and
+    // half an interval to the midpoint. The legacy delay includes one interval
+    // and base work already. The deadline margin is added separately.
+    [[nodiscard]] int64_t limit2x(int64_t allowance, int64_t base, int64_t margin) const noexcept
+    {
+        if (!count_) return allowance;
+        const int64_t clampedBase = (std::max<int64_t>)(0, base);
+        const int64_t clampedMargin = (std::max<int64_t>)(0, margin);
+        const int64_t half = interval() / 2;
+        const int64_t afterBase = clampedBase < half ? half - clampedBase : 0;
+        const int64_t ceiling = clampedMargin < afterBase ? afterBase - clampedMargin : 0;
+        return (std::min)(allowance, ceiling);
+    }
+
+    [[nodiscard]] bool active() const noexcept { return count_ > 0; }
+    [[nodiscard]] std::size_t count() const noexcept { return count_; }
+    [[nodiscard]] int64_t windowInterval100ns() const noexcept { return count_ ? interval() : 0; }
+
+private:
+    [[nodiscard]] int64_t interval() const noexcept
+    {
+        return (std::min)(period_, sum_ / static_cast<int64_t>(count_));
+    }
+
+    std::array<int64_t, kWindow> spans_{};
+    int64_t sum_ = 0;
+    int64_t period_ = 0;
+    std::size_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+// Eligibility inputs for bounded 2x live capture phase/budget stabilization:
+// local VFG 2x on fixed refresh, normal transport cadence, non-custom rate,
+// non-smooth latency profile, without history/discontinuity/gap breaks.
+struct Capture2xPhaseEligibility {
+    bool live = false;
+    bool localVfg = false;
+    bool hasPlan = false;
+    bool continuous = false;
+    bool historyReset = false;
+    bool flowCut = false;
+    bool repairing = false;
+    bool halfRate = false;
+    bool stretched = false;
+    bool promoted = false;
+    bool variable = false;
+    bool holdInterval = false;
+    bool fixedRefresh = false;
+    bool customOutputRate = false;
+    bool smoothProfile = false;
+    uint32_t sessionMultiplier = 1;
+    uint32_t activeMultiplier = 1;
+
+    [[nodiscard]] constexpr bool eligible() const noexcept
+    {
+        return live && localVfg && hasPlan && continuous && !historyReset && !flowCut &&
+            !repairing && !halfRate && !stretched && !promoted && !variable && !holdInterval &&
+            fixedRefresh && !customOutputRate && !smoothProfile &&
+            sessionMultiplier == 2 && activeMultiplier == 2;
+    }
+};
+
+// Prefer the negotiated transport period when it matches the locked source
+// cadence (e.g. exact 59.94 Hz vs nominal 60 Hz band); otherwise keep cadence.
+[[nodiscard]] inline uint64_t resolveCapture2xPeriodNs(
+    uint64_t cadencePeriodNs, uint64_t transportIntervalNs) noexcept
+{
+    if (transportIntervalNs > 0 && cadencePeriodNs > 0) {
+        const uint64_t diff = cadencePeriodNs > transportIntervalNs
+            ? cadencePeriodNs - transportIntervalNs
+            : transportIntervalNs - cadencePeriodNs;
+        if (diff <= transportIntervalNs / 8) return transportIntervalNs;
+    }
+    return cadencePeriodNs ? cadencePeriodNs : transportIntervalNs;
+}
+
+// Exact A/B pair timestamp span in 100 ns ticks via integer subtraction first
+// so large 64-bit timestamps (> 2^53) retain full 100 ns precision.
+[[nodiscard]] inline int64_t capturePairSpan100ns(
+    uint64_t previousPtsNs, uint64_t currentPtsNs, int64_t fallback100ns, bool reset) noexcept
+{
+    if (!reset && currentPtsNs > previousPtsNs) {
+        const uint64_t spanNs = currentPtsNs - previousPtsNs;
+        if (spanNs >= 1'000'000 && spanNs <= 100'000'000) {
+            return static_cast<int64_t>(spanNs / 100ull);
+        }
+    }
+    return fallback100ns;
+}
+
+struct Capture2xAllowance {
+    bool hasEstimate = false;
+    int64_t allowance100ns = 0;
+};
+
+struct Capture2xPhaseInput {
+    Capture2xPhaseEligibility eligibility{};
+    int64_t pairSpan100ns = 0;
+    int64_t capturePeriod100ns = 0;
+    int64_t nominalPeriod100ns = 0;
+    int64_t baseWork100ns = 0;
+    int64_t margin100ns = 0;
+    int64_t fallbackLead100ns = 0;
+};
+
+struct Capture2xPhaseOutput {
+    bool bounded = false;
+    bool windowActive = false;
+    int64_t budgetInterval100ns = 0;
+    int64_t learnedAllowance100ns = 0;
+    int64_t fgPhaseAllowance100ns = 0;
+    int64_t extraPhase100ns = 0;
+};
+
+// Judge sustained 2x capture load on near-nominal pair spans and cap extra
+// phase so base work + extra phase + deadline margin never exceed half a period.
+template<class LearnAllowance>
+[[nodiscard]] inline Capture2xPhaseOutput evaluateCapture2xPhase(
+    CapturePairBudgetClock& clock, const Capture2xPhaseInput& in,
+    LearnAllowance&& learnAllowance) noexcept(noexcept(learnAllowance(int64_t{})))
+{
+    Capture2xPhaseOutput out{};
+    out.bounded = in.eligibility.eligible();
+    if (!out.bounded) {
+        clock.reset();
+        out.budgetInterval100ns = in.nominalPeriod100ns;
+        return out;
+    }
+    out.budgetInterval100ns = clock.observe(in.pairSpan100ns, in.capturePeriod100ns);
+    out.windowActive = clock.active();
+
+    const Capture2xAllowance learned = learnAllowance(out.budgetInterval100ns);
+    out.learnedAllowance100ns = learned.allowance100ns;
+    const int64_t clampedBase = (std::max<int64_t>)(0, in.baseWork100ns);
+    const int64_t clampedMargin = (std::max<int64_t>)(0, in.margin100ns);
+    out.fgPhaseAllowance100ns = clock.limit2x(learned.allowance100ns, clampedBase, clampedMargin);
+
+    if (!out.windowActive) {
+        out.extraPhase100ns = (std::max<int64_t>)(0, in.fallbackLead100ns);
+        return out;
+    }
+
+    const int64_t halfInterval = clock.windowInterval100ns() / 2;
+    const int64_t maxExtra = clampedMargin < halfInterval ? halfInterval - clampedMargin : 0;
+    if (!learned.hasEstimate) {
+        out.extraPhase100ns = (std::clamp)(in.fallbackLead100ns, int64_t{0}, maxExtra);
+    } else {
+        const int64_t boundedBase = (std::min)(clampedBase, maxExtra);
+        const int64_t boundedFg = (std::max<int64_t>)(0, out.fgPhaseAllowance100ns);
+        constexpr int64_t maxI64 = (std::numeric_limits<int64_t>::max)();
+        const int64_t totalExtra = boundedBase <= maxI64 - boundedFg
+            ? boundedBase + boundedFg
+            : maxExtra;
+        out.extraPhase100ns = (std::clamp)(totalExtra, int64_t{0}, maxExtra);
+    }
+    return out;
+}
+
+// Compute the bounded 2x real-frame presentation target (ns), strictly capped
+// at anchor + 1.5 * periodNs so queue depth and latency cannot grow.
+[[nodiscard]] inline uint64_t boundedCapture2xTargetNs(
+    uint64_t anchorBaseNs, uint64_t arrivalNs, uint64_t periodNs, int64_t extraPhase100ns) noexcept
+{
+    constexpr uint64_t maxU64 = (std::numeric_limits<uint64_t>::max)();
+    const uint64_t rawExtraNs = extraPhase100ns > 0
+        ? (static_cast<uint64_t>(extraPhase100ns) > maxU64 / 100ull
+            ? maxU64
+            : static_cast<uint64_t>(extraPhase100ns) * 100ull)
+        : 0ull;
+    const uint64_t extraNs = (std::min)(rawExtraNs, periodNs / 2);
+    const uint64_t phaseNs = periodNs <= maxU64 - extraNs ? periodNs + extraNs : maxU64;
+    const uint64_t targetNs = anchorBaseNs <= maxU64 - phaseNs ? anchorBaseNs + phaseNs : maxU64;
+    return (std::max)(arrivalNs, targetNs);
+}
+
+// Unlike the player, OBS already has a scheduled target. A learned phase
+// is allowed to spend less of that lead, never add to it. Bound late PTS
+// jumps by the callback clock; carrying an early PTS forward loses cutoffs.
+[[nodiscard]] inline uint64_t capture2xObsTarget(uint64_t scheduled, uint64_t predecessor,
+    uint64_t period, uint64_t learned) noexcept
+{
+    const auto target = (std::min)(scheduled, learned);
+    // Do not cross the prior original and trigger follow_queued's full-period
+    // recovery. Leave genuine bunching to the original recovery path.
+    if (predecessor && (target <= predecessor || target - predecessor <= (period + 1) / 2))
+        return scheduled;
+    return target;
 }
 
 [[nodiscard]] inline int64_t fixedHalfRateRephaseDeadline(

@@ -738,6 +738,9 @@ void frames(Feed& f)
     ContentDedup dedup;
     LiveArrivalSmoother pll;
     FgRecoveryBudget budget;
+    PhaseAllowanceHysteresis phaseHysteresis;
+    CapturePairBudgetClock pairBudgetClock;
+    uint32_t lastActiveMult = mult;
     FgCostSettling settling;
     GpuOverloadGuard overload;
     FullTierBackoff backoff(int64_t{f.view.vfgBackoffMaxSec} * 10'000'000);
@@ -764,6 +767,8 @@ void frames(Feed& f)
         dedup.reset();
         pll.reset();
         budget.reset();
+        phaseHysteresis.reset();
+        pairBudgetClock.reset();
         settling.reset();
         overload.reset();
         backoff.clear();
@@ -883,6 +888,7 @@ void frames(Feed& f)
         validSharedChain = false;
         xefgHeldAnchor = false;
         lastOriginalTarget = 0;
+        pairBudgetClock.reset();
     };
     const auto ingest = [&] {
         std::array<unsigned, 2 * presentation_depth> pins{};
@@ -1383,6 +1389,7 @@ void frames(Feed& f)
         if (repairing != wasRepairing) {
             cadence.reset();
             repair.reset();
+            pairBudgetClock.reset();
             previousRepairedPtsNs = lastOriginalTarget = lastPeriod = lastLockedPeriod = 0;
             wasRepairing = repairing;
         }
@@ -1440,8 +1447,9 @@ void frames(Feed& f)
             else if (provisional_60hz(previous, timestamp, sawRepeat)) period = period_60hz;
         }
         bool variable = false;
-        if (interpolate && (halfRate.first || (captureTiming && transport60 &&
-            (fixed || mode == DedupMode::Adaptive60To30)))) period = period_30hz;
+        const bool halfRateActive = halfRate.first.has_value() || (captureTiming && transport60 &&
+            (fixed || mode == DedupMode::Adaptive60To30));
+        if (interpolate && halfRateActive) period = period_30hz;
         else if (!period && interpolate && mode != DedupMode::OffExact && previous && timestamp > previous) {
             period = timestamp - previous;
             variable = true;
@@ -1449,6 +1457,7 @@ void frames(Feed& f)
         previousRepairedPtsNs = repairing ? timestamp : 0;
         if (adaptive != wasAdaptive) {
             multiplierGate.reset();
+            pairBudgetClock.reset();
             wasAdaptive = adaptive;
         }
         if (adaptive && interpolate) {
@@ -1493,6 +1502,11 @@ void frames(Feed& f)
             telemetry.multiplier = 4;
         }
         const auto activeMult = telemetry.multiplier;
+        if (activeMult != lastActiveMult) {
+            lastActiveMult = activeMult;
+            pairBudgetClock.reset();
+            phaseHysteresis.reset();
+        }
         // Consult the last *scheduled* target, not just the last original already displayed.
         const auto predecessor = queue.empty() ? lastOriginalTarget : queue.back().plan.originalNs;
         const auto previousTarget = !live && (adaptive || period == lastPeriod) ? predecessor : 0;
@@ -1500,6 +1514,11 @@ void frames(Feed& f)
         auto plan = !anchor || !period ? CadencePlan{} : adaptive || variable ?
             plan_cadence_adaptive(phaseArrivalNs, previousTarget, period, activeMult, cadenceLimit) :
             plan_cadence(phaseArrivalNs, previousTarget, period, activeMult, cadenceLimit);
+        constexpr uint64_t maxU64 = (std::numeric_limits<uint64_t>::max)();
+        const int64_t fallbackLead100ns =
+            (phaseArrivalNs <= maxU64 - period && plan.originalNs > phaseArrivalNs + period)
+                ? to_100ns(plan.originalNs - phaseArrivalNs - period)
+                : 0;
         LiveAnchorClock::Timing timing{};
         if (live) {
             const auto phase = plan.originalNs ? plan.originalNs - phaseArrivalNs : 0;
@@ -1510,6 +1529,60 @@ void frames(Feed& f)
             // still observes every original, and a held frame probes admission.
             if (plan.originalNs && !repairing && !captureTiming)
                 plan.originalNs = std::max(b.arrivalNs, timing.anchorNs + phase);
+        }
+        const uint64_t negotiatedPeriodNs = resolveCapture2xPeriodNs(period, f.view.transportIntervalNs);
+        const int64_t capturePeriod100ns = to_100ns(negotiatedPeriodNs);
+        const int64_t nominalPeriod100ns = to_100ns(period);
+        const int64_t pairSpan100ns = anchor
+            ? capturePairSpan100ns(anchor->frame.timestampNs, b.timestampNs, capturePeriod100ns, !continuous)
+            : capturePeriod100ns;
+        const int64_t timingAt100ns = to_100ns(clock_ns());
+        const double clampedPresentMs = std::isfinite(presentCost) ? (std::clamp)(presentCost, 0.0, 100.0) : 0.0;
+        const int64_t present100ns = static_cast<int64_t>(std::llround(clampedPresentMs * 10'000.0));
+        const Capture2xPhaseInput capture2xInput{
+            .eligibility = {
+                .live = live,
+                .localVfg = localVfg,
+                .hasPlan = anchor.has_value() && plan.originalNs != 0,
+                .continuous = continuous,
+                .historyReset = historyBroken,
+                .flowCut = flowCut,
+                // The default repair switch is on even on regular 60 Hz
+                // transport. Only a corrected sample belongs to its clock.
+                .repairing = repairing && telemetry.shiftNs != 0,
+                .halfRate = halfRateActive,
+                .stretched = stretched,
+                .promoted = promoted,
+                .variable = variable,
+                .holdInterval = content.holdInterval != 0,
+                .fixedRefresh = f.view.pacingMode != 2,
+                .customOutputRate = adaptive && telemetry.adaptiveTargetFps > 1,
+                .smoothProfile = f.view.fgSmooth != 0,
+                .sessionMultiplier = mult,
+                .activeMultiplier = activeMult
+            },
+            .pairSpan100ns = pairSpan100ns,
+            .capturePeriod100ns = capturePeriod100ns,
+            .nominalPeriod100ns = nominalPeriod100ns,
+            .baseWork100ns = budget.processingAllowance(timingAt100ns, capturePeriod100ns) + present100ns,
+            .margin100ns = live ? to_100ns(timing.deadline_extra_ns()) : 0,
+            .fallbackLead100ns = fallbackLead100ns
+        };
+        const auto capture2x = evaluateCapture2xPhase(
+            pairBudgetClock, capture2xInput, [&](int64_t budgetInterval100ns) {
+                const auto ratio = budget.fullLoadRatio(timingAt100ns, budgetInterval100ns);
+                const int64_t learned = phaseHysteresis.apply(
+                    timingAt100ns, ratio, budget.fgCost100ns(timingAt100ns));
+                return Capture2xAllowance{ratio.has_value(), learned};
+            });
+        if (capture2x.bounded && capture2x.windowActive) {
+            const uint64_t anchorBaseNs = captureTiming || repairing ? phaseArrivalNs : timing.anchorNs;
+            const auto learned = boundedCapture2xTargetNs(std::min(anchorBaseNs, b.arrivalNs), b.arrivalNs,
+                period, std::min(fallbackLead100ns, capture2x.extraPhase100ns));
+            plan.originalNs = capture2xObsTarget(plan.originalNs, predecessor, period, learned);
+            timing = liveClock.set_phase(plan.originalNs > anchorBaseNs ? plan.originalNs - anchorBaseNs : 0);
+        } else {
+            phaseHysteresis.reset();
         }
         // A bunched callback can reseed the cadence estimator before the front
         // original. Never schedule its successor's first slot in that old pair.
@@ -1558,9 +1631,12 @@ void frames(Feed& f)
                         trace(f, "event=gpu_overload engaged=%d\n", overload.engaged());
                     }
                 }
+                const int64_t sustainInterval100ns = capture2x.bounded
+                    ? capture2x.budgetInterval100ns
+                    : to_100ns(period);
                 stepDown = overload.engaged() || backoff.cooling(at) ||
                     !budget.admit({at, to_100ns(plan.synthetic_cutoff(activeMult - 1)), 0, presentCost}) ||
-                    !budget.sustainableForInterval({at, to_100ns(period), presentCost});
+                    !budget.sustainableForInterval({at, sustainInterval100ns, presentCost});
                 if (stepDown) {
                     budget.noteStepDown(at);
                     if (!backoff.cooling(at) && backoff.note_step_down(at, nominal))
