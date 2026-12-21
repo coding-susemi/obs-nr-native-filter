@@ -38,16 +38,17 @@ ID3D12Resource* NrTemporal::record(const NrTemporalFrame& f) {
     auto* list=f.list;
     const bool low=tier==NrTemporalTier::LowFrequency;
     if(low) {
-        const struct {Extent size,low;UINT hdr,protect;} c{size_,low_,UINT(f.hdr),0};
+        // Veyra 2.2.6: both passes use one signed perceptual guide, even in HDR.
+        const struct {Extent size,low;UINT reserved,protect;} c{size_,low_,0,0};
         reduce_->run({list,low_,8,{f.base,f.base,f.raw},{lowResidual_.Get(),lowGuide_.Get()}},c);
         for(auto* t:{lowResidual_.Get(),lowGuide_.Get()})nr_transition(list,t,nrWrite,nrRead);
     }
     const auto& look=f.settings.fineTune;
     const struct {
         Extent size;float weight,total,regions[20];
-        UINT route;float width,height,pad,correction[7],hdr,retention[4],enabled,bright,dark,chroma;
+        UINT route;Extent low;float pad,correction[7],hdr,retention[4],enabled,bright,dark,chroma;
     } c{size_,valid?float(std::exp(-f.intervalMs/80))*s.strength:0.f,f.settings.strength.value,{},
-        UINT(tier)+1,float(low_.width),float(low_.height),0,{},float(f.hdr),{},
+        UINT(tier)+1,low_,0,{},float(f.hdr),{},
         float(look.active()),look.maxBrighten,look.maxDarken,look.maxChroma};
     static_assert(sizeof(c)==44*4);
     for(auto* t:{prev.residual.Get(),prev.guide.Get()})nr_transition(list,t,nrWrite,nrRead);

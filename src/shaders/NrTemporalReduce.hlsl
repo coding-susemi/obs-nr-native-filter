@@ -18,7 +18,7 @@ RWTexture2D<float4> Guide : register(u1);
 cbuffer Settings : register(b0) {
     uint2 Size;        // full extent
     uint2 LowSize;     // half extent (ceil)
-    uint Hdr;
+    uint Reserved;
     uint Protected;
 };
 [numthreads(8, 8, 1)]
@@ -38,8 +38,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             const float4 o = Raw.Load(int3(p, 0));
             if (!all(isfinite(i)) || !all(isfinite(b)) || !all(isfinite(o))) { valid = false; continue; }
             residual += o.rgb - b.rgb;
-            // The guide is the bounded signed mapping, so a low-frequency guide
-            // comparison means the same thing in shadows as in highlights.
+            // Match the full-resolution guide before averaging, in SDR and HDR.
             guide += NrGuide(i.rgb);
             count += 1;
         }

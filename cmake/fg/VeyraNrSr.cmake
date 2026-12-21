@@ -40,8 +40,15 @@ function(veyra_nr_bind)
   target_link_libraries(nr_color PUBLIC nr_core)
   add_custom_command(TARGET obs-nr-filter POST_BUILD COMMAND "${CMAKE_COMMAND}" -E
     copy_if_different ${nr_dxil} "$<TARGET_FILE_DIR:obs-nr-filter>" VERBATIM)
+  # The model loads the exact reducer staged beside the plugin, not the
+  # compiler output in the parent directory. Include staging in this test.
+  add_dependencies(nr_model_pipeline_tests obs-nr-filter)
 endfunction()
 cmake_language(DEFER CALL veyra_nr_bind)
+
+add_test(NAME nr_model_pipeline_1080p_temporal COMMAND nr_model_pipeline_tests --1080p-temporal)
+set_tests_properties(nr_model_pipeline_1080p_temporal PROPERTIES TIMEOUT 120 RESOURCE_LOCK nr_gpu
+  ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:OBS::libobs>")
 
 add_executable(nr_finetune_hdr_gpu_tests tools/tests/nr_finetune_hdr_gpu_tests.cpp)
 # The core fixture owns NOMINMAX; do not inherit nr_color's public definitions.

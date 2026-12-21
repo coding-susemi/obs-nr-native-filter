@@ -30,13 +30,12 @@ RWTexture2D<float4> NextHistory:register(u1);
 RWTexture2D<float4> NextGuide:register(u2);
 cbuffer Settings:register(b0){
     uint2 Size;float HistoryWeight;float Total;float ProtectionEnabled;float Feather;float2 reserved;float4 Regions[4];
-    uint Route;float2 LowSize;float RoutePad;
+    uint Route;uint2 LowSize;float RoutePad;
     float CorrectionEnabled;float HueProtection;float ChromaProtection;float HighlightProtection;
     float LocalCompression;float TemporalStability;float CorrectionAutomatic;float CorrectionHdr;
     float NeutralProtection;float ColorRetention;float LuminanceRetention;float ShadowProtection;
     float LookEnabled;float LookMaxBrighten;float LookMaxDarken;float LookMaxChroma;
 }
-float3 Guide(float3 c){return NrGuide(c);}
 float RebaseResidual(float base,float raw,float correction){
     // A valid old residual can exceed a darker current base. As in
     // NrResidualComposite::shadowSafe, compress extra darkening smoothly
@@ -134,7 +133,7 @@ groupshared float4 TileLow[100];
                 float4 inputN=Base[n],old=Bilinear(PreviousGuide,oldPosition);
                 float3 residualN=Raw[n].rgb-inputN.rgb;
                 bool valid=all(isfinite(inputN))&&all(isfinite(old))&&old.a>=.999&&all(isfinite(residualN));
-                float3 gN=Guide(inputN.rgb);
+                float3 gN=NrGuide(inputN.rgb);
                 float3 delta=abs(gN-old.rgb);
                 error=max(delta.r,max(delta.g,delta.b));
                 residual=float4(residualN,valid?1:0);
@@ -152,7 +151,7 @@ groupshared float4 TileLow[100];
     int2 p=id.xy;if(any(id.xy>=Size))return;
     float4 base=Base[p],raw=Raw[p];
     const bool baseFinite=all(isfinite(base));
-    const float3 baseGuide=baseFinite?Guide(base.rgb):0;
+    const float3 baseGuide=baseFinite?NrGuide(base.rgb):0;
     const bool finite=baseFinite&&all(isfinite(raw));
     NextGuide[p]=baseFinite?float4(baseGuide,1):0;
     if(!finite){NextHistory[p]=0;Output[p]=baseFinite?base:float4(0,0,0,1);return;}
@@ -187,7 +186,7 @@ groupshared float4 TileLow[100];
     // (saves 3x pow() per pixel on Routes 1, 2, 4).
     float support=0;
     if(Route==3){
-        float3 rawDelta=abs(Guide(raw.rgb)-baseGuide);
+        float3 rawDelta=abs(NrGuide(raw.rgb)-baseGuide);
         support=saturate(smoothstep(.005,.02,max(rawDelta.r,max(rawDelta.g,rawDelta.b))));
     }
     uint center=(local.y+1)*10+local.x+1;

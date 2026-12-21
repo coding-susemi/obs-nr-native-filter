@@ -89,9 +89,9 @@ void temporal(const std::filesystem::path& path) {
     NrTemporal fallback(g.device.Get(),size,path.parent_path()/"absent"/path.filename());
     NrTemporal* active=&pass;
     auto base=input(g,constant(.25f)),old=input(g,constant(.5f)),now=input(g,constant(.375f)),mv=input(g,constant(0));
-    const auto frame=[&](const NrTemporalSettings& cfg,ID3D12Resource* source,bool reset) {
+    const auto frame=[&](const NrTemporalSettings& cfg,ID3D12Resource* source,bool reset,bool hdr=false) {
         const Settings s{{1},true,"gpu",{1},core_default_tuning(),1,100,{},{},false,false,{},cfg};
-        auto* result=active->record({g.list.Get(),base.Get(),source,mv.Get(),reset,false,16,s});
+        auto* result=active->record({g.list.Get(),base.Get(),source,mv.Get(),reset,hdr,16,s});
         const auto readback=g.finish(result);resume(g,result);return readback[center][0];
     };
     float flow=0;
@@ -114,6 +114,43 @@ void temporal(const std::filesystem::path& path) {
     const NrTemporalSettings requested{NrTemporalTier::LowFrequency,1};
     require(frame(requested,old.Get(),true)==.5f && frame(requested,now.Get(),false)==flow,
         "missing reducer changed Flow output");
+    // A polarity flip changes detail but not the mean of any complete 2x2 cell.
+    active=&pass;
+    base=input(g,constant(.5f));
+    auto a=constant(.5f),b=a;
+    for(size_t i=0;i<pixels;++i) {
+        const float delta=(i%2==0)?.0625f:-.0625f; // odd row stride
+        for(size_t ch=0;ch<3;++ch) {a[i][ch]+=delta;b[i][ch]-=delta;}
+    }
+    auto positive=input(g,a),negative=input(g,b);
+    const auto flip=[&](NrTemporalTier tier) {
+        const NrTemporalSettings cfg{tier,1};
+        require(frame(cfg,positive.Get(),true)==.5625f,"checker reset");
+        return frame(cfg,negative.Get(),false);
+    };
+    const float full=flip(NrTemporalTier::Flow),low=flip(NrTemporalTier::LowFrequency);
+    std::printf("checker center error flow=%.6f low=%.6f\n",full-.4375f,low-.4375f);
+    require(full>.4375f && full<.5625f && low==.4375f,"low tier smeared reversing detail");
+    for(float level:{0.f,.25f,.5f,1.f,2.f}) {
+        const bool hdr=level>=1;
+        base=input(g,constant(level));
+        auto pulse=input(g,constant(level+.25f));
+        const float first=frame(requested,pulse.Get(),true,hdr);
+        const float next=frame(requested,base.Get(),false,hdr);
+        std::printf("low base=%.2f raw_step=.25 filtered_step=%.6f\n",level,first-next);
+        require(first==level+.25f && std::abs(next-level-.25f*std::exp(-.2f))<.002f,
+            "reduced guide rejected uniform history");
+    }
+    base=input(g,constant(.25f));
+    require(frame(requested,base.Get(),false,true)==.25f,"stale HDR highlight survived guide change");
+    // A nonuniform guide prevents a broken LowSize from passing by sampling
+    // cell (0,0) for every pixel on this odd-sized frame.
+    auto patch=constant(.125f);
+    for(size_t y=5;y<12;++y)for(size_t x=13;x<20;++x)patch[y*size.width+x]={1,1,1,1};
+    base=input(g,patch);
+    auto white=input(g,constant(1.25f));
+    require(frame(requested,white.Get(),true,true)==1.25f &&
+        frame(requested,base.Get(),false,true)>1.19f,"interior half-resolution cell lost history");
     std::puts("four temporal tiers, reset, dark hold and missing-reducer fallback verified");
 }
 void motionWarp() {
